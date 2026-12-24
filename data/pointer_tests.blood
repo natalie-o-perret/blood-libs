@@ -1,0 +1,31 @@
+namespace data.pointer
+
+test "decodes root, empty keys, escapes and Unicode" {
+    assert decode("")? == []
+    assert decode("/")? == [""]
+    assert decode("/a~1b/~01/é")? == ["a/b", "~1", "é"]
+    assert decode("/%2F/ /~0")? == ["%2F", " ", "~"]
+}
+
+test "rejects malformed pointers and URI fragments" {
+    for text in ["a", "#/%2F", "/~", "/~2", "/a~b", "/~10~"] {
+        assert (try decode(text)) == Result.Err(data.Error.InvalidPointer)
+    }
+}
+
+test "limits pointer depth to 128 segments" {
+    let pointer = ""
+    for at in 0..128 { pointer.push("/x") }
+    assert decode(pointer)?.len() == 128
+    pointer.push("/x")
+    assert (try decode(pointer)) == Result.Err(data.Error.TooDeep)
+}
+
+test "parses canonical array indexes" {
+    assert index("0")? == 0
+    assert index("123")? == 123
+    assert index("18446744073709551615")? == 18446744073709551615u64
+    for text in ["", "-", "00", "01", "-1", "+1", "0x10", "1_0", " 1", "1 ", "١", "18446744073709551616"] {
+        assert (try index(text)) == Result.Err(data.Error.InvalidPointer)
+    }
+}

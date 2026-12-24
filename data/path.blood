@@ -1,0 +1,60 @@
+namespace data.path
+
+/// Returns an owned copy of the node at a JSON pointer. Empty selects the root.
+pub fn get(value: std.json.Value, pointer: str) -> std.json.Value fails { data.Error } {
+    get_at(value, data.pointer.decode(pointer)?, 0)?
+}
+
+/// Replaces an existing node without modifying the input or creating parents.
+pub fn set(value: std.json.Value, pointer: str, replacement: std.json.Value) -> std.json.Value fails { data.Error } {
+    set_at(value, data.pointer.decode(pointer)?, 0, replacement)?
+}
+
+priv fn child_index(value: std.json.Value, key: str) -> u64 fails { data.Error } {
+    match value {
+        .Object { keys, values } => {
+            let at = std.num.min(keys.len(), values.len())
+            while at > 0 {
+                at = at - 1
+                if keys[at] == key { return at }
+            }
+            fail data.Error.MissingKey { key: key.clone() }
+        },
+        .List { items } => {
+            let at = data.pointer.index(key)?
+            if at >= items.len() { fail data.Error.IndexOutOfBounds { index: at } }
+            at
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } => fail data.Error.ExpectedContainer,
+    }
+}
+
+priv fn get_at(value: std.json.Value, path: Vec<str>, depth: u64) -> std.json.Value fails { data.Error } {
+    if depth == path.len() { return value.clone() }
+    let at = child_index(value, path[depth])?
+    match value {
+        .Object { values, .. } => get_at(values[at], path, depth + 1)?,
+        .List { items } => get_at(items[at], path, depth + 1)?,
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } => fail data.Error.ExpectedContainer,
+    }
+}
+
+priv fn set_at(value: std.json.Value, path: Vec<str>, depth: u64, replacement: std.json.Value) -> std.json.Value fails { data.Error } {
+    if depth == path.len() { return replacement.clone() }
+    let at = child_index(value, path[depth])?
+    match value {
+        .Object { keys, values } => {
+            let next = set_at(values[at], path, depth + 1, replacement)?
+            let out = values.clone()
+            out.set(at, move next)
+            .Object { keys: keys.clone(), values: move out }
+        },
+        .List { items } => {
+            let next = set_at(items[at], path, depth + 1, replacement)?
+            let out = items.clone()
+            out.set(at, move next)
+            .List { items: move out }
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } => fail data.Error.ExpectedContainer,
+    }
+}

@@ -1,0 +1,85 @@
+namespace data.path
+
+priv fn sample() -> std.json.Value fails { std.json.Bad } {
+    std.json.decode<std.json.Value>(r#"{"a/b":["ok"],"":1e400,"0":null}"#)?
+}
+
+test "reads root, escaped keys, array elements and exact numbers" {
+    let value = sample()?
+    assert get(value, "")? == value
+    assert get(value, "/a~1b/0")? == std.json.Value.Str { value: "ok" }
+    assert get(value, "/")? == std.json.decode<std.json.Value>("1e400")?
+    assert get(value, "/0")? == std.json.Value.Null
+}
+
+test "matches the RFC 6901 lookup examples" {
+    let value = std.json.decode<std.json.Value>(r#"{"foo":["bar","baz"],"":0,"a/b":1,"c%d":2,"e^f":3,"g|h":4,"i\\j":5,"k\"l":6," ":7,"m~n":8}"#)?
+    let examples = [
+        ("/foo", r#"["bar","baz"]"#), ("/foo/0", "\"bar\""),
+        ("/", "0"), ("/a~1b", "1"), ("/c%d", "2"), ("/e^f", "3"),
+        ("/g|h", "4"), ("/i\\j", "5"), ("/k\"l", "6"),
+        ("/ ", "7"), ("/m~0n", "8"),
+    ]
+    for example in examples {
+        assert get(value, example.0)? == std.json.decode<std.json.Value>(example.1)?
+    }
+}
+
+test "reports missing keys, invalid indexes, bounds and scalar traversal" {
+    let value = sample()?
+    assert (try get(value, "/missing")) == Result.Err(data.Error.MissingKey { key: "missing" })
+    assert (try get(value, "/a~1b/00")) == Result.Err(data.Error.InvalidPointer)
+    assert (try get(value, "/a~1b/2")) == Result.Err(data.Error.IndexOutOfBounds { index: 2 })
+    assert (try get(value, "/a~1b/0/x")) == Result.Err(data.Error.ExpectedContainer)
+    assert (try get(value, "/a~1b/-")) == Result.Err(data.Error.InvalidPointer)
+}
+
+test "replaces existing nodes without changing the source" {
+    let value = sample()?
+    let replacement = std.json.decode<std.json.Value>("9007199254740993")?
+    let changed = set(value, "/a~1b/0", replacement)?
+    assert get(changed, "/a~1b/0")? == replacement
+    assert get(value, "/a~1b/0")? == std.json.Value.Str { value: "ok" }
+    assert get(changed, "/")? == get(value, "/")?
+    assert set(value, "", std.json.Value.Null)? == std.json.Value.Null
+}
+
+test "replacement does not create missing nodes or append array elements" {
+    let value = sample()?
+    assert (try set(value, "/missing", std.json.Value.Null)) == Result.Err(data.Error.MissingKey { key: "missing" })
+    assert (try set(value, "/a~1b/1", std.json.Value.Null)) == Result.Err(data.Error.IndexOutOfBounds { index: 1 })
+    assert (try set(value, "/a~1b/-", std.json.Value.Null)) == Result.Err(data.Error.InvalidPointer)
+    assert (try set(std.json.Value.Null, "/x", value)) == Result.Err(data.Error.ExpectedContainer)
+}
+
+test "duplicate object keys follow Blood's last-member-wins lookup" {
+    let value = std.json.decode<std.json.Value>(r#"{"a":1,"a":2}"#)?
+    let replacement = std.json.decode<std.json.Value>("3")?
+    assert get(value, "/a")? == std.json.decode<std.json.Value>("2")?
+    assert set(value, "/a", replacement)? == std.json.decode<std.json.Value>(r#"{"a":1,"a":3}"#)?
+}
+
+test "incomplete object buffers fail without trapping" {
+    let keys = std.buf.new<str>()
+    keys.push("missing")
+    let value = std.json.Value.Object { keys: move keys, values: std.buf.new<std.json.Value>() }
+    assert (try get(value, "/missing")) == Result.Err(data.Error.MissingKey { key: "missing" })
+    assert (try set(value, "/missing", std.json.Value.Null)) == Result.Err(data.Error.MissingKey { key: "missing" })
+}
+
+test "reads and replaces at the maximum pointer depth" {
+    let text = "null"
+    let pointer = ""
+    for depth in 0..128 {
+        text = "{\"x\":${text}}"
+        pointer.push("/x")
+    }
+    let value = std.json.decode<std.json.Value>(text)?
+    assert get(value, pointer)? == std.json.Value.Null
+    let changed = set(value, pointer, std.json.Value.Bool { value: true })?
+    assert get(changed, pointer)? == std.json.Value.Bool { value: true }
+    assert get(value, pointer)? == std.json.Value.Null
+    pointer.push("/x")
+    assert (try get(value, pointer)) == Result.Err(data.Error.TooDeep)
+    assert (try set(value, pointer, std.json.Value.Null)) == Result.Err(data.Error.TooDeep)
+}

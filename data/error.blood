@@ -1,0 +1,10 @@
+namespace data
+
+@derive(Eq)
+pub enum Error {
+    InvalidPointer,
+    TooDeep,
+    MissingKey { key: str },
+    IndexOutOfBounds { index: u64 },
+    ExpectedContainer,
+}

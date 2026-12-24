@@ -1,0 +1,44 @@
+namespace data.pointer
+
+/// Decodes RFC 6901 string syntax, with at most 128 path segments.
+pub fn decode(text: str) -> Vec<str> fails { data.Error } {
+    if text.is_empty() { return [] }
+    if !text.starts_with("/") { fail data.Error.InvalidPointer }
+    let tail = text[1..text.len()].clone()
+    let parts = tail.split("/")
+    if parts.len() > 128 { fail data.Error.TooDeep }
+    let out: Vec<str> = []
+    for part in parts {
+        out.push(unescape(part)?)
+    }
+    out
+}
+
+/// Parses a canonical unsigned array index. Leading zeroes and '-' are invalid.
+pub fn index(text: str) -> u64 fails { data.Error } {
+    if text.is_empty() || (text.len() > 1 && text.starts_with("0")) {
+        fail data.Error.InvalidPointer
+    }
+    for at in 0..text.len() {
+        let byte = text.byte(at)
+        if byte < '0' || byte > '9' { fail data.Error.InvalidPointer }
+    }
+    try { std.num.parse_u64(text)? } catch {
+        std.Malformed { .. } | std.Overflow {} => fail data.Error.InvalidPointer,
+    }
+}
+
+priv fn unescape(text: str) -> str fails { data.Error } {
+    let at = 0u64
+    while at < text.len() {
+        if text.byte(at) == '~' {
+            if at + 1 == text.len() { fail data.Error.InvalidPointer }
+            let next = text.byte(at + 1)
+            if next != '0' && next != '1' { fail data.Error.InvalidPointer }
+            at = at + 2
+        } else {
+            at = at + 1
+        }
+    }
+    text.replace("~1", "/").replace("~0", "~")
+}
