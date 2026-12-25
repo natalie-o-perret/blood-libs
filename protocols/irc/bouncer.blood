@@ -1,0 +1,93 @@
+namespace irc.bouncer
+
+// shortcut: replay has no delivery cursor, add acknowledgements before promising exactly-once delivery.
+
+pub struct State {
+    upstream: irc.client.State, downstream: Option<irc.server.State> = .None,
+    server: str, channels: Map<str, str> = Map.new<str, str>(), history: Vec<str> = [], limit: u64,
+}
+pub struct Output {
+    state: State, upstream: Vec<str> = [], downstream: Vec<str> = [],
+    auth: irc.server.AuthRequest = .NoAuth, close: bool = false,
+}
+
+pub fn start(config: irc.client.Config, server: str, limit: u64) -> Output fails { irc.Error } {
+    let _ = irc.server.start(server)?
+    let client = irc.client.start(config)?
+    Output { state: State { upstream: client.state.clone(), server: server.clone(), limit }, upstream: client.send.clone() }
+}
+
+pub fn attach(state: State) -> Output fails { irc.Error } {
+    if state.downstream.is_some() { fail irc.Error.AlreadyAttached }
+    if state.upstream.phase != .Ready { fail irc.Error.NotReady }
+    let out = state.clone()
+    out.downstream = .Some(irc.server.start(state.server)?)
+    Output { state: move out }
+}
+pub fn detach(state: State) -> State { let out = state.clone(); out.downstream = .None; out }
+
+priv fn apply(state: State, result: irc.server.Output) -> Output fails { irc.Error } {
+    let out = Output { state: state.clone(), auth: result.auth.clone(), downstream: result.send.clone(), upstream: result.forward.clone() }
+    let was_ready = match state.downstream { .Some(session) => session.phase == .Ready, .None => false }
+    let session = result.state.clone()
+    if session.phase == .Closed { out.state = detach(state); out.close = true; return out }
+    if session.phase == .Ready && !was_ready {
+        session.nick = state.upstream.nick.clone()
+        out.downstream = [irc.server.reply(session, "001", ["Welcome to the bouncer"])?, irc.server.reply(session, "376", ["End of /MOTD command"])?]
+        for channel in state.channels.keys_view() {
+            let name = state.channels.get(channel) ?? ""
+            out.downstream.push(irc.sourced("${state.upstream.nick}!${session.user}@bouncer.local", "JOIN", [name.clone()])?)
+            out.upstream.push(irc.line("NAMES", [name.clone()])?)
+            out.upstream.push(irc.line("TOPIC", [name.clone()])?)
+        }
+        for line in state.history { out.downstream.push(line.clone()) }
+    }
+    out.state.downstream = .Some(move session)
+    out
+}
+
+pub fn downstream(state: State, raw: str) -> Output fails { irc.Error } {
+    let .Some(session) = state.downstream else { fail irc.Error.NoDownstream }
+    apply(state, irc.server.receive(session, raw)?)?
+}
+pub fn authorise(state: State, accepted: bool) -> Output fails { irc.Error } {
+    let .Some(session) = state.downstream else { fail irc.Error.NoDownstream }
+    apply(state, irc.server.authorise(session, accepted)?)?
+}
+
+pub fn upstream(state: State, raw: str) -> Output needs { std.sys.Random } fails { irc.Error, std.os.Errno } {
+    let client = irc.client.receive(state.upstream, raw)?
+    if client.state.phase == .Closed { return disconnect(state) }
+    let msg = irc.read(raw)?
+    let plain = msg.clone()
+    plain.tags.clear()
+    let text = irc.format(plain)
+    let out = Output { state: state.clone(), upstream: client.send.clone() }
+    out.state.upstream = client.state.clone()
+    if (msg.command == "PRIVMSG" || msg.command == "NOTICE") && msg.params.len() >= 2 {
+        if state.limit > 0 { out.state.history.push(text.clone()) }
+        if out.state.history.len() > state.limit { out.state.history = out.state.history.slice(out.state.history.len() - state.limit, out.state.history.len()) }
+    }
+    let own = match msg.prefix { .Some(source) => irc.key(source.nick) == irc.key(state.upstream.nick), .None => false }
+    if own && msg.command == "JOIN" && !msg.param(0).is_empty() { out.state.channels.insert(irc.key(msg.param(0)), msg.param(0)) }
+    if own && msg.command == "PART" { let _ = out.state.channels.remove(irc.key(msg.param(0))) }
+    if msg.command == "KICK" && irc.key(msg.param(1)) == irc.key(state.upstream.nick) { let _ = out.state.channels.remove(irc.key(msg.param(0))) }
+    if out.state.downstream is .Some(session) {
+        if session.phase == .Ready {
+            let updated = session.clone()
+            updated.nick = client.state.nick.clone()
+            out.state.downstream = .Some(move updated)
+            let hidden: Vec<str> = ["PING", "PONG", "CAP", "AUTHENTICATE", "001"]
+            if !hidden.contains(msg.command) { out.downstream.push(text.clone()) }
+        }
+    }
+    out
+}
+
+pub fn disconnect(state: State) -> Output {
+    let out = Output { state: detach(state), close: state.downstream.is_some(), downstream: if state.downstream.is_some() { ["ERROR :Upstream disconnected"] } else { [] } }
+    out.state.upstream = irc.client.disconnect(state.upstream)
+    out.state.channels.clear()
+    out.state.history.clear()
+    out
+}

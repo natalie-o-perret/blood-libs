@@ -1,0 +1,79 @@
+namespace anonymize
+
+priv fn assert_go_classes(c: u32, lower: bool, upper: bool, digit: bool, letter: bool) needs { std.test.Asserts } {
+    assert go_lower(c) == lower
+    assert go_upper(c) == upper
+    assert go_digit(c) == digit
+    assert go_letter(c) == letter
+}
+
+test "Go unicode ASCII categories and boundaries" {
+    for c in 0u32..128u32 {
+        let lower = c >= 0x61 && c <= 0x7A
+        let upper = c >= 0x41 && c <= 0x5A
+        let digit = c >= 0x30 && c <= 0x39
+        assert_go_classes(c, lower, upper, digit, lower || upper)
+    }
+}
+
+test "Go unicode lower includes sharp s and uncased phonetic Ll" {
+    for c in [0x00DFu32, 0x0298, 0x02AF, 0x1D00, 0xFB00] {
+        assert_go_classes(c, true, false, false, true)
+    }
+    assert_go_classes(0x1E9E, false, true, false, true)
+}
+
+test "Go unicode mathematical case and titlecase are categories not mappings" {
+    assert_go_classes(0x1D400, false, true, false, true)
+    assert_go_classes(0x1D419, false, true, false, true)
+    assert_go_classes(0x1D41A, true, false, false, true)
+    for c in [0x01C5u32, 0x01C8, 0x01CB, 0x01F2] {
+        assert_go_classes(c, false, false, false, true)
+    }
+    assert_go_classes(0x01C4, false, true, false, true)
+    assert_go_classes(0x01C6, true, false, false, true)
+}
+
+test "Go unicode digits are Nd not other numbers" {
+    for c in [0x0660u32, 0x0669, 0x06F0, 0x06F9, 0x0966, 0x1D7CE, 0x1D7FF] {
+        assert_go_classes(c, false, false, true, false)
+    }
+    for c in [0x00B2u32, 0x00B3, 0x00B9, 0x00BC, 0x2160, 0x2170, 0x3007] {
+        assert_go_classes(c, false, false, false, false)
+    }
+}
+
+test "Go unicode letters exclude Nl and OtherAlphabetic marks" {
+    assert_go_classes(0x4E00, false, false, false, true)
+    assert_go_classes(0x02B0, false, false, false, true)
+    assert_go_classes(0x0345, false, false, false, false)
+    assert_go_classes(0x2183, false, true, false, true)
+    assert_go_classes(0x2184, true, false, false, true)
+}
+
+test "Go unicode search respects stride holes and supplementary boundaries" {
+    assert_go_classes(0x00B5, true, false, false, true)
+    assert_go_classes(0x00B6, false, false, false, false)
+    assert_go_classes(0x0100, false, true, false, true)
+    assert_go_classes(0x0101, true, false, false, true)
+    assert_go_classes(0x1D49C, false, true, false, true)
+    assert_go_classes(0x1D49D, false, false, false, false)
+    assert_go_classes(0x1D49E, false, true, false, true)
+    assert_go_classes(0x1D7CB, true, false, false, true)
+    assert_go_classes(0x1D7CC, false, false, false, false)
+    assert_go_classes(0x1DF00, true, false, false, true)
+    assert_go_classes(0x323AF, false, false, false, true)
+    assert_go_classes(0x323B0, false, false, false, false)
+    for c in [0u32, 0xD800, 0xDFFF, 0xFFFF, 0x10FFFF, 0x110000, 0xFFFFFFFF] {
+        assert_go_classes(c, false, false, false, false)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn go_unicode_without_alloc() -> bool {
+    go_lower(0x00DF) && go_upper(0x1D400) && go_digit(0x0669) && go_letter(0x323AF)
+}
+
+test "Go unicode lookup allocates nothing" {
+    assert go_unicode_without_alloc()
+}

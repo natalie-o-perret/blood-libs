@@ -1,0 +1,211 @@
+namespace data.core
+
+priv fn deep_value(depth: u64, objects: bool) -> std.json.Value {
+    let value = std.json.Value.Null
+    for level in 0..depth {
+        let values = std.buf.new<std.json.Value>()
+        values.push(move value)
+        value = if objects {
+            let keys = std.buf.new<str>()
+            keys.push("x")
+            std.json.Value.Object { keys: move keys, values: move values }
+        } else { std.json.Value.List { items: move values } }
+    }
+    value
+}
+
+priv fn parent_value(move child: std.json.Value) -> std.json.Value {
+    let keys = std.buf.new<str>()
+    keys.push("x")
+    let values = std.buf.new<std.json.Value>()
+    values.push(move child)
+    .Object { keys: move keys, values: move values }
+}
+
+test "public copying helpers reject manual deep values before any subtree copy" {
+    reject_helper_copies()
+}
+
+@budget(max_buffer_copies: 0)
+priv fn reject_helper_copies() {
+    for objects in [false, true] {
+        let parent = parent_value(move deep_value(50000, objects))
+        assert (try field(parent, "x")) == Result.Err(data.traversal.Error.TooDeep)
+        assert (try field(parent, "missing")) == Result.Ok(std.json.Value.Null)
+        discard(move parent)
+
+        let items: Vec<std.json.Value> = [deep_value(1, false), deep_value(50000, objects)]
+        assert (try list(items)) == Result.Err(data.traversal.Error.TooDeep)
+        for item in move items { discard(move item) }
+
+        let fields: Vec<(str, std.json.Value)> = [("x", deep_value(1, false)), ("x", deep_value(50000, objects))]
+        assert (try object(fields)) == Result.Err(data.traversal.Error.TooDeep)
+        for pair in move fields { discard(move pair.1) }
+    }
+}
+
+test "public copying helpers include the new container in their depth limit" {
+    for objects in [false, true] {
+        let parent = parent_value(move deep_value(MAX_DEPTH, objects))
+        let selected = field(parent, "x")?
+        check_depth(selected)?
+        assert (try list([selected.clone()])) == Result.Err(data.traversal.Error.TooDeep)
+        assert (try object([("x", selected)])) == Result.Err(data.traversal.Error.TooDeep)
+        discard(move parent)
+        let array = list([deep_value(MAX_DEPTH - 1, objects)])?
+        check_depth(array)?
+        let record = object([("x", deep_value(MAX_DEPTH - 1, objects))])?
+        check_depth(record)?
+    }
+    assert field(std.json.Value.Null, "x")? == std.json.Value.Null
+    let record = object([("z", number("1.00")), ("a", std.json.Value.Null), ("z", number("2.00"))])?
+    assert field(record, "z")? == number("2.00")
+    assert encode(record)? == r#"{"a":null,"z":2.00}"#
+}
+
+test "codec normalisation maps checked helper depth failures to its existing error" {
+    let value = parent_value(move deep_value(50000, false))
+    assert (try data.json.canonical(value, 0)) == Result.Err(data.codec.Error.TooDeep)
+    assert (try data.json.canonical(value, 1)) == Result.Err(data.codec.Error.TooDeep)
+    discard(move value)
+}
+
+test "manually built deep inputs fail before subtree copies or callbacks" {
+    reject_deep_inputs()?
+}
+
+@budget(max_buffer_copies: 0)
+priv fn reject_deep_inputs() fails { EncodingError, data.query.Error, data.pretty.Error } {
+    for objects in [false, true] {
+        let value = deep_value(50000, objects)
+        assert (try check_depth(value)).err() == Option.Some(data.traversal.Error.TooDeep)
+        assert (try data.walk.run(value, [], 0u64, { _, _, state =>
+            assert false
+            state
+        })) == Result.Err(data.traversal.Error.TooDeep)
+        assert (try data.transform.run(value, [], { _, _ =>
+            assert false
+            std.json.Value.Null
+        })) == Result.Err(data.traversal.Error.TooDeep)
+        assert (try encode(value)) == Result.Err(EncodingError.TooDeep)
+        assert (try data.query.apply(data.query.compile(".")?, value)) == Result.Err(data.query.Error.TooDeep)
+        assert (try data.query.select(value, "null")) == Result.Err(data.query.Error.TooDeep)
+        assert (try data.schema_example.request(value, std.json.Value.Null)) == Result.Err(data.schema_example.Error.TooDeep)
+        assert (try data.schema_example.request(std.json.Value.Null, value)) == Result.Err(data.schema_example.Error.TooDeep)
+        assert (try data.pretty.render(value)) == Result.Err(EncodingError.TooDeep)
+        assert (try data.pretty.tree(value)) == Result.Err(EncodingError.TooDeep)
+        assert (try data.pretty.gron(value)) == Result.Err(EncodingError.TooDeep)
+        assert (try data.pretty.ndjson(value)) == Result.Err(EncodingError.TooDeep)
+        let table = try { data.pretty.table(value)?; false } catch {
+            EncodingError.TooDeep => true, _ => ?,
+        }
+        let csv = try { data.pretty.csv(value)?; false } catch {
+            EncodingError.TooDeep => true, _ => ?,
+        }
+        let lines = try { data.pretty.lines(value)?; false } catch {
+            EncodingError.TooDeep => true, _ => ?,
+        }
+        assert table && csv && lines
+        discard(move value)
+    }
+}
+
+test "manual value depth accepts exactly 128 containers" {
+    for objects in [false, true] {
+        let value = deep_value(MAX_DEPTH, objects)
+        check_depth(value)?
+        assert data.walk.run(value, [], 0u64, { _, _, count => count + 1 })? == MAX_DEPTH + 1
+        assert data.transform.run(value, [], { _, item => item.clone() })? == value
+        assert data.query.select(value, ".")? == value
+        assert (try encode(value)).is_ok()
+        assert (try data.pretty.tree(value)).is_ok()
+        assert (try data.pretty.gron(value)).is_ok()
+        let schema = std.json.Value.Bool { value: true }
+        assert data.schema_example.request(value, schema)? == std.json.Value.Str { value: "string" }
+        discard(move value)
+        let overflow = deep_value(MAX_DEPTH + 1, objects)
+        assert (try check_depth(overflow)).err() == Option.Some(data.traversal.Error.TooDeep)
+        discard(move overflow)
+    }
+}
+
+test "transform disposes of a rejected deep callback replacement iteratively" {
+    reject_deep_replacement()
+}
+
+@budget(max_buffer_copies: 0)
+priv fn reject_deep_replacement() {
+    assert (try data.transform.run(std.json.Value.Null, [], { path, _ =>
+        assert path.is_empty()
+        deep_value(50000, true)
+    })) == Result.Err(data.traversal.Error.TooDeep)
+}
+
+@derive(Eq)
+priv struct DepthStop { code: u64, detail: str }
+
+test "bounded traversals preserve caller failures at the maximum depth" {
+    let value = deep_value(MAX_DEPTH, true)
+    let walked = try {
+        data.walk.run(value, [], 0u64, { path, _, count =>
+            if path.len() == MAX_DEPTH { fail DepthStop { code: 17, detail: "walk leaf" } }
+            count + 1
+        })?
+        "not stopped"
+    } catch { DepthStop { code, detail } => "$code:$detail", _ => ? }
+    assert walked == "17:walk leaf"
+    let changed = try {
+        data.transform.run(value, [], { path, _ =>
+            assert path.len() == MAX_DEPTH
+            fail DepthStop { code: 23, detail: "transform leaf" }
+        })?
+        "not stopped"
+    } catch { DepthStop { code, detail } => "$code:$detail", _ => ? }
+    assert changed == "23:transform leaf"
+    discard(move value)
+}
+
+test "transform bounds children assembled from individually bounded replacements" {
+    let value = deep_value(MAX_DEPTH, false)
+    assert (try data.transform.run(value, [], { _, item =>
+        if item is .Null { deep_value(1, false) } else { item.clone() }
+    })) == Result.Err(data.traversal.Error.TooDeep)
+    discard(move value)
+}
+
+test "query bounds intermediate and collected output depths" {
+    let query = "[.]"
+    for level in 1..MAX_DEPTH { query.push(" | [.] ") }
+    let value = data.query.select(std.json.Value.Null, query)?
+    check_depth(value)?
+    query.push(" | [.] ")
+    assert (try data.query.select(std.json.Value.Null, query)) == Result.Err(data.query.Error.TooDeep)
+    let child = deep_value(MAX_DEPTH, false)
+    let input = std.json.Value.Bool { value: true }
+    assert (try data.query.select(child, "select([true,true] | .[])")) == Result.Err(data.query.Error.TooDeep)
+    assert data.query.select(input, ".")? == input
+    discard(move child)
+}
+
+test "depth checks include shadowed duplicates and unmatched object buffers" {
+    reject_hidden_values()
+}
+
+@budget(max_buffer_copies: 0)
+priv fn reject_hidden_values() {
+    for duplicate in [false, true] {
+        let keys = std.buf.new<str>()
+        let values = std.buf.new<std.json.Value>()
+        values.push(move deep_value(50000, false))
+        if duplicate {
+            keys.push("x")
+            keys.push("x")
+            values.push(std.json.Value.Null)
+        }
+        let value = std.json.Value.Object { keys: move keys, values: move values }
+        assert (try check_depth(value)).err() == Option.Some(data.traversal.Error.TooDeep)
+        assert (try encode(value)) == Result.Err(EncodingError.TooDeep)
+        assert (try data.query.select(value, ".x")) == Result.Err(data.query.Error.TooDeep)
+        discard(move value)
+    }
+}

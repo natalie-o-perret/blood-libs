@@ -1,0 +1,112 @@
+namespace data.barcode
+
+test "source roundtrips for all ten writable formats" {
+    provide { ZXing } {
+        assert Format.Code128.dimension() == 1
+        assert Format.RSS14.dimension() == 1
+        assert Format.QRCode.dimension() == 2
+        assert Format.Aztec.dimension() == 2
+        assert Format.DataMatrix.dimension() == 2
+        assert Format.Code39.name() == "CODE_39"
+        assert Format.UPCA.name() == "UPC_A"
+        let cases = [
+            (Format.Codabar, "A1234B", "A1234B", 240i64, 80i64),
+            (Format.Code39, "HELLO-39", "HELLO-39", 240, 80),
+            (Format.Code93, "HELLO93", "HELLO93", 240, 80),
+            (Format.Code128, "HELLO-1D", "HELLO-1D", 240, 80),
+            (Format.DataMatrix, "hello matrix", "hello matrix", 160, 160),
+            (Format.EAN8, "1234567", "12345670", 240, 80),
+            (Format.EAN13, "123456789012", "1234567890128", 240, 80),
+            (Format.ITF, "123456", "123456", 240, 80),
+            (Format.QRCode, "hello 2d", "hello 2d", 160, 160),
+            (Format.UPCA, "12345678901", "123456789012", 240, 80),
+        ]
+        for row in cases {
+            let image = encode(row.1, row.0, row.3, row.4)?
+            assert image.width >= row.3 && image.height >= row.4
+            assert image.pixels.len() == image.width.to_u64() * image.height.to_u64()
+            let got = decode(image)?
+            assert got.text == row.2
+            assert got.format == row.0
+            assert got.bytes == std.bytes.of_str(row.2)
+        }
+    }
+}
+
+test "unsupported encoding and invalid contents" {
+    provide { ZXing } {
+        assert (try encode("x", .Aztec, 100, 100)).err() == .Some(Error.UnsupportedFormat)
+        assert (try encode("x", .RSS14, 100, 100)).err() == .Some(Error.UnsupportedFormat)
+        assert (try encode("", .QRCode, 100, 100)).err() == .Some(Error.InvalidContents)
+        assert (try encode("123", .ITF, 240, 80)).err() == .Some(Error.InvalidContents)
+        assert (try encode("abcdefgh", .EAN8, 240, 80)).err() == .Some(Error.InvalidContents)
+        assert (try encode("12345671", .EAN8, 240, 80)).err() == .Some(Error.InvalidContents)
+        assert (try encode("123", .EAN8, 240, 80)).err() == .Some(Error.InvalidContents)
+        assert (try encode("123", .EAN13, 240, 80)).err() == .Some(Error.InvalidContents)
+        assert (try encode("123", .UPCA, 240, 80)).err() == .Some(Error.InvalidContents)
+        let oversized = Vec.filled<u8>(65537, 'x')
+        assert (try encode(oversized.to_str()?, .QRCode, 100, 100)).err() == .Some(Error.InvalidContents)
+    }
+}
+
+test "blank images and invalid pixel lengths" {
+    provide { ZXing } {
+        for colour in [0u8, 255u8] {
+            let blank = Image { width: 32, height: 32, pixels: Vec.filled<u8>(1024, colour) }
+            assert (try decode(blank)).err() == .Some(Error.NotFound)
+        }
+        let short = Image { width: 2, height: 2, pixels: [0, 0, 0] }
+        assert (try decode(short)).err() == .Some(Error.InvalidImage)
+        let long = Image { width: 1, height: 1, pixels: [255, 255] }
+        assert (try decode(long)).err() == .Some(Error.InvalidImage)
+    }
+}
+
+test "rejects malicious dimensions before allocation or native calls" {
+    provide { ZXing } {
+        let sizes = [(0i64, 1i64), (-1, 1), (1, 0), (1, -1),
+            (9223372036854775807, 2), (2, 9223372036854775807),
+            (-9223372036854775807 - 1, 1), (16385, 1), (1, 16385), (16384, 16384)]
+        for size in sizes {
+            assert (try encode("x", .QRCode, size.0, size.1)).err() == .Some(Error.InvalidDimensions)
+            let image = Image { width: size.0, height: size.1, pixels: [] }
+            assert (try decode(image)).err() == .Some(Error.InvalidDimensions)
+        }
+    }
+}
+
+test "small images grow and repeated calls own their output" {
+    provide { ZXing } {
+        let image = encode("hello", .QRCode, 1, 1)?
+        assert image.width > 1 && image.height > 1
+        assert decode(image)?.text == "hello"
+        for i in 0..8 {
+            let text = "roundtrip ${i}"
+            let first = decode(encode(text, .QRCode, 160, 160)?)?
+            let second = decode(encode("other", .DataMatrix, 160, 160)?)?
+            assert first.text == text
+            assert second.text == "other"
+        }
+    }
+}
+
+test "unicode text and leading-zero EAN-13 use native decoding" {
+    provide { ZXing } {
+        let text = "hello, caf\u{e9} \u{1f642}"
+        assert decode(encode(text, .QRCode, 180, 180)?)?.text == text
+        let upca = decode(encode("0123456789012", .EAN13, 240, 80)?)?
+        assert upca.format == .UPCA
+        assert upca.text == "123456789012"
+    }
+}
+
+test "NUL payload roundtrips fail explicitly instead of returning truncated text" {
+    provide { ZXing } {
+        for format in [Format.QRCode, Format.DataMatrix] {
+            for payload in ["\0after", "before\0after", "before\0"] {
+                let image = encode(payload, format, 160, 160)?
+                assert (try decode(image)).err() == .Some(Error.NulPayload)
+            }
+        }
+    }
+}

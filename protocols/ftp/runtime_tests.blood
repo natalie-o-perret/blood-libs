@@ -1,0 +1,190 @@
+namespace ftp
+
+priv fn tls12_peer(listener: std.os.Fd) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } {
+    try {
+        let until = io.deadline(5000)?
+        io.wait(listener.borrow(), false, until)?
+        let stream = io.Stream.new(std.sys.Net.accept_nonblocking(listener)?)
+        defer stream.close()
+        let buffer = std.bytes.Bytes.new()
+        stream.send(b"220 local TLS 1.2-only peer\r\n", until)?
+        assert fake_command(mut stream, mut buffer, until)? == "AUTH TLS"
+        stream.send(b"234 begin TLS\r\n", until)?
+        buffer.clear()
+        assert stream.read_some(mut buffer, 16384, until)? > 0
+        // A TLS 1.2 ServerHello with no supported_versions extension, not a TLS 1.3 response.
+        let hello = std.bytes.Bytes.new()
+        hello.push_bytes(b"\x16\x03\x03\x00\x2a\x02\x00\x00\x26\x03\x03")
+        hello.push_bytes([0u8; 32])
+        hello.push_bytes(b"\x00\xc0\x2b\x00")
+        stream.send(hello, until)?
+        true
+    } catch { _ => { dbg("TLS 1.2 fake peer failed"); false } }
+}
+
+priv fn tls12_rejection(address: std.sys.SocketAddr) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.test.Asserts } {
+    try {
+        let connection = client.connect(address, 5000)?
+        defer connection.close()
+        let rejected = try { connection.auth_tls(client_config()?)?; false }
+            catch { tls.Error.Protocol { rule: .VersionDowngrade, .. } => true, _ => ? }
+        assert rejected
+        let closed = try { connection.noop()?; false } catch { ftp.Error.State => true, _ => ? }
+        closed
+    } catch { _ => { dbg("unexpected TLS 1.2 client outcome"); false } }
+}
+
+test "native FTPS client rejects TLS 1.2 and cannot fall back to plaintext" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let listener = server.listen(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move listener)
+        let address = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+        let result = scope {
+            let job = fork { tls12_rejection(address) }
+            let served = tls12_peer(listener)
+            (served, std.tasks.Task.join_ok(move job))
+        }
+        assert result.0 && result.1
+    }
+}
+
+priv fn fake_command(mut stream: io.Stream, mut buffer: std.bytes.Bytes, until: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ftp.Error, std.sys.IoError, tls.Error } {
+    loop {
+        let at: u64 = 0
+        let result: Option<str> = try { .Some(ftp.line(buffer, mut at)?) } catch { ftp.Error.Incomplete => .None, _ => ? }
+        if result is .Some(text) { buffer.consume(at); return text.clone() }
+        if stream.read_some(mut buffer, 1024, until)? == 0 { fail .Closed }
+    }
+}
+
+priv fn fake_download(listener: std.os.Fd, forced: bool) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } {
+    try {
+        let until = io.deadline(5000)?
+        io.wait(listener.borrow(), false, until)?
+        let stream = io.Stream.new(std.sys.Net.accept_nonblocking(listener)?)
+        defer stream.close()
+        let buffer = std.bytes.Bytes.new()
+        stream.send(b"220 fake ready\r\n", until)?
+        if !forced {
+            assert fake_command(mut stream, mut buffer, until)? == "EPSV"
+            stream.send(b"500 EPSV unavailable\r\n", until)?
+        }
+        assert fake_command(mut stream, mut buffer, until)? == "PASV"
+        let passive = server.listen(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move passive)
+        let port = std.sys.Net.local_port(passive)?
+        stream.send(std.bytes.of_str("227 Passive (127,0,0,2,${port / 256},${port % 256})\r\n"), until)?
+        // Accept before reading RETR. The client's passive dial must happen before the transfer command.
+        io.wait(passive.borrow(), false, until)?
+        let data = io.Stream.new(std.sys.Net.accept_nonblocking(passive)?)
+        defer data.close()
+        assert fake_command(mut stream, mut buffer, until)? == "RETR file with space"
+        stream.send(b"150 opening\r\n", until)?
+        data.send(b"payload\x00\xff", until)?
+        data.finish(until)?
+        stream.send(b"226 complete\r\n", until)?
+        assert fake_command(mut stream, mut buffer, until)? == "NOOP"
+        stream.send(b"200 ok\r\n", until)?
+        assert fake_command(mut stream, mut buffer, until)? == "QUIT"
+        stream.send(b"221 bye\r\n", until)?
+        true
+    } catch { _ => { dbg("fake download failed"); false } }
+}
+
+priv fn fake_download_client(address: std.sys.SocketAddr, forced: bool) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.test.Asserts } {
+    try {
+        let connection = client.connect(address, 5000)?
+        defer connection.close()
+        connection.disable_epsv = forced
+        assert std.bytes.eq(connection.retr("file with space", 10)?, b"payload\x00\xff")
+        connection.noop()?
+        assert connection.execute("QUIT", "")?.code == 221
+        true
+    } catch { _ => { dbg("fake download client failed"); false } }
+}
+
+test "FTP passive fallback pins the control peer and consumes final completion" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let listener = server.listen(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move listener)
+        let address = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+        for forced in [false, true] {
+            let outcomes = scope {
+                let task = fork { fake_download_client(address, forced) }
+                let served = fake_download(listener, forced)
+                (served, std.tasks.Task.join_ok(move task))
+            }
+            assert outcomes.0 && outcomes.1
+        }
+    }
+}
+
+priv fn login_probe(address: std.sys.SocketAddr) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } {
+    try {
+        let connection = client.connect(address, 5000)?
+        defer connection.close()
+        assert connection.execute("PWD", "")?.code == 530
+        assert connection.execute("PASS", "password")?.code == 503
+        assert connection.execute("PROT", "P")?.code == 503
+        assert connection.execute("USER", "anonymous")?.code == 331
+        assert connection.execute("PASS", "password")?.code == 534
+        assert connection.execute("PWD", "")?.code == 530
+        assert connection.execute("QUIT", "")?.code == 221
+        true
+    } catch { _ => { dbg("login probe failed"); false } }
+}
+
+test "FTP server requires login and refuses unprotected credentials by default" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let listener = server.listen(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move listener)
+        let address = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+        let config = server.Config { anonymous: true, timeout_ms: 5000 }
+        defer config.close()
+        let files = store.Store.new()
+        let result = scope {
+            let task = fork { login_probe(address) }
+            let served: bool = try { server.serve_one(listener, config, mut files)?; true } catch { _ => { dbg("login server failed"); false } }
+            let checked = std.tasks.Task.join_ok(move task)
+            served && checked
+        }
+        assert result
+    }
+}
+
+priv fn wrong_identity_client(address: std.sys.SocketAddr) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    try {
+        let config = client_config()?
+        config.server_name = .Dns { name: "wrong.example.test" }
+        let connection = client.connect_tls(address, config, 5000)?
+        connection.close()
+        false
+    } catch { tls.Error.Cert { .. } => true, _ => { dbg("unexpected certificate check failure"); false } }
+}
+
+test "FTPS rejects a trusted certificate for the wrong server name" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let listener = server.listen(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move listener)
+        let address = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+        let config = server.Config { tls_server: .Some(server_identity()?), implicit_tls: true, timeout_ms: 5000 }
+        defer config.close()
+        let files = store.Store.new()
+        let result = scope {
+            let task = fork { wrong_identity_client(address) }
+            let served: bool = try { server.serve_one(listener, config, mut files)?; true } catch {
+                tls.Error.Protocol { .. } | tls.Error.Alert { .. } | tls.Error.Cert { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => false,
+                _ => { dbg("unexpected certificate server failure"); false },
+            }
+            (served, std.tasks.Task.join_ok(move task))
+        }
+        assert !result.0 && result.1
+    }
+}

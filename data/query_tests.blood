@@ -1,0 +1,120 @@
+namespace data.query
+
+priv fn sample() -> std.json.Value fails { std.json.Bad } {
+    std.json.decode<std.json.Value>(r#"{"body":[{"id":1,"name":"Roc","active":true},{"id":2,"name":"Go","active":false}],"headers":{"Content-Type":"application/json"}}"#)?
+}
+
+test "Roc selector examples and reusable programs" {
+    let value = sample()?
+    let cases = [
+        ("body[0].name", "\"Roc\""), (".body[-1].id", "2"),
+        (".body[].name", "[\"Roc\",\"Go\"]"),
+        (".body | map(.name)", "[\"Roc\",\"Go\"]"),
+        (".body[] | select(.active) | .name", "\"Roc\""),
+        ("[.body[].name]", "[\"Roc\",\"Go\"]"),
+        (".body[0].{id,name}", r#"{"id":1,"name":"Roc"}"#),
+        (".body[0] | {label: .name}", r#"{"label":"Roc"}"#),
+        (".headers[\"Content-Type\"]", "\"application/json\""),
+        (".body | length", "2"), (".missing", "null"), ("[]", "[]"),
+        ("[1,2]", "[1,2]"),
+        (".body[] | {label: .name}", r#"[{"label":"Roc"},{"label":"Go"}]"#),
+    ]
+    for pair in cases {
+        let program = compile(pair.0)?
+        assert data.core.encode(apply(program, value)?)? == pair.1
+        assert data.core.encode(select(value, pair.0)?)? == pair.1
+    }
+    for identity in ["", ".", "@", "values"] { assert select(value, identity)? == value }
+    assert std.json.encode(select(std.json.Value.Null, "[values]")?) == "[]"
+}
+
+test "all selector builtins preserve exact tokens and Unicode lengths" {
+    let cases = [
+        ("\"é🙂\"", "length", "2"), ("null", "length", "0"),
+        (r#"{"z":1,"a":2}"#, "keys", "[\"a\",\"z\"]"),
+        ("[null,true]", "keys", "[0,1]"), ("[]", "first", "null"),
+        ("[]", "last", "null"), ("[1,2]", "first", "1"),
+        ("[1,2]", "last", "2"), ("[1,2]", "reverse", "[2,1]"),
+        ("null", "type", "\"null\""), ("true", "type", "\"boolean\""),
+        ("1e400", "type", "\"number\""), ("[]", "type", "\"array\""),
+        ("{}", "type", "\"object\""), ("\"x\"", "type", "\"string\""),
+        ("1.00e400", "tostring", "\"1.00e400\""),
+        ("\"x\"", "tostring", "\"x\""), ("1.00", "tonumber", "1.00"),
+        ("\"9007199254740993\"", "tonumber", "9007199254740993"),
+        ("false", "not", "true"), ("null", "not", "true"),
+        ("0", "not", "false"), ("\"\"", "not", "false"),
+    ]
+    for entry in cases {
+        assert data.core.encode(select(std.json.decode<std.json.Value>(entry.0)?, entry.1)?)? == entry.2
+    }
+    assert std.json.encode(select(std.json.decode<std.json.Value>(r#"{"b":2,"a":1}"#)?, "map(.)")?) == "[1,2]"
+    assert std.json.encode(select(std.json.Value.Null, "values")?) == "null"
+}
+
+test "streams, projection products, quoted keys and signed index bounds" {
+    let value = std.json.decode<std.json.Value>(r#"{"a.b":[1,2],"é":3}"#)?
+    assert std.json.encode(select(value, ".[\"a.b\"][-2]")?) == "1"
+    assert std.json.encode(select(value, ".é")?) == "3"
+    assert std.json.encode(select(value, ".[\"a.b\"][-9223372036854775808]")?) == "null"
+    assert std.json.encode(select(value, ".[\"a.b\"][9223372036854775807]")?) == "null"
+    assert std.json.encode(select(std.json.Value.Null, ".x[0]")?) == "null"
+    let array = std.json.decode<std.json.Value>("[1,2]")?
+    assert data.core.encode(select(array, "{x: .[], y: .[]}")?)? == r#"[{"x":1,"y":1},{"x":1,"y":2},{"x":2,"y":1},{"x":2,"y":2}]"#
+    assert std.json.encode(select(array, "select(.[])")?) == "[[1,2],[1,2]]"
+    assert std.json.encode(select(array, "select(false)")?) == "null"
+    assert std.json.encode(select(array, "[select(false)]")?) == "[]"
+    assert std.json.encode(select(std.json.Value.Null, "1.00e400")?) == "1.00e400"
+}
+
+test "selectors reject unsupported syntax, malformed input and type errors" {
+    for text in [".body |", "map(", ".body + 1", ".body[abc]", "{x:,}", "{x: 1, x: 2}", "..", "[1:2]", "([)]", "\"open", "map()", "select()", ".x[+1]", ".x[9223372036854775808]"] {
+        assert (try compile(text)).is_err()
+    }
+    for entry in [("null", ".[]"), ("1", ".x"), ("{}", ".[0]"), ("true", "length"), ("null", "keys"), ("{}", "first"), ("1", "map(.)"), ("\"bad\"", "tonumber")] {
+        assert (try select(std.json.decode<std.json.Value>(entry.0)?, entry.1)) == Result.Err(Error.QueryTypeError)
+    }
+}
+
+test "query text, syntax and path limits are enforced at their boundary" {
+    assert (try compile(std.text.repeat(" ", 65536))).is_ok()
+    assert (try compile(std.text.repeat(" ", 65537))).is_err()
+    let nested = "."
+    for n in 0..63 { nested = "map($nested)" }
+    assert (try compile(nested)).is_ok()
+    nested = "map($nested)"
+    assert (try compile(nested)).err() == Option.Some(Error.TooDeep)
+    assert (try compile(std.text.repeat(".x", 128))).is_ok()
+    assert (try compile("${std.text.repeat(".x", 128)}.{x}")).is_ok()
+    assert (try compile(std.text.repeat(".x", 129))).err() == Option.Some(Error.TooDeep)
+    let projected = "{x}"
+    for n in 0..63 { projected = "map($projected)" }
+    assert (try compile(projected)).is_ok()
+}
+
+test "result streams stop at one hundred thousand values" {
+    let items = std.buf.new<std.json.Value>()
+    for n in 0..100000 { items.push(std.json.Value.Null) }
+    let value = std.json.Value.List { items: items.clone() }
+    let selected = select(value, ".[]")?
+    if selected is .List { items: results } { assert results.len() == 100000 } else { assert false }
+    items.push(std.json.Value.Null)
+    let overflow = std.json.Value.List { items: move items }
+    assert (try select(overflow, ".[]")) == Result.Err(Error.TooManyResults)
+    assert (try select(overflow, "map(.)")) == Result.Err(Error.TooManyResults)
+    assert std.json.encode(select(overflow, "map(select(false))")?) == "[]"
+}
+
+test "projection products and concatenated streams enforce the result cap" {
+    let items = std.buf.new<std.json.Value>()
+    for n in 0..317 { items.push(std.json.Value.Null) }
+    let value = std.json.Value.List { items: move items }
+    assert (try select(value, "{x: .[], y: .[]}")) == Result.Err(Error.TooManyResults)
+    let nested = data.core.list([value.clone(), value])?
+    assert std.json.encode(select(nested, ".[] | .[] | select(false)")?) == "null"
+    let half = std.buf.new<std.json.Value>()
+    for n in 0..50000 { half.push(std.json.Value.Null) }
+    let first = std.json.Value.List { items: half.clone() }
+    half.push(std.json.Value.Null)
+    let second = std.json.Value.List { items: move half }
+    assert (try select(data.core.list([first, second])?, ".[] | .[]")) == Result.Err(Error.TooManyResults)
+}

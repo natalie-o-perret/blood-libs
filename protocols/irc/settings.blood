@@ -1,0 +1,199 @@
+namespace irc.settings
+
+pub struct Endpoint { host: str, port: u16 }
+pub struct Server {
+    name: str = "irc.local", network: str = "LocalNet", listen: str = "127.0.0.1:6667",
+    tls_listen: str = "", tls_cert_file: str = "", tls_key_file: str = "", password: str = "",
+    motd: str = "Welcome to Blood IRC", max_clients: u64 = 1024,
+    ping_interval_ns: u64 = 30000000000, ping_timeout_ns: u64 = 30000000000,
+    history_file: str = "", history_limit: u64 = 500, caps: Vec<str> = [],
+}
+pub struct Client {
+    server: str, tls: bool = true, server_name: str = "", ca_file: str = "",
+    nick: str = "blood", user: str = "blood", real_name: str = "Blood IRC",
+    password: str = "", sasl_user: str = "", sasl_pass: str = "", sasl_mechanism: str = "PLAIN",
+    channels: Vec<str> = [],
+    capabilities: Vec<str> = [],
+}
+pub struct Network { name: str, client: Client, auto_connect: bool = false }
+pub struct Bouncer {
+    listen: str = "127.0.0.1:6668", tls_listen: str = "", tls_cert: str = "", tls_key: str = "",
+    users: Map<str, str> = Map.new<str, str>(), networks: Vec<Network> = [],
+    history_file: str = "", history_limit: u64 = 500,
+}
+pub struct Config { server: Option<Server> = .None, client: Option<Client> = .None, bouncer: Option<Bouncer> = .None }
+
+priv fn string(value: toml.Value, key: str, fallback: str) -> str fails { irc.Error } {
+    if value.get(key).is_none() { return fallback.clone() }
+    let .Some(text) = value.get_str(key) else { fail irc.Error.InvalidConfig }
+    if text.contains("\0") { fail irc.Error.InvalidConfig }
+    text.clone()
+}
+priv fn number(value: toml.Value, key: str, fallback: u64) -> u64 fails { irc.Error } {
+    if value.get(key).is_none() { return fallback }
+    let .Some(n) = value.get_int(key) else { fail irc.Error.InvalidConfig }
+    if n < 0 { fail irc.Error.InvalidConfig }
+    n.to_u64()
+}
+priv fn boolean(value: toml.Value, key: str, fallback: bool) -> bool fails { irc.Error } {
+    if value.get(key).is_none() { return fallback }
+    let .Some(flag) = value.get_bool(key) else { fail irc.Error.InvalidConfig }
+    flag
+}
+priv fn strings(value: toml.Value, key: str) -> Vec<str> fails { irc.Error } {
+    if value.get(key).is_none() { return [] }
+    let .Some(items) = value.get_array(key) else { fail irc.Error.InvalidConfig }
+    let out: Vec<str> = []
+    for item in items { if item is .Str(text) { out.push(text.clone()) } else { fail irc.Error.InvalidConfig } }
+    out
+}
+priv fn table(value: toml.Value) fails { irc.Error } { if !(value is .Table) { fail irc.Error.InvalidConfig } }
+
+pub fn endpoint(text: str) -> Endpoint fails { irc.Error } {
+    if !irc.safe(text) || text.contains(" ") || text.is_empty() { fail irc.Error.InvalidConfig }
+    if text.starts_with("[") {
+        let close = text.find("]:") ?? text.len()
+        if close == text.len() { fail irc.Error.InvalidConfig }
+        let host = text[1..close].clone()
+        let _ = try { std.sys.IpAddr.parse(host)? } catch { std.Malformed { .. } => fail irc.Error.InvalidHost }
+        return Endpoint { host, port: irc.config.port(text[close + 2..text.len()])? }
+    }
+    let colon = text.find(":") ?? text.len()
+    if colon == text.len() || text[colon + 1..text.len()].contains(":") { fail irc.Error.InvalidConfig }
+    Endpoint { host: if colon == 0 { "0.0.0.0" } else { text[0..colon].clone() }, port: irc.config.port(text[colon + 1..text.len()])? }
+}
+
+pub fn address(text: str) -> std.sys.SocketAddr fails { irc.Error } {
+    let target = endpoint(text)?
+    try { std.sys.SocketAddr.parse_ip(target.host, target.port)? } catch { std.Malformed { .. } => fail irc.Error.InvalidHost }
+}
+
+pub fn resolve(text: str) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } fails { irc.Error, std.sys.DnsError } {
+    let target = endpoint(text)?
+    let literal: Option<std.sys.IpAddr> = try std.sys.IpAddr.parse(target.host)
+    if literal is .Some(ip) { return [std.sys.SocketAddr.from_ip(ip, target.port)] }
+    let hosts = std.sys.Dns.resolve(target.host)?
+    try { std.sys.SocketAddr.from_dns(hosts, target.port)? } catch { std.Malformed { .. } => fail irc.Error.InvalidHost }
+}
+
+priv fn duration(value: toml.Value, key: str, fallback: u64) -> u64 fails { irc.Error } {
+    if value.get(key).is_none() { return fallback }
+    let text = string(value, key, "")?
+    let suffix: u64 = if text.ends_with("ms") { 2 } else { 1 }
+    if text.len() <= suffix { fail irc.Error.InvalidConfig }
+    let n = irc.dcc.uint(text[0..text.len() - suffix])?
+    let unit: u64 = if text.ends_with("ms") { 1000000 } else if text.ends_with("s") { 1000000000 } else if text.ends_with("m") { 60000000000 } else if text.ends_with("h") { 3600000000000 } else { fail irc.Error.InvalidConfig }
+    if n == 0 || n > 86400000000000 / unit { fail irc.Error.InvalidConfig }
+    n * unit
+}
+
+priv fn tls_pair(listen: str, cert: str, key: str) fails { irc.Error } {
+    if cert.is_empty() != key.is_empty() || !listen.is_empty() && cert.is_empty() { fail irc.Error.InvalidConfig }
+}
+
+priv fn read_server(value: toml.Value) -> Server fails { irc.Error } {
+    table(value)?
+    if value.get("account").is_some() || value.get("oper").is_some() { fail irc.Error.UnsupportedBcrypt }
+    let out = Server {
+        name: string(value, "name", "irc.local")?, network: string(value, "network", "LocalNet")?,
+        listen: string(value, "listen", "127.0.0.1:6667")?, tls_listen: string(value, "tls_listen", "")?,
+        tls_cert_file: string(value, "tls_cert_file", "")?, tls_key_file: string(value, "tls_key_file", "")?,
+        password: string(value, "password", "")?, motd: string(value, "motd", "Welcome to Blood IRC")?,
+        max_clients: number(value, "max_clients", 1024)?, ping_interval_ns: duration(value, "ping_interval", 30000000000)?,
+        ping_timeout_ns: duration(value, "ping_timeout", 30000000000)?, history_file: string(value, "history_file", "")?,
+        history_limit: number(value, "history_limit", 500)?, caps: strings(value, "caps")?,
+    }
+    let _ = irc.server.start(out.name)?
+    if out.network.is_empty() || out.network.len() > 64 || !irc.safe(out.network) || out.max_clients == 0 || out.max_clients > 10000 || out.history_limit > 10000 { fail irc.Error.InvalidConfig }
+    for line in out.motd.lines() { if line.len() > 350 || !irc.safe(line) { fail irc.Error.InvalidConfig } }
+    let supported = irc.network.capabilities()
+    for cap in out.caps { if !supported.contains(cap) { fail irc.Error.InvalidConfig } }
+    if out.listen.is_empty() && out.tls_listen.is_empty() { fail irc.Error.InvalidConfig }
+    if !out.listen.is_empty() { let _ = address(out.listen)? }
+    if !out.tls_listen.is_empty() { let _ = address(out.tls_listen)? }
+    tls_pair(out.tls_listen, out.tls_cert_file, out.tls_key_file)?
+    if value.get("sts").is_some() { fail irc.Error.UnsupportedExternal }
+    out
+}
+
+priv fn read_client(value: toml.Value) -> Client fails { irc.Error } {
+    table(value)?
+    let out = Client {
+        server: string(value, "server", "")?, tls: boolean(value, "tls", true)?,
+        server_name: string(value, "server_name", "")?, ca_file: string(value, "ca_file", "")?,
+        nick: string(value, "nick", "blood")?, user: string(value, "user", "blood")?,
+        real_name: string(value, "realname", "Blood IRC")?, password: string(value, "password", "")?,
+        sasl_user: string(value, "sasl_user", "")?, sasl_pass: string(value, "sasl_pass", "")?,
+        sasl_mechanism: irc.upper(string(value, "sasl_mechanism", "PLAIN")?), channels: strings(value, "channels")?, capabilities: strings(value, "caps")?,
+    }
+    let _ = endpoint(out.server)?
+    if out.sasl_user.is_empty() != out.sasl_pass.is_empty() || !out.sasl_user.is_empty() && !out.tls { fail irc.Error.InvalidConfig }
+    if out.sasl_mechanism == "EXTERNAL" { fail irc.Error.UnsupportedExternal }
+    if out.sasl_mechanism != "PLAIN" && out.sasl_mechanism != "SCRAM-SHA-256" && out.sasl_mechanism != "SCRAM-SHA-512" { fail irc.Error.InvalidConfig }
+    let _ = client(out)?
+    for channel in out.channels { if !irc.valid_channel(channel) { fail irc.Error.InvalidConfig } }
+    out
+}
+
+pub fn client(config: Client) -> irc.client.Config fails { irc.Error } {
+    let credentials: Option<irc.client.Credentials> = if config.sasl_user.is_empty() { .None }
+        else if config.sasl_mechanism == "PLAIN" { .Some(.Plain { user: config.sasl_user.clone(), password: config.sasl_pass.clone() }) }
+        else { .Some(.Scram { hash: if config.sasl_mechanism == "SCRAM-SHA-512" { .Sha512 } else { .Sha256 }, user: config.sasl_user.clone(), password: config.sasl_pass.clone() }) }
+    let out = irc.client.Config { nick: config.nick.clone(), user: config.user.clone(), real_name: config.real_name.clone(),
+        password: config.password.clone(), sasl: move credentials, secure: config.tls, capabilities: config.capabilities.clone() }
+    let _ = irc.client.start(out)?
+    out
+}
+
+priv fn read_bouncer(value: toml.Value) -> Bouncer fails { irc.Error } {
+    table(value)?
+    let out = Bouncer { listen: string(value, "listen", "127.0.0.1:6668")?, tls_listen: string(value, "tls_listen", "")?,
+        tls_cert: string(value, "tls_cert", "")?, tls_key: string(value, "tls_key", "")? }
+    tls_pair(out.tls_listen, out.tls_cert, out.tls_key)?
+    if out.listen.is_empty() && out.tls_listen.is_empty() { fail irc.Error.InvalidConfig }
+    if !out.listen.is_empty() { let _ = address(out.listen)? }
+    if !out.tls_listen.is_empty() { let _ = address(out.tls_listen)? }
+    let .Some(users) = value.get_array("user") else { fail irc.Error.InvalidConfig }
+    for entry in users {
+        let name = string(entry, "name", "")?
+        let password = string(entry, "password", "")?
+        if password.starts_with("$2a$") || password.starts_with("$2b$") || password.starts_with("$2y$") { fail irc.Error.UnsupportedBcrypt }
+        if !irc.config.valid_account(name) || !irc.config.valid_token(password) || out.users.contains(name) || out.users.len() >= 128 { fail irc.Error.InvalidConfig }
+        out.users.insert(name, password)
+    }
+    let .Some(networks) = value.get_array("network") else { fail irc.Error.InvalidConfig }
+    let seen = Set.new<str>()
+    for entry in networks {
+        let name = string(entry, "name", "")?
+        if !irc.config.valid_account(name) || !seen.insert(name.clone()) || out.networks.len() >= 32 { fail irc.Error.InvalidConfig }
+        out.networks.push(Network { name, client: read_client(entry)?, auto_connect: boolean(entry, "auto_connect", false)? })
+    }
+    if out.users.len() == 0 || out.networks.is_empty() { fail irc.Error.InvalidConfig }
+    for name in out.users.keys_view() {
+        for network in out.networks { if name.len() + network.name.len() + (out.users.get(name) ?? "").len() + 2 > 128 { fail irc.Error.InvalidConfig } }
+    }
+    if value.get("history") is .Some(history) {
+        let backend = string(history, "backend", "memory")?
+        if backend != "memory" && backend != "file" { fail irc.Error.UnsupportedBackend }
+        out.history_file = if backend == "file" { string(history, "dsn", "")? } else { "" }
+        if backend == "file" && out.history_file.is_empty() { fail irc.Error.InvalidConfig }
+        out.history_limit = number(history, "limit", 500)?
+    }
+    if out.history_limit > 10000 { fail irc.Error.InvalidConfig }
+    out
+}
+
+pub fn parse(text: str) -> Config fails { irc.Error } {
+    let doc = try { toml.parse(text)? } catch { _ => fail irc.Error.InvalidConfig }
+    let out = Config {}
+    if doc.get("server") is .Some(value) { out.server = .Some(read_server(value)?) }
+    if doc.get("client") is .Some(value) { out.client = .Some(read_client(value)?) }
+    if doc.get("bouncer") is .Some(value) { out.bouncer = .Some(read_bouncer(value)?) }
+    if out.server.is_none() && out.client.is_none() && out.bouncer.is_none() { fail irc.Error.InvalidConfig }
+    out
+}
+
+pub fn load(path: str) -> Config needs { std.sys.Fs } fails { irc.Error, std.sys.IoError } {
+    let text = try { std.sys.Fs.read_text(path)? } catch { std.Malformed { .. } => fail irc.Error.InvalidConfig, _ => ? }
+    parse(text)?
+}

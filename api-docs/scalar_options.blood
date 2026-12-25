@@ -1,0 +1,124 @@
+namespace api_docs.scalar
+
+@derive(std.Json)
+priv struct SourceWire {
+    @std.Json(omit_empty: true) url: Option<str> = .None,
+    @std.Json(omit_empty: true) title: Option<str> = .None,
+    @std.Json(omit_empty: true) slug: Option<str> = .None,
+    @std.Json(omit_empty: true) default: Option<bool> = .None,
+}
+
+priv fn source_wire(source: Source) -> SourceWire {
+    SourceWire {
+        url: if source.url.is_empty() { .None } else { .Some(source.url.clone()) },
+        title: if source.title.is_empty() { .None } else { .Some(source.title.clone()) },
+        slug: if source.slug.is_empty() { .None } else { .Some(source.slug.clone()) },
+        default: if source.default { .Some(true) } else { .None },
+    }
+}
+
+priv fn source_from_wire(wire: SourceWire) -> Source {
+    Source { url: (wire.url ?? "").clone(), title: (wire.title ?? "").clone(), slug: (wire.slug ?? "").clone(), default: wire.default ?? false }
+}
+
+impl std.Json for Source {
+    fn to_json(source: Self, mut out: [u8], mut at: u64) { std.Json.to_json<SourceWire>(source_wire(source), mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        source_from_wire(std.Json.from_json<SourceWire>(bytes, mut at)?)
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        source_from_wire(std.Json.from_json_at<SourceWire>(bytes, mut at, depth)?)
+    }
+    fn absent() -> Self fails { std.json.Bad } { Source {} }
+}
+
+@derive(Copy, Eq)
+pub enum Flag { DisableAgent, DisableMCP, HideClientButton, HideModels, HideDownloadButton, HideSearch, ShowOperationID, DarkMode, LightMode }
+
+pub fn Options.with_spec_url(mut options: Options, url: str) {
+    options.spec_url = url.clone()
+    options.sources.clear()
+    options.use_sources = false
+    let _ = options.extra.remove("sources")
+    let _ = options.extra.remove("url")
+}
+
+pub fn Options.with_sources(mut options: Options, sources: Vec<Source>) {
+    options.sources = sources.clone()
+    options.use_sources = true
+    let _ = options.extra.remove("url")
+    let _ = options.extra.remove("sources")
+}
+
+pub fn Options.add_custom_css(mut options: Options, css: str) {
+    if !options.custom_css.is_empty() { options.custom_css.push("\n") }
+    options.custom_css.push(css)
+}
+
+pub fn Options.apply_flags(mut options: Options, flags: Vec<Flag>) {
+    for flag in flags {
+        match flag {
+            .DisableAgent => options.disable_agent = true,
+            .DisableMCP => options.disable_mcp = true,
+            .HideClientButton => options.hide_client_button = true,
+            .HideModels => options.hide_models = true,
+            .HideDownloadButton => options.hide_download_button = true,
+            .HideSearch => options.hide_search = true,
+            .ShowOperationID => options.show_operation_id = true,
+            .DarkMode => options.dark_mode = true,
+            .LightMode => {},
+        }
+    }
+    if flags.contains(.LightMode) { options.dark_mode = false }
+}
+
+pub struct CustomTheme { priv variables: Map<str, str> = Map.new() }
+pub fn CustomTheme.new() -> CustomTheme { CustomTheme {} }
+pub fn CustomTheme.var(mut theme: CustomTheme, property: str, value: str) { theme.variables.insert(property.clone(), value.clone()) }
+pub fn CustomTheme.css(theme: CustomTheme) -> str {
+    if theme.variables.is_empty() { return "" }
+    let out = ".light-mode, .dark-mode {\n"
+    theme.variables.for_each { property, value => out.push("  $property: $value;\n") }
+    out.push("}")
+    out
+}
+pub fn Options.add_custom_theme(mut options: Options, theme: CustomTheme) {
+    let css = theme.css()
+    if !css.is_empty() { options.add_custom_css(css) }
+}
+
+pub fn Options.go_defaults() -> Options { Options { dark_mode: true, js_url: "/scalar.js" } }
+
+pub fn CustomTheme.text(mut t: CustomTheme, v: str) { t.var("--scalar-color-1", v) }
+pub fn CustomTheme.text_secondary(mut t: CustomTheme, v: str) { t.var("--scalar-color-2", v) }
+pub fn CustomTheme.text_muted(mut t: CustomTheme, v: str) { t.var("--scalar-color-3", v) }
+pub fn CustomTheme.text_disabled(mut t: CustomTheme, v: str) { t.var("--scalar-color-disabled", v) }
+pub fn CustomTheme.text_ghost(mut t: CustomTheme, v: str) { t.var("--scalar-color-ghost", v) }
+pub fn CustomTheme.accent(mut t: CustomTheme, v: str) { t.var("--scalar-color-accent", v) }
+pub fn CustomTheme.accent_background(mut t: CustomTheme, v: str) { t.var("--scalar-background-accent", v) }
+pub fn CustomTheme.background(mut t: CustomTheme, v: str) { t.var("--scalar-background-1", v) }
+pub fn CustomTheme.background_secondary(mut t: CustomTheme, v: str) { t.var("--scalar-background-2", v) }
+pub fn CustomTheme.background_tertiary(mut t: CustomTheme, v: str) { t.var("--scalar-background-3", v) }
+pub fn CustomTheme.border(mut t: CustomTheme, v: str) { t.var("--scalar-border-color", v) }
+pub fn CustomTheme.colour_green(mut t: CustomTheme, v: str) { t.var("--scalar-color-green", v) }
+pub fn CustomTheme.colour_red(mut t: CustomTheme, v: str) { t.var("--scalar-color-red", v) }
+pub fn CustomTheme.colour_yellow(mut t: CustomTheme, v: str) { t.var("--scalar-color-yellow", v) }
+pub fn CustomTheme.colour_blue(mut t: CustomTheme, v: str) { t.var("--scalar-color-blue", v) }
+pub fn CustomTheme.colour_orange(mut t: CustomTheme, v: str) { t.var("--scalar-color-orange", v) }
+pub fn CustomTheme.colour_purple(mut t: CustomTheme, v: str) { t.var("--scalar-color-purple", v) }
+pub fn CustomTheme.font(mut t: CustomTheme, v: str) { t.var("--scalar-font", v) }
+pub fn CustomTheme.font_code(mut t: CustomTheme, v: str) { t.var("--scalar-font-code", v) }
+pub fn CustomTheme.radius(mut t: CustomTheme, v: str) { t.var("--scalar-radius", v) }
+pub fn CustomTheme.radius_lg(mut t: CustomTheme, v: str) { t.var("--scalar-radius-lg", v) }
+pub fn CustomTheme.radius_xl(mut t: CustomTheme, v: str) { t.var("--scalar-radius-xl", v) }
+pub fn CustomTheme.sidebar_background(mut t: CustomTheme, v: str) { t.var("--scalar-sidebar-background-1", v) }
+pub fn CustomTheme.sidebar_text(mut t: CustomTheme, v: str) { t.var("--scalar-sidebar-color-1", v) }
+pub fn CustomTheme.sidebar_text_secondary(mut t: CustomTheme, v: str) { t.var("--scalar-sidebar-color-2", v) }
+pub fn CustomTheme.sidebar_accent(mut t: CustomTheme, v: str) { t.var("--scalar-sidebar-color-accent", v) }
+pub fn CustomTheme.sidebar_border(mut t: CustomTheme, v: str) { t.var("--scalar-sidebar-border-color", v) }
+pub fn CustomTheme.sidebar_item_hover_background(mut t: CustomTheme, v: str) { t.var("--scalar-sidebar-item-hover-background", v) }
+pub fn CustomTheme.sidebar_item_hover_colour(mut t: CustomTheme, v: str) { t.var("--scalar-sidebar-item-hover-color", v) }
+pub fn CustomTheme.sidebar_item_active_background(mut t: CustomTheme, v: str) { t.var("--scalar-sidebar-item-active-background", v) }
+pub fn CustomTheme.sidebar_search_background(mut t: CustomTheme, v: str) { t.var("--scalar-sidebar-search-background", v) }
+pub fn CustomTheme.sidebar_search_border(mut t: CustomTheme, v: str) { t.var("--scalar-sidebar-search-border-color", v) }
+pub fn CustomTheme.sidebar_search_colour(mut t: CustomTheme, v: str) { t.var("--scalar-sidebar-search-color", v) }

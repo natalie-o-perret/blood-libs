@@ -1,0 +1,73 @@
+namespace data.codec
+
+priv fn kinds(parts: Vec<data.highlight.Token>) -> Vec<data.highlight.Kind> {
+    let out: Vec<data.highlight.Kind> = []
+    for token in parts { out.push(token.kind) }
+    out
+}
+
+priv fn source(parts: Vec<data.highlight.Token>) -> str {
+    let out = ""
+    for token in parts { out.push(token.text) }
+    out
+}
+
+test "highlight palette terminal safety and colour policy" {
+    assert data.highlight.render([data.highlight.Token { kind: .Key, text: "name" }], true) == "\u{1b}[36mname\u{1b}[0m"
+    assert data.highlight.render([data.highlight.Token { kind: .Plain, text: "\n\t\u{1b}[31m\u{9b}" }], true) == "\n\t\\u001b[31m\\u009b"
+    assert data.highlight.layout("é😀\n\r\t\u{1b}\u{7f}\u{9b}") == "é😀\n\r\t\\u001b\\u007f\\u009b"
+    assert data.terminal_color.enabled(.Auto, data.terminal_color.Context { is_terminal: true, no_color: "", term: "xterm-256color" })
+    for context in [data.terminal_color.Context { is_terminal: false, no_color: "", term: "xterm" }, data.terminal_color.Context { is_terminal: true, no_color: "0", term: "xterm" }, data.terminal_color.Context { is_terminal: true, no_color: "", term: "dumb" }] { assert !data.terminal_color.enabled(.Auto, context) }
+    assert data.terminal_color.enabled(.Always, data.terminal_color.Context { is_terminal: false, no_color: "1", term: "dumb" })
+    assert !data.terminal_color.enabled(.Never, data.terminal_color.Context { is_terminal: true, no_color: "", term: "xterm" })
+}
+
+test "JSON highlighting validates syntax and keeps all source bytes in tokens" {
+    assert data.json_highlight.render("{\"x\":1}", true)? == "{\u{1b}[36m\"x\"\u{1b}[0m:\u{1b}[33m1\u{1b}[0m}"
+    assert (try data.json_highlight.render("[1,]", true)).err() == .Some(Error.InvalidJson(3))
+    assert data.json_highlight.render("\"é😀\u{9b}\"", false)? == "\"é😀\\u009b\""
+    for text in ["null", "true", "false", "-12.5E-03", "[]", "{}", "\"\\ud800\"", "{\"é😀\": [\"x:y\", {}, 9007199254740993]}", " \r\n{\"z\":1.00e+9, \"z\":-0,\"a\":[]}\t"] {
+        assert source(data.json_highlight.tokens(text)?) == text
+        assert data.json_highlight.render(text, false)? == text
+    }
+    assert kinds(data.json_highlight.tokens("{\"a\" \n: [\"b\",true,false,null]}")?) == [.Punctuation, .Key, .Plain, .Punctuation, .Plain, .Punctuation, .String, .Punctuation, .Boolean, .Punctuation, .Boolean, .Punctuation, .Null, .Punctuation, .Punctuation]
+}
+
+test "TOML highlighting context comments keys scalars and version validation" {
+    assert data.toml_highlight.render("x=1", true)? == "\u{1b}[36mx\u{1b}[0m=\u{1b}[33m1\u{1b}[0m"
+    assert kinds(data.toml_highlight.tokens("x={a=true,b=[1,2],c='ok'}")?) == [.Key, .Punctuation, .Punctuation, .Key, .Punctuation, .Boolean, .Punctuation, .Key, .Punctuation, .Punctuation, .Number, .Punctuation, .Number, .Punctuation, .Punctuation, .Key, .Punctuation, .String, .Punctuation]
+    for text in ["", "# comment", "'a.b'.c = { x = 'y' }\n[a]\nx = false", "x = [true, # comment\n 'hello', 1_000, +2.5e+4,]\n", "# hello\r\n[server.main]\r\nport = 0x1f90 # keep\r\nname = 'é😀'\r\nitems = [{a.b = true}, [false, 1_000]]\r\n"] {
+        assert source(data.toml_highlight.tokens(text)?) == text
+        assert data.toml_highlight.render(text, false)? == text
+    }
+    let newer = "x={\n# inside\n a=\"\\e\\xE9\",\n b=[true, false],\n}\n"
+    assert data.toml_highlight.render_version(newer, .V1_1, false)? == newer
+    assert (try data.toml_highlight.render(newer, true)).is_err()
+    assert data.toml_highlight.render("x=\"\u{9b}\"", false)? == "x=\"\\u009b\""
+}
+
+test "XML highlighting preserves mixed content CDATA declarations and Unicode names" {
+    assert data.xml_highlight.render("<r/>", true)? == "<\u{1b}[34mr\u{1b}[0m/>"
+    assert kinds(data.xml_highlight.tokens("<r x='y'>hi<b/></r>")?) == [.Punctuation, .Tag, .Plain, .Attribute, .Punctuation, .String, .Punctuation, .Plain, .Punctuation, .Tag, .Punctuation, .Punctuation, .Punctuation, .Tag, .Punctuation]
+    for text in ["\u{feff}<?xml version='1.0'?><!--before-->\r\n<é:根 xmlns:é='urn:x' title=\"a>b\">Hi <b/> &amp; <![CDATA[x<y]]></é:根><?done data?>", "<r a='&amp;' b=\"&quot;\">&lt;&#x1f600;</r>", "<!-- <fake/> --><r><![CDATA[</fake>]]></r><!--after-->", "<根 атрибут='é😀'/>"] {
+        assert source(data.xml_highlight.tokens(text)?) == text
+        assert data.xml_highlight.render(text, false)? == text
+    }
+    let newer = "<?xml version='1.1'?><r\u{85}x='y'\u{2028}z='v'>&#1;</r>"
+    assert source(data.xml_highlight.tokens_version(newer, .V1_1)?) == newer
+    assert (try data.xml_highlight.render("<a></b>", true)).is_err()
+}
+
+test "YAML highlighting versioned scalar colours and original source" {
+    assert data.yaml_highlight.render("a: true", true)? == "\u{1b}[36ma\u{1b}[0m: \u{1b}[35mtrue\u{1b}[0m"
+    assert kinds(data.yaml_highlight.tokens_version("yes", .V1_1)?) == [.Boolean]
+    assert kinds(data.yaml_highlight.tokens_version("yes", .V1_2)?) == [.String]
+    assert kinds(data.yaml_highlight.tokens("{a: [true, 1], b: null}")?) == [.Punctuation, .Key, .Punctuation, .Plain, .Punctuation, .Boolean, .Punctuation, .Plain, .Number, .Punctuation, .Punctuation, .Plain, .Key, .Punctuation, .Plain, .Null, .Punctuation]
+    for text in ["", "# comment\n", "full name: Jane Doe # keep\n", "a: :foo\nb: ---\nc: ...\n", "{a: [{b: 1}, 2], c: null}", "{\"a\":1, :foo: value, empty:}", "[https://example.test/x#fragment, 'it''s Roc', \"# inside\"]", "- name: Alex\n  admin: false\n- name: Sam\n  admin: true\n", "items:\n- one\n- two\nnext: yes"] {
+        assert source(data.yaml_highlight.tokens(text)?) == text
+        assert data.yaml_highlight.render(text, false)? == text
+    }
+    let legacy = "%YAML 1.1 # version\u{85}---\u{2028}a: yes\u{2029}b: 012\r"
+    assert source(data.yaml_highlight.tokens_version(legacy, .V1_1)?) == legacy
+    assert data.yaml_highlight.render("a: \"\u{9b}\"", false)? == "a: \"\\u009b\""
+}

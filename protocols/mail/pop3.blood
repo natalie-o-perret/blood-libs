@@ -1,0 +1,47 @@
+namespace mail.pop3
+
+pub enum Command { User(str), Pass(str), Stat, ListAll, List(u32), UidlAll, Uidl(u32), Retr(u32), Dele(u32), Top { id: u32, count: u32 }, Rset, Noop, Capa, Stls, Quit }
+@derive(Eq)
+pub struct Reply { ok: bool, text: str }
+pub struct Read { reply: Reply, consumed: u64 }
+pub struct Multi { reply: Reply, body: Vec<u8>, consumed: u64 }
+
+pub fn command(value: Command) -> str fails { mail.Error } {
+    let raw = match value {
+        .User(name) => "USER ${argument(name, false)?}", .Pass(password) => "PASS ${argument(password, true)?}",
+        .Stat => "STAT", .ListAll => "LIST", .UidlAll => "UIDL", .Rset => "RSET", .Noop => "NOOP", .Capa => "CAPA", .Stls => "STLS", .Quit => "QUIT",
+        .List(id) => numbered("LIST", id)?, .Uidl(id) => numbered("UIDL", id)?,
+        .Retr(id) => numbered("RETR", id)?, .Dele(id) => numbered("DELE", id)?,
+        .Top { id, count } => "${numbered("TOP", id)?} ${count}",
+    }
+    mail.wire.line(raw, 255)?
+}
+
+pub fn read(buffer: [u8]) -> Read fails { mail.Error } {
+    let at: u64 = 0
+    let line = mail.wire.text(mail.wire.read(buffer, mut at, 512)?)?
+    let ok = line == "+OK" || line.starts_with("+OK ")
+    if !ok && line != "-ERR" && !line.starts_with("-ERR ") { fail .InvalidReply }
+    let skip: u64 = if ok { 4 } else { 5 }
+    let text = if line.len() >= skip { line[skip..line.len()].clone() } else { "" }
+    Read { reply: Reply { ok, text: move text }, consumed: at }
+}
+
+pub fn read_multi(buffer: [u8], limit: u64) -> Multi fails { mail.Error } {
+    let status = read(buffer)?
+    if !status.reply.ok { return Multi { reply: move status.reply, body: [], consumed: status.consumed } }
+    let block = mail.dots.read(buffer[status.consumed..buffer.len()], limit)?
+    Multi { reply: move status.reply, body: move block.body, consumed: status.consumed + block.consumed }
+}
+
+priv fn argument(text: str, allow_space: bool) -> str fails { mail.Error } {
+    if text.is_empty() { fail .InvalidCommand }
+    let minimum: u8 = if allow_space { 32 } else { 33 }
+    for i in 0..text.len() { if text.byte(i) < minimum || text.byte(i) > 126 { fail .InvalidCommand } }
+    text.clone()
+}
+
+priv fn numbered(name: str, id: u32) -> str fails { mail.Error } {
+    if id == 0 { fail .InvalidCommand }
+    "${name} ${id}"
+}

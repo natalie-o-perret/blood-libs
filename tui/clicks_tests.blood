@@ -1,0 +1,35 @@
+namespace tui.clicks;
+
+test "click classification source expectations" {
+    let point = tui.mouse.Event { x: 2, y: 3, button: .Primary, action: .Press }
+    let first = update(empty(), point, 100, 400)
+    assert first.click == .Single
+    assert update(first.state, point, 500, 400) == Result { state: .Empty, click: .Double }
+    assert update(first.state, point, 501, 400).click == .Single
+    assert update(first.state, point, 99, 400).click == .Single
+    assert update(first.state, point, 100, 0).click == .Single
+    assert update(first.state, tui.mouse.Event { x: 3, ..point }, 101, 400).click == .Single
+    assert update(first.state, tui.mouse.Event { button: .Secondary, ..point }, 101, 400).click == .Single
+    assert update(first.state, tui.mouse.Event { shift: true, ..point }, 101, 400).click == .Single
+    assert update(first.state, tui.mouse.Event { alt: true, ..point }, 101, 400).click == .Single
+    assert update(first.state, tui.mouse.Event { ctrl: true, ..point }, 101, 400).click == .Single
+    assert update(first.state, tui.mouse.Event { action: .Release, ..point }, 101, 400).state == first.state
+    assert update(first.state, tui.mouse.Event { action: .Move, x: 3, ..point }, 101, 400).state == .Empty
+    assert update(first.state, tui.mouse.Event { button: .WheelUp, ..point }, 101, 400) == Result { state: .Empty, click: .NoClick }
+    assert update(update(first.state, point, 101, 400).state, point, 102, 400).click == .Single
+}
+
+test "clicks buttons release retention and unsigned clock boundary" {
+    for button in [tui.mouse.Button.Primary, .Middle, .Secondary] {
+        let point = tui.mouse.Event { x: 0, y: 0, button, action: .Press }
+        let first = update(empty(), point, 0, 1)
+        let released = update(first.state, tui.mouse.Event { button: .NoButton, action: .Release, ..point }, 0, 1)
+        assert released.state == first.state
+        assert update(released.state, point, 1, 1).click == .Double
+        let last = update(empty(), point, 0xffffffffffffffff, 400)
+        assert update(last.state, point, 0, 400).click == .Single
+        assert update(last.state, point, 0xffffffffffffffff, 400).click == .Double
+    }
+    let other = tui.mouse.Event { x: 0, y: 0, button: .Other(128), action: .Press }
+    assert update(empty(), other, 0, 400).click == .NoClick
+}

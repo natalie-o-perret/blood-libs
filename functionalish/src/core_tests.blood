@@ -1,0 +1,76 @@
+namespace functionalish.tests;
+
+struct Double {}
+impl functionalish.seq.Transform<i64, i64> for Double { fn apply(mut s: Self, move x: i64) -> i64 { x * 2 } }
+struct Even {}
+impl functionalish.seq.Predicate<i64> for Even { fn accepts(mut s: Self, x: i64) -> bool { x % 2 == 0 } }
+
+test "real lazy iterator pipeline" {
+    let source = functionalish.seq.range_step(0, 1000000000, 1)
+    let filtered = functionalish.seq.filter(move source, Even {})
+    let mapped = functionalish.seq.map(move filtered, Double {})
+    let first = functionalish.seq.take(move mapped, 3)
+    let result: Vec<i64> = functionalish.seq.to_vec(move first)
+    assert result == [0i64, 4, 8]
+    let values = functionalish.seq.of_vec<str>(["one", "two"])
+    assert functionalish.seq.to_vec(move values) == ["one", "two"]
+    let repeated = functionalish.seq.cycle<i64>([1i64, 2])
+    let first = functionalish.seq.take(move repeated, 5)
+    assert functionalish.seq.to_vec(move first) == [1i64, 2, 1, 2, 1]
+}
+
+test "immutable list does not alias input or output" {
+    let input: Vec<str> = ["a", "b"]
+    let original = functionalish.list.List.from_vec(input)
+    input.set(0, "changed")?
+    let changed = original.append(["c"]).update_at(0, "x")?
+    let output = original.to_vec()
+    output.set(1, "changed")?
+    assert original.to_vec() == ["a", "b"]
+    assert changed.to_vec() == ["x", "b", "c"]
+    assert original.head() == .Some("a")
+    assert original.at(2).is_none()
+    let mapped = original.map { s => s.len() }
+    assert mapped.to_vec() == [1u64, 1]
+}
+
+test "immutable set algebra and deduplication" {
+    let a = functionalish.set.Set.from_vec<i64>([1i64, 2, 2, 3])
+    let b = functionalish.set.Set.from_vec<i64>([3i64, 4])
+    assert a.len() == 3
+    assert a.union(b).len() == 4
+    assert a.intersect(b).to_vec() == [3i64]
+    assert a.difference(b).len() == 2
+    assert a.symmetric_difference(b).len() == 3
+    assert a.add([4i64]).remove([1i64]).contains(4)
+    assert a.contains(1) && !a.contains(4)
+    assert a.is_subset(a.union(b))
+    assert a.map { x => x % 2 }.len() == 2
+}
+
+test "validation accumulates errors in argument order" {
+    let a: Result<i64, Vec<str>> = .Err(["a1", "a2"])
+    let b: Result<i64, Vec<str>> = .Ok(2)
+    let c: Result<i64, Vec<str>> = .Err(["c"])
+    let combined = functionalish.validation.map3(move a, move b, move c) { move x, move y, move z => x + y + z }
+    assert combined == .Err(["a1", "a2", "c"])
+    let visited: u64 = 0
+    let xs: Vec<i64> = [1, 2, 3]
+    let combined = functionalish.validation.traverse(xs) { x =>
+        visited += 1
+        let errors: Vec<str> = ["bad:$x"]
+        if x == 2 { Result<i64, Vec<str>>.Ok(x) } else { .Err(move errors) }
+    }
+    assert visited == 3
+    assert combined == .Err(["bad:1", "bad:3"])
+}
+
+test "kv preserves collisions until last-wins materialisation" {
+    let pairs: Vec<(str, i64)> = [("a", 1), ("b", 2), ("a", 3)]
+    assert functionalish.kv.keys(pairs) == ["a", "b", "a"]
+    let mapped = functionalish.kv.map_values(pairs) { n => n * 10 }
+    let m = functionalish.kv.to_map(move mapped)
+    assert m.len() == 2 && m.get("a")? == 30
+    let filtered = functionalish.kv.filter(pairs) { _, n => n > 1 }
+    assert functionalish.kv.fold(filtered, 0i64) { sum, _, n => sum + n } == 5
+}

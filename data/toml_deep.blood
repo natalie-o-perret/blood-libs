@@ -1,0 +1,211 @@
+namespace data.toml
+
+// The native TOML parser stops at 64 levels. This bounded subset path preserves Roc's 128-level contract.
+priv fn decode_deep(text: str, version: Version) -> std.json.Value fails { data.codec.Error } {
+    let root = std.json.object().finish()
+    let section: Vec<str> = []
+    let declared: Vec<Vec<str>> = []
+    let assigned: Vec<Vec<str>> = []
+    let dotted: Vec<Vec<str>> = []
+    let at = 0u64
+    loop {
+        at = deep_space(text, at, true)?
+        if at == text.len() { return data.json.canonical(root, 0)? }
+        let start = at
+        if text.byte(at) == '[' {
+            if at + 1 < text.len() && text.byte(at + 1) == '[' { fail data.codec.Error.UnsupportedToml(at) }
+            at = deep_horizontal(text, at + 1)
+            let path = deep_key(text, mut at, version)?
+            if path.len() >= 128 { fail data.codec.Error.TooDeep }
+            if at == text.len() || text.byte(at) != ']' || declared.contains(path) || dotted.contains(path) || deep_assigned(assigned, path) { fail data.codec.Error.InvalidToml(start) }
+            root = deep_put(root, path, 0, std.json.object().finish(), true, start)?
+            section = path.clone()
+            declared.push(path)
+            at += 1
+        } else {
+            let keys = deep_key(text, mut at, version)?
+            let path = section.clone()
+            for key in keys { path.push(key.clone()) }
+            if path.len() > 128 { fail data.codec.Error.TooDeep }
+            if at == text.len() || text.byte(at) != '=' || deep_assigned(assigned, path) { fail data.codec.Error.InvalidToml(start) }
+            at = deep_horizontal(text, at + 1)
+            let value = deep_value(text, mut at, path.len(), version)?
+            root = deep_put(root, path, 0, value, false, start)?
+            assigned.push(path)
+            for count in 1..keys.len() {
+                let implicit = section.clone()
+                for i in 0..count { implicit.push(keys[i].clone()) }
+                dotted.push(implicit)
+            }
+        }
+        at = deep_horizontal(text, at)
+        if at < text.len() && text.byte(at) != '\n' && text.byte(at) != '#' && !(text.byte(at) == '\r' && at + 1 < text.len() && text.byte(at + 1) == '\n') { fail data.codec.Error.InvalidToml(at) }
+    }
+}
+
+priv fn deep_assigned(assigned: Vec<Vec<str>>, path: Vec<str>) -> bool {
+    for parent in assigned {
+        if parent.len() > path.len() { continue }
+        let prefix = true
+        for i in 0..parent.len() { if parent[i] != path[i] { prefix = false } }
+        if prefix { return true }
+    }
+    false
+}
+
+priv fn deep_horizontal(text: str, start: u64) -> u64 {
+    let at = start
+    while at < text.len() && (text.byte(at) == ' ' || text.byte(at) == '\t') { at += 1 }
+    at
+}
+
+priv fn deep_space(text: str, start: u64, multiline: bool) -> u64 fails { data.codec.Error } {
+    let at = start
+    loop {
+        at = deep_horizontal(text, at)
+        if !multiline || at == text.len() { return at }
+        if text.byte(at) == '\n' { at += 1 }
+        else if text.byte(at) == '\r' && at + 1 < text.len() && text.byte(at + 1) == '\n' { at += 2 }
+        else if text.byte(at) == '#' {
+            while at < text.len() && text.byte(at) != '\r' && text.byte(at) != '\n' {
+                let c = text.byte(at)
+                if c < 32 && c != 9 || c == 127 { fail data.codec.Error.InvalidToml(at) }
+                at += 1
+            }
+        } else { return at }
+    }
+}
+
+priv fn deep_quote_end(text: str, start: u64) -> u64 fails { data.codec.Error } {
+    let quote = text.byte(start)
+    if start + 2 < text.len() && text.byte(start + 1) == quote && text.byte(start + 2) == quote { fail data.codec.Error.UnsupportedToml(start) }
+    let at = start + 1
+    let escaped = false
+    while at < text.len() {
+        let c = text.byte(at)
+        if c == '\n' || c == '\r' { fail data.codec.Error.InvalidToml(at) }
+        if escaped { escaped = false }
+        else if quote == '"' && c == '\\' { escaped = true }
+        else if c == quote { return at + 1 }
+        at += 1
+    }
+    fail data.codec.Error.InvalidToml(at)
+}
+
+priv fn deep_atom(text: str, start: u64, end: u64, version: Version) -> std.json.Value fails { data.codec.Error } {
+    let raw = text[start..end].clone()
+    let value = try { decode_version("x = ${raw}", version)? } catch {
+        data.codec.Error.InvalidToml { at } => fail data.codec.Error.InvalidToml(start + if at >= 4 { at - 4 } else { 0 }),
+        data.codec.Error.UnsupportedToml { at } => fail data.codec.Error.UnsupportedToml(start + if at >= 4 { at - 4 } else { 0 }),
+        _ => ?,
+    }
+    try { data.core.field(value, "x")? } catch {
+        data.traversal.Error.TooDeep => fail data.codec.Error.TooDeep,
+    }
+}
+
+priv fn deep_key(text: str, mut at: u64, version: Version) -> Vec<str> fails { data.codec.Error } {
+    let path: Vec<str> = []
+    loop {
+        if path.len() >= 128 { fail data.codec.Error.TooDeep }
+        if at == text.len() { fail data.codec.Error.InvalidToml(at) }
+        let start = at
+        if text.byte(at) == '"' || text.byte(at) == '\'' {
+            at = deep_quote_end(text, at)?
+            let .Str(key) = deep_atom(text, start, at, version)? else { fail data.codec.Error.InvalidToml(start) }
+            path.push(key.clone())
+        } else {
+            while at < text.len() {
+                let c = text.byte(at)
+                if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-') { break }
+                at += 1
+            }
+            if at == start { fail data.codec.Error.InvalidToml(at) }
+            path.push(text[start..at].clone())
+        }
+        at = deep_horizontal(text, at)
+        if at == text.len() || text.byte(at) != '.' { return path }
+        at = deep_horizontal(text, at + 1)
+    }
+}
+
+priv fn deep_value(text: str, mut at: u64, depth: u64, version: Version) -> std.json.Value fails { data.codec.Error } {
+    if at == text.len() { fail data.codec.Error.InvalidToml(at) }
+    let start = at
+    let c = text.byte(at)
+    if c == '"' || c == '\'' {
+        at = deep_quote_end(text, at)?
+        return deep_atom(text, start, at, version)?
+    }
+    if c == '[' {
+        if depth >= 128 { fail data.codec.Error.TooDeep }
+        let items = std.buf.new<std.json.Value>()
+        at = deep_space(text, at + 1, true)?
+        loop {
+            if at < text.len() && text.byte(at) == ']' {
+                at += 1
+                return .List(move items)
+            }
+            items.push(deep_value(text, mut at, depth + 1, version)?)
+            at = deep_space(text, at, true)?
+            if at < text.len() && text.byte(at) == ']' {
+                at += 1
+                return .List(move items)
+            }
+            if at == text.len() || text.byte(at) != ',' { fail data.codec.Error.InvalidToml(at) }
+            at = deep_space(text, at + 1, true)?
+        }
+    }
+    if c == '{' {
+        if depth >= 128 { fail data.codec.Error.TooDeep }
+        let root = std.json.object().finish()
+        let assigned: Vec<Vec<str>> = []
+        at = deep_space(text, at + 1, version == .V1_1)?
+        loop {
+            if at < text.len() && text.byte(at) == '}' {
+                at += 1
+                return root
+            }
+            let key_at = at
+            let path = deep_key(text, mut at, version)?
+            if depth + path.len() > 128 { fail data.codec.Error.TooDeep }
+            if at == text.len() || text.byte(at) != '=' || deep_assigned(assigned, path) { fail data.codec.Error.InvalidToml(at) }
+            at = deep_horizontal(text, at + 1)
+            let value = deep_value(text, mut at, depth + path.len(), version)?
+            root = deep_put(root, path, 0, value, false, key_at)?
+            assigned.push(path)
+            at = deep_space(text, at, version == .V1_1)?
+            if at < text.len() && text.byte(at) == '}' {
+                at += 1
+                return root
+            }
+            if at == text.len() || text.byte(at) != ',' { fail data.codec.Error.InvalidToml(at) }
+            at = deep_space(text, at + 1, version == .V1_1)?
+            if version == .V1_0 && at < text.len() && text.byte(at) == '}' { fail data.codec.Error.InvalidToml(at) }
+        }
+    }
+    at = data.highlight.until(text, at, " \t\r\n#,]}")
+    if at == start { fail data.codec.Error.InvalidToml(at) }
+    deep_atom(text, start, at, version)?
+}
+
+priv fn deep_put(root: std.json.Value, path: Vec<str>, index: u64, value: std.json.Value, header: bool, at: u64) -> std.json.Value fails { data.codec.Error } {
+    if index == path.len() { return value.clone() }
+    if index >= 128 { fail data.codec.Error.TooDeep }
+    let .Object { keys, values } = root else { fail data.codec.Error.InvalidToml(at) }
+    let out = std.json.object()
+    let found = false
+    for i in 0..keys.len() {
+        if keys[i] != path[index] {
+            out.push(keys[i], values[i])
+            continue
+        }
+        found = true
+        if index + 1 == path.len() {
+            if !header || !(values[i] is .Object { .. }) { fail data.codec.Error.InvalidToml(at) }
+            out.push(keys[i], values[i])
+        } else { out.push(keys[i], deep_put(values[i], path, index + 1, value, header, at)?) }
+    }
+    if !found { out.push(path[index], deep_put(std.json.object().finish(), path, index + 1, value, header, at)?) }
+    out.finish()
+}

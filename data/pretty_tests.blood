@@ -1,0 +1,81 @@
+namespace data.pretty
+
+test "Roc tree rendering, sorted keys, exact numbers and automatic tables" {
+    let cases = [
+        (r#"{"b":2,"a":1}"#, "├── \"a\": 1\n└── \"b\": 2\n"),
+        (r#"{"x":{"y":null}}"#, "└── \"x\"\n    └── \"y\": null\n"),
+        ("[\"x\",[]]", "├── [0]: \"x\"\n└── [1]: []\n"),
+        ("null", "null\n"), ("[]", "[]\n"), ("{}", "{}\n"),
+        ("1e400", "1e400\n"),
+    ]
+    for pair in cases { assert tree(std.json.decode<std.json.Value>(pair.0)?)? == pair.1 }
+    assert render(std.json.decode<std.json.Value>(r#"[{"id":1}]"#)?)? == "| id |\n| --- |\n| 1 |\n"
+    assert render(std.json.decode<std.json.Value>(r#"{"id":1}"#)?)? == "└── \"id\": 1\n"
+    let nested = std.json.decode<std.json.Value>(r#"[{"x":[null]}]"#)?
+    assert render(nested)? == "└── [0]\n    └── \"x\"\n        └── [0]: null\n"
+    assert table(nested)? == "| x |\n| --- |\n| \\[null\\] |\n"
+}
+
+test "Roc Markdown tables, empty rows, sparse columns and controls" {
+    let cases = [
+        ("[]", "(empty)\n"), ("[{},{}]", "[{},{}]\n"),
+        (r#"[{"name":"Alex","id":1}]"#, "| id | name |\n| --- | --- |\n| 1 | Alex |\n"),
+        (r#"[{"b":null},{"a":true}]"#, "| a | b |\n| --- | --- |\n|  | null |\n| true |  |\n"),
+        (r#"[{"x":"<script>|\n"}]"#, "| x |\n| --- |\n| &lt;script&gt;\\|\\\\u000a |\n"),
+        (r#"[{"é":"😀"}]"#, "| é |\n| --- |\n| 😀 |\n"),
+    ]
+    for pair in cases { assert table(std.json.decode<std.json.Value>(pair.0)?)? == pair.1 }
+    for text in ["null", "{}", "[{},null]"] {
+        let result: Option<str> = try table(std.json.decode<std.json.Value>(text)?)
+        assert result.is_none()
+    }
+    assert clean("a\n\t\r\u{001b}\u{007f}\u{009b}b") == "a\\u000a\\u0009\\u000d\\u001b\\u007f\\u009bb"
+    assert clean("a\u{2028}b\u{2029}c") == "a\\u2028b\\u2029c"
+    assert markdown("<x>& a|b *c* [d] `e` \\") == "&lt;x&gt;&amp; a\\|b \\*c\\* \\[d\\] \\`e\\` \\\\"
+}
+
+test "Roc CSV quoting, sorted sparse fields, records and empty inputs" {
+    let cases = [
+        (r#"{"name":"a,b\"c","id":1}"#, "id,name\n1,\"a,b\"\"c\"\n"),
+        (r#"[{"a":1},{"b":null}]"#, "a,b\n1,\n,\n"),
+        (r#"{"x":" leading","y":"a\rb\nc","z":[1]}"#, "x,y,z\n\" leading\",\"a\rb\nc\",[1]\n"),
+        ("null", ""), ("[]", ""), ("{}", "\n\n"),
+    ]
+    for pair in cases { assert csv(std.json.decode<std.json.Value>(pair.0)?)? == pair.1 }
+    let result: Option<str> = try csv(data.core.number("1"))
+    assert result.is_none()
+}
+
+test "Roc gron uses ASCII identifiers and quoted Unicode or punctuated keys" {
+    let value = std.json.decode<std.json.Value>(r#"{"a.b":[9007199254740993],"é":null,"valid_2":true}"#)?
+    assert gron(value)? == "json = {};\njson[\"a.b\"] = [];\njson[\"a.b\"][0] = 9007199254740993;\njson.valid_2 = true;\njson[\"é\"] = null;\n"
+    assert gron(std.json.Value.Null)? == "json = null;\n"
+}
+
+test "Roc NDJSON and scalar lines preserve terminators and reject nested rows" {
+    assert ndjson(std.json.decode<std.json.Value>("[1e400,\"x\"]")?)? == "1e400\n\"x\"\n"
+    assert ndjson(std.json.decode<std.json.Value>("[]")?)? == ""
+    assert lines(std.json.decode<std.json.Value>("[\"\",\"a\\n\",null,false]")?)? == "\na\nnull\nfalse\n"
+    assert lines(std.json.Value.Str { value: "a\nb" })? == "a\nb\n"
+    let result: Option<str> = try lines(std.json.decode<std.json.Value>("[{}]")?)
+    assert result.is_none()
+}
+
+test "pretty formats reject invalid tokens and enforce their depth bounds" {
+    let bad = data.core.number("NaN")
+    assert (try tree(bad)) == Result.Err(data.core.EncodingError.InvalidNumber { token: "NaN" })
+    let result: Option<str> = try table(data.core.list([data.core.object([("x", bad)])?])?)
+    assert result.is_none()
+    assert (try ndjson(data.core.number(" 1"))).err().is_some()
+    let value = std.json.Value.Null
+    for n in 0..128 { value = data.core.list([value])? }
+    assert (try tree(value)).is_ok()
+    assert (try ndjson(value)).is_ok()
+    assert (try gron(value)).is_ok()
+    let items = std.buf.new<std.json.Value>()
+    items.push(move value)
+    value = std.json.Value.List { items: move items }
+    assert (try tree(value)) == Result.Err(data.core.EncodingError.TooDeep)
+    assert (try data.core.encode(value)) == Result.Err(data.core.EncodingError.TooDeep)
+    assert (try gron(value)) == Result.Err(data.core.EncodingError.TooDeep)
+}

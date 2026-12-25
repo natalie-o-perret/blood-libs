@@ -1,0 +1,7 @@
+namespace data.barcode
+
+test "minimal native roundtrip TLS reproducer" {
+    provide { ZXing } {
+        assert decode(encode("x", .QRCode, 64, 64)?)?.text == "x"
+    }
+}

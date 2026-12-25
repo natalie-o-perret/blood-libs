@@ -1,0 +1,129 @@
+namespace irc.sasl
+
+pub fn plain(authzid: str, user: str, password: str) -> Vec<u8> fails { irc.Error } {
+    if authzid.contains("\0") || user.is_empty() || user.contains("\0") || password.contains("\0") { fail irc.Error.InvalidAuth }
+    std.bytes.of_str("${authzid}\0${user}\0${password}")
+}
+pub fn external(authzid: str) -> Vec<u8> fails { irc.Error } {
+    if authzid.contains("\0") { fail irc.Error.InvalidAuth }
+    std.bytes.of_str(authzid)
+}
+
+pub fn params(payload: [u8]) -> Vec<str> {
+    let encoded = std.enc.base64_str(payload, .Standard)
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < encoded.len() {
+        let end = std.num.min(at + 400, encoded.len())
+        out.push(encoded[at..end].clone())
+        at = end
+    }
+    if encoded.len() % 400 == 0 { out.push("+") }
+    out
+}
+
+@derive(Eq)
+pub enum Read { More(str), Done(Vec<u8>), Abort }
+
+pub fn read(buffer: str, param: str) -> Read {
+    if param == "*" || param.is_empty() || param.len() > 400 || buffer.len() + param.len() > 65536 { return .Abort }
+    let joined = if param == "+" { buffer.clone() } else { "${buffer}${param}" }
+    if param.len() == 400 { return .More(move joined) }
+    try { .Done(std.enc.base64_decode_vec(std.bytes.of_str(joined), .Standard)?) } catch { std.Malformed { .. } => .Abort }
+}
+
+@derive(Copy, Eq)
+pub enum Hash { Sha256, Sha512 }
+@derive(Copy, Eq)
+pub enum Phase { ServerFirst, ServerFinal, Complete }
+
+/// No Show implementation: the state contains credentials until server-first.
+pub struct Scram {
+    hash: Hash, phase: Phase, nonce: str, first: str, password: str,
+    server_signature: Vec<u8> = [],
+}
+pub struct Step { state: Scram, response: Vec<u8>, done: bool }
+
+pub fn name(hash: Hash) -> str { if hash == .Sha256 { "SCRAM-SHA-256" } else { "SCRAM-SHA-512" } }
+
+/// Production entry point. Nonces come from the operating system CSPRNG.
+pub fn start(hash: Hash, user: str, password: str) -> Step needs { std.sys.Random } fails { irc.Error, std.os.Errno } {
+    start_with_nonce(hash, user, password, std.enc.base64_str(std.sys.Random.bytes(18)?, .Standard))?
+}
+
+/// Explicit nonce entry point for deterministic interoperability tests.
+pub fn start_with_nonce(hash: Hash, user: str, password: str, nonce: str) -> Step fails { irc.Error } {
+    if user.is_empty() || user.contains("\0") || nonce.is_empty() || nonce.contains(",") || !irc.safe(nonce) { fail irc.Error.InvalidAuth }
+    for b in std.bytes.of_str(nonce) { if b < 33 || b > 126 { fail irc.Error.InvalidAuth } }
+    let escaped = user.replace("=", "=3D").replace(",", "=2C")
+    let first = "n=${escaped},r=${nonce}"
+    Step { state: Scram { hash, phase: .ServerFirst, nonce: nonce.clone(), first: first.clone(), password: password.clone() },
+        response: std.bytes.of_str("n,,${first}"), done: false }
+}
+
+priv fn hmac(hash: Hash, key: [u8], data: [u8]) -> Vec<u8> {
+    match hash { .Sha256 => std.crypto.hmac_sha256(key, data).to_vec(), .Sha512 => std.crypto.hmac_sha512(key, data).to_vec() }
+}
+priv fn digest(hash: Hash, data: [u8]) -> Vec<u8> {
+    match hash { .Sha256 => std.crypto.sha256(data).to_vec(), .Sha512 => std.crypto.sha512(data).to_vec() }
+}
+
+/// RFC 8018 PBKDF2, one full hash block, as required by SCRAM.
+priv fn salted(hash: Hash, password: str, salt: [u8], iterations: u64) -> Vec<u8> {
+    let block = std.bytes.Bytes.new()
+    block.push_bytes(salt)
+    block.push_u32_be(1)
+    let u = hmac(hash, std.bytes.of_str(password), block)
+    let result = u.clone()
+    for _ in 1..iterations {
+        u = hmac(hash, std.bytes.of_str(password), u)
+        for i in 0..result.len() { result[i] = result[i] ^ u[i] }
+    }
+    result
+}
+
+priv fn attributes(text: str) -> Map<str, str> fails { irc.Error } {
+    let out = Map.new<str, str>()
+    for part in text.split(",") {
+        if part.len() < 3 || part.byte(1) != 61 { fail irc.Error.InvalidAuth }
+        let key = part[0..1].clone()
+        if out.contains(key) || key == "m" { fail irc.Error.InvalidAuth }
+        out.insert(move key, part[2..part.len()].clone())
+    }
+    out
+}
+
+pub fn next(state: Scram, challenge: [u8]) -> Step fails { irc.Error } {
+    let text = try { std.text.from_utf8_slice(challenge)? } catch { std.Malformed { .. } => fail irc.Error.InvalidAuth }
+    let fields = attributes(text)?
+    if state.phase == .ServerFinal {
+        let signature = fields.get("v") ?? ""
+        let decoded = try { std.enc.base64_decode_vec(std.bytes.of_str(signature), .Standard)? } catch { std.Malformed { .. } => fail irc.Error.AuthFailed }
+        if fields.contains("e") || signature.is_empty() || !std.crypto.ct_eq(decoded, state.server_signature) { fail irc.Error.AuthFailed }
+        let out = state.clone()
+        out.phase = .Complete
+        out.server_signature.clear()
+        return Step { state: move out, response: [], done: true }
+    }
+    if state.phase != .ServerFirst { fail irc.Error.InvalidPhase }
+    let nonce = fields.get("r") ?? ""
+    let salt64 = fields.get("s") ?? ""
+    let iterations = std.num.parse_u64(fields.get("i") ?? "") ?? 0
+    if !nonce.starts_with(state.nonce) || nonce.len() <= state.nonce.len() || iterations == 0 || iterations > 1000000 || salt64.is_empty() { fail irc.Error.InvalidAuth }
+    for b in std.bytes.of_str(nonce) { if b < 33 || b > 126 { fail irc.Error.InvalidAuth } }
+    let salt = try { std.enc.base64_decode_vec(std.bytes.of_str(salt64), .Standard)? } catch { std.Malformed { .. } => fail irc.Error.InvalidAuth }
+    let key = salted(state.hash, state.password, salt, iterations)
+    let client = hmac(state.hash, key, std.bytes.of_str("Client Key"))
+    let stored = digest(state.hash, client)
+    let final = "c=biws,r=${nonce}"
+    let auth = std.bytes.of_str("${state.first},${text},${final}")
+    let signature = hmac(state.hash, stored, auth)
+    let proof = client.clone()
+    for i in 0..proof.len() { proof[i] = proof[i] ^ signature[i] }
+    let server_key = hmac(state.hash, key, std.bytes.of_str("Server Key"))
+    let out = state.clone()
+    out.phase = .ServerFinal
+    out.password = ""
+    out.server_signature = hmac(state.hash, server_key, auth)
+    Step { state: move out, response: std.bytes.of_str("${final},p=${std.enc.base64_str(proof, .Standard)}"), done: false }
+}

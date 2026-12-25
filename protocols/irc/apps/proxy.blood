@@ -1,0 +1,323 @@
+namespace irc.apps.proxy
+
+priv linear struct Network {
+    config: irc.settings.Network, state: irc.bouncer.State, connections: Vec<irc.transport.Connection>,
+    wanted: Map<str, str> = Map.new<str, str>(), enabled: bool, retry_at: u64 = 0,
+    backoff_ns: u64 = 1000000000, accepted: u64 = 0, active: u64 = 0, ping: bool = false,
+}
+priv linear struct Peer {
+    connection: irc.transport.Connection, session: irc.server.State, network: Option<u64> = .None,
+    accepted: u64, active: u64, ping: bool = false, closing: bool = false, abort: bool = false,
+}
+priv linear struct Listener { fd: std.os.Fd, secure: bool }
+
+priv fn close_network(move network: Network) needs { std.sys.Net } {
+    let Network { connections, .. } = move network
+    Vec.drain_with(move connections) { move connection => { let _ = irc.transport.close(move connection) } }
+}
+priv fn close_peer(move peer: Peer) needs { std.sys.Net } {
+    let Peer { connection, .. } = move peer
+    let _ = irc.transport.close(move connection)
+}
+priv fn close_listener(move listener: Listener) needs { std.sys.Net } {
+    let Listener { fd, .. } = move listener
+    let _ = irc.transport.close_fd(move fd)
+}
+
+priv fn capabilities() -> Map<str, str> {
+    let out = Map.new<str, str>()
+    for name in irc.words("server-time message-tags batch draft/chathistory multi-prefix away-notify extended-join setname cap-notify invite-notify") { out.insert(name.clone(), "") }
+    out
+}
+
+priv fn send(mut peer: Peer, message: irc.Message) needs { std.sys.Clock } fails { irc.Error } {
+    let msg = message.clone()
+    let caps = peer.session.capabilities
+    if msg.command == "INVITE" && !caps.contains("invite-notify") && irc.key(msg.param(0)) != irc.key(peer.session.nick) { return }
+    if msg.command == "TAGMSG" && !caps.contains("message-tags") || msg.command == "BATCH" && !caps.contains("batch") { return }
+    let gated = match msg.command { "AWAY" => "away-notify", "SETNAME" => "setname", "ACCOUNT" => "account-notify", "CHGHOST" => "chghost", _ => "" }
+    if !gated.is_empty() && !caps.contains(gated) { return }
+    if msg.command == "JOIN" && msg.params.len() > 1 && !caps.contains("extended-join") { msg.params = [msg.param(0)] }
+    let keys = msg.tags.keys_view().to_vec()
+    for key in keys {
+        let cap = match key { "time" => "server-time", "batch" => "batch", "account" => "account-tag", "label" => "labeled-response", "draft/chathistory-end" => "draft/chathistory", _ => "message-tags" }
+        if !caps.contains(cap) { let _ = msg.tags.remove(key) }
+    }
+    peer.connection.queue(irc.format(msg))?
+}
+
+priv fn numeric(mut peer: Peer, command: str, params: Vec<str>) needs { std.sys.Clock } fails { irc.Error } {
+    send(mut peer, irc.read(irc.server.reply(peer.session, command, params)?)?)?
+}
+
+priv fn history_batch(mut peer: Peer, target: str, kind: str, selection: irc.history.Selection) needs { std.sys.Clock } fails { irc.Error } {
+    let batch = "history-${std.sys.Clock.now()}"
+    if peer.session.capabilities.contains("batch") {
+        let params: Vec<str> = ["+${batch}", kind.clone()]
+        if !target.is_empty() { params.push(target.clone()) }
+        let first = irc.Message { prefix: .Some(irc.Prefix { nick: "bouncer.local" }), command: "BATCH", params: move params }
+        if selection.complete { first.tags.insert("draft/chathistory-end", "") }
+        send(mut peer, first)?
+    }
+    for entry in selection.entries {
+        let msg = entry.msg.clone()
+        if peer.session.capabilities.contains("batch") { msg.tags.insert("batch", batch.clone()) }
+        send(mut peer, msg)?
+    }
+    if peer.session.capabilities.contains("batch") { send(mut peer, irc.read(irc.sourced("bouncer.local", "BATCH", ["-${batch}"])?)?)? }
+}
+
+priv fn history(mut peer: Peer, store: irc.history.Store, name: str, msg: irc.Message) needs { std.sys.Clock } fails { irc.Error } {
+    if !peer.session.capabilities.contains("draft/chathistory") { numeric(mut peer, "421", ["CHATHISTORY", "Unknown command"])?; return }
+    let command = irc.upper(msg.param(0))
+    let selection: Option<irc.history.Selection> = try {
+        if command == "TARGETS" {
+            if msg.params.len() != 4 || !msg.param(1).starts_with("timestamp=") || !msg.param(2).starts_with("timestamp=") { fail irc.Error.InvalidSelector }
+            let a = irc.history.timestamp(msg.param(1)[10..msg.param(1).len()])?
+            let b = irc.history.timestamp(msg.param(2)[10..msg.param(2).len()])?
+            let limit = irc.dcc.uint(msg.param(3))?
+            if limit == 0 { fail irc.Error.InvalidLimit }
+            let latest = Map.new<str, irc.history.Stored>()
+            for record in store.records {
+                if record.network == irc.key(name) && match latest.lookup(record.target) { .Some(previous) => record.time >= previous.time, .None => true } { latest.insert(record.target.clone(), record.clone()) }
+            }
+            let entries: Vec<irc.history.Entry> = []
+            for target in latest.keys_view() {
+                if latest.lookup(target) is .Some(record) {
+                    let when = irc.history.timestamp(record.time)?
+                    if when > std.num.min(a, b) && when < std.num.max(a, b) {
+                        entries.push(irc.history.Entry { time: record.time.clone(), msg: irc.Message { command: "CHATHISTORY", params: ["TARGETS", record.target.clone(), record.time.clone()] } })
+                    }
+                }
+            }
+            entries.sort_by { (a: irc.history.Entry, b: irc.history.Entry) -> std.Ordering => b.time.cmp(a.time) }
+            irc.history.Selection { entries: entries.slice(0, std.num.min(entries.len(), std.num.min(limit, 50))), complete: entries.len() <= std.num.min(limit, 50) }
+        } else {
+            if msg.params.len() != (if command == "BETWEEN" { 5 } else { 4 }) { fail irc.Error.InvalidSelector }
+            store.query(name, msg.param(1), command, msg.params.slice(2, msg.params.len() - 1), irc.dcc.uint(msg.trailing())?)?
+        }
+    }
+    if selection is .Some(selected) { history_batch(mut peer, if command == "TARGETS" { "" } else { msg.param(1) }, if command == "TARGETS" { "draft/chathistory-targets" } else { "chathistory" }, selected)? }
+    else { send(mut peer, irc.read(irc.sourced("bouncer.local", "FAIL", ["CHATHISTORY", "INVALID_PARAMS", command, "Invalid parameters or selector"])?)?)? }
+}
+
+priv fn authenticate(config: irc.settings.Bouncer, password: str) -> Option<u64> {
+    let colon = password.find(":") ?? password.len()
+    if colon == password.len() { return .None }
+    let identity = irc.key(password[0..colon])
+    let parts = identity.split("/")
+    if parts.len() > 2 { return .None }
+    let token = config.users.get(parts[0]) ?? ""
+    let valid = std.crypto.ct_eq(std.bytes.of_str(token), std.bytes.of_str(password[colon + 1..password.len()]))
+    if token.is_empty() || !valid { return .None }
+    if parts.len() == 1 { return .Some(0) }
+    for i in 0..config.networks.len() { if irc.key(config.networks[i].name) == parts[1] { return .Some(i) } }
+    .None
+}
+
+priv fn replay(mut peer: Peer, mut network: Network, store: irc.history.Store) needs { std.sys.Clock } fails { irc.Error } {
+    for key in network.state.channels.keys_view() {
+        let name = network.state.channels.get(key) ?? ""
+        send(mut peer, irc.read(irc.sourced("${network.state.upstream.nick}!${peer.session.user}@bouncer.local", "JOIN", [name.clone()])?)?)?
+        if !network.connections.is_empty() { network.connections[0].queue(irc.line("NAMES", [name.clone()])?)?; network.connections[0].queue(irc.line("TOPIC", [name.clone()])?)? }
+    }
+    if !peer.session.capabilities.contains("draft/chathistory") {
+        let targets = Set.new<str>()
+        for record in store.records { if record.network == irc.key(network.config.name) { let _ = targets.insert(record.target.clone()) } }
+        for target in targets.items_view() { history_batch(mut peer, target, "chathistory", store.query(network.config.name, target, "LATEST", ["*"], 50)?)? }
+    }
+}
+
+priv fn front(mut peer: Peer, mut networks: Vec<Network>, config: irc.settings.Bouncer, store: irc.history.Store)
+    needs { std.sys.Net, std.sys.Clock } fails { irc.Error, std.sys.IoError } {
+    let now = std.sys.Clock.now()
+    if peer.closing { peer.connection.flush()?; return }
+    if peer.session.phase != .Ready && now - peer.accepted >= 10000000000 || now - peer.active >= 60000000000 { peer.closing = true; return }
+    if peer.session.phase == .Ready && !peer.ping && now - peer.active >= 30000000000 { peer.connection.queue("PING keepalive")?; peer.ping = true }
+    peer.connection.flush()?
+    let received = peer.connection.receive()?
+    if received.eof { peer.closing = true; return }
+    for raw in received.lines {
+        peer.active = now; peer.ping = false
+        let msg = irc.read(raw)?
+        if msg.prefix.is_some() { fail irc.Error.InvalidLine }
+        if peer.session.phase == .Ready && !irc.words("CAP PASS PING PONG QUIT").contains(msg.command) {
+            let .Some(index) = peer.network else { fail irc.Error.NoDownstream }
+            if msg.command == "CHATHISTORY" { history(mut peer, store, networks[index].config.name, msg)?; continue }
+            if networks[index].state.upstream.phase != .Ready { numeric(mut peer, "NOTICE", ["Upstream is offline. Command not queued"])?; continue }
+            let outgoing = msg.clone()
+            outgoing.prefix = .None
+            outgoing.tags.clear()
+            if peer.session.capabilities.contains("message-tags") && networks[index].state.upstream.capabilities.contains("message-tags") {
+                for key in msg.tags.keys_view() { if key.starts_with("+") { outgoing.tags.insert(key.clone(), msg.tags.get(key) ?? "") } }
+            }
+            if !networks[index].connections.is_empty() { networks[index].connections[0].queue(irc.format(outgoing))? }
+            continue
+        }
+        let before = peer.session.phase
+        let result = irc.server.receive(peer.session, raw)?
+        if result.auth is .Verify(password) {
+            peer.network = authenticate(config, password)
+            result = irc.server.authorise(result.state, peer.network.is_some())?
+        }
+        peer.session = result.state.clone()
+        if before != .Ready && peer.session.phase == .Ready {
+            let .Some(index) = peer.network else { fail irc.Error.NoDownstream }
+            networks[index].enabled = true
+            peer.session.nick = networks[index].state.upstream.nick.clone()
+            numeric(mut peer, "001", ["Welcome to the bouncer"])?
+            numeric(mut peer, "005", ["CASEMAPPING=rfc1459", "CHATHISTORY=50", "MSGREFTYPES=timestamp,msgid", "are supported by this server"])?
+            replay(mut peer, mut networks[index], store)?
+            numeric(mut peer, "376", ["End of /MOTD command"])?
+        } else { for line in result.send { send(mut peer, irc.read(line)?)? } }
+        if peer.session.phase == .Closed { peer.closing = true; break }
+    }
+    peer.connection.flush()?
+}
+
+priv fn upstream(mut network: Network, mut store: irc.history.Store) -> Vec<str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { irc.Error, std.sys.IoError, std.os.Errno } {
+    let lines: Vec<str> = []
+    if !network.connections.is_empty() {
+        network.connections[0].flush()?
+        let received = network.connections[0].receive()?
+        if received.eof { fail irc.Error.Closed }
+        for raw in received.lines {
+            network.active = std.sys.Clock.now(); network.ping = false
+            let msg = irc.read(raw)?
+            let own = match msg.prefix { .Some(prefix) => irc.key(prefix.nick) == irc.key(network.state.upstream.nick), .None => false }
+            let before = network.state.upstream.phase
+            let result = irc.bouncer.upstream(network.state, raw)?
+            network.state = result.state.clone()
+            if own && msg.command == "NICK" { network.config.client.nick = network.state.upstream.nick.clone() }
+            if network.state.upstream.phase == .Closed { fail irc.Error.Closed }
+            for line in result.upstream { network.connections[0].queue(line)? }
+            if before != .Ready && network.state.upstream.phase == .Ready {
+                network.backoff_ns = 1000000000
+                for key in network.wanted.keys_view() { network.connections[0].queue(irc.line("JOIN", [network.wanted.get(key) ?? ""])?)? }
+            }
+            if own && msg.command == "JOIN" { network.wanted.insert(irc.key(msg.param(0)), msg.param(0)) }
+            if own && msg.command == "PART" { let _ = network.wanted.remove(irc.key(msg.param(0))) }
+            if msg.command == "KICK" && irc.key(msg.param(1)) == irc.key(network.state.upstream.nick) { let _ = network.wanted.remove(irc.key(msg.param(0))) }
+            if irc.words("PING PONG CAP AUTHENTICATE 001 900 903 904 905 906 907 908").contains(msg.command) { continue }
+            let outgoing = msg.clone()
+            if msg.command == "PRIVMSG" || msg.command == "NOTICE" || msg.command == "TAGMSG" {
+                let target = if irc.valid_channel(msg.param(0)) || own { msg.param(0) } else { match msg.prefix { .Some(prefix) => prefix.nick.clone(), .None => "" } }
+                if irc.valid_channel(target) || irc.valid_nick(target) {
+                    let supplied: Option<std.time.Timestamp> = try irc.history.timestamp(msg.tags.get("time") ?? "")
+                    let time = if supplied.is_some() { msg.tags.get("time") ?? "" } else { irc.history.server_time(std.sys.Clock.wall()) }
+                    outgoing = store.append(network.config.name, target, time, msg)?
+                }
+            }
+            lines.push(irc.format(outgoing))
+        }
+        let now = std.sys.Clock.now()
+        if network.state.upstream.phase != .Ready && now - network.accepted >= 10000000000 || now - network.active >= 60000000000 { fail irc.Error.Closed }
+        if !network.ping && now - network.active >= 30000000000 { network.connections[0].queue("PING keepalive")?; network.ping = true }
+    }
+    lines
+}
+
+pub fn run(config: irc.settings.Bouncer)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio }
+    fails { irc.Error, std.sys.IoError, std.os.Errno } {
+    let identities = Vec.new_linear<tls.TlsServer>()
+    defer { Vec.drain_with(move identities) { move identity => identity.close() } }
+    if !config.tls_listen.is_empty() { identities.push_linear(irc.transport.server_config(config.tls_cert, config.tls_key)?) }
+    let archives = Vec.new_linear<irc.history.Database>()
+    defer { Vec.drain_with(move archives) { move archive => { let _ = archive.close() } } }
+    let store = irc.history.Store { limit: config.history_limit }
+    if !config.history_file.is_empty() {
+        let archive = irc.history.Database.open(config.history_file, config.history_limit)?
+        store = archive.data.clone(); archives.push_linear(move archive)
+    }
+    let networks = Vec.new_linear<Network>()
+    defer { Vec.drain_with(move networks) { move network => close_network(move network) } }
+    for setting in config.networks {
+        let configured = setting.clone()
+        configured.client.capabilities = capabilities().keys_view().to_vec()
+        let state = irc.bouncer.start(irc.settings.client(configured.client)?, "bouncer.local", 0)?.state
+        let wanted = Map.new<str, str>()
+        for channel in setting.client.channels { wanted.insert(irc.key(channel), channel.clone()) }
+        networks.push_linear(Network { config: configured, state, connections: Vec.new_linear<irc.transport.Connection>(), enabled: setting.auto_connect, wanted })
+    }
+    let listeners = Vec.new_linear<Listener>()
+    defer { Vec.drain_with(move listeners) { move listener => close_listener(move listener) } }
+    if !config.listen.is_empty() { listeners.push_linear(Listener { fd: irc.transport.listen(config.listen)?, secure: false }) }
+    if !config.tls_listen.is_empty() { listeners.push_linear(Listener { fd: irc.transport.listen(config.tls_listen)?, secure: true }) }
+    for listener in listeners { std.sys.Stdio.write_out(std.bytes.of_str("${if listener.secure { "TLSLISTEN" } else { "LISTEN" }} ${std.sys.Net.local_port(listener.fd)?}\n"))? }
+    let peers = Vec.new_linear<Peer>()
+    defer { Vec.drain_with(move peers) { move peer => close_peer(move peer) } }
+    // shortcut: bounded polling and two-second dials, use an async dial/poll loop before public deployment.
+    while true {
+        for i in 0..networks.len() {
+            if networks[i].enabled && networks[i].connections.is_empty() && std.sys.Clock.now() >= networks[i].retry_at {
+                let connected: Option<irc.transport.Connection> = try irc.transport.connect(networks[i].config.client)
+                if move connected is .Some(connection) {
+                    errdefer { let _ = irc.transport.close(move connection) }
+                    let started = irc.bouncer.start(irc.settings.client(networks[i].config.client)?, "bouncer.local", 0)?
+                    networks[i].state = started.state.clone()
+                    for line in started.upstream { connection.queue(line)? }
+                    networks[i].accepted = std.sys.Clock.now(); networks[i].active = networks[i].accepted; networks[i].ping = false
+                    networks[i].connections.push_linear(move connection)
+                } else {
+                    networks[i].retry_at = std.sys.Clock.now() + networks[i].backoff_ns
+                    networks[i].backoff_ns = std.num.min(networks[i].backoff_ns * 2, 30000000000)
+                }
+            }
+            if networks[i].connections.is_empty() { continue }
+            let received: Option<Vec<str>> = try upstream(mut networks[i], mut store)
+            for archive in mut archives { if archive.data != store { archive.save(store)? } }
+            if received is .Some(lines) {
+                for peer in mut peers {
+                    if peer.network == .Some(i) && peer.session.phase == .Ready && !peer.closing {
+                        peer.session.nick = networks[i].state.upstream.nick.clone()
+                        for line in lines { if (try send(mut peer, irc.read(line)?)).is_err() { peer.closing = true; peer.abort = true; break } }
+                    }
+                }
+            } else {
+                let channels = networks[i].state.channels.clone()
+                for peer in mut peers {
+                    if peer.network == .Some(i) && peer.session.phase == .Ready && !peer.closing {
+                        for key in channels.keys_view() {
+                            let line = irc.sourced("${peer.session.nick}!${peer.session.user}@bouncer.local", "PART", [channels.get(key) ?? "", "Upstream disconnected"])?
+                            if (try send(mut peer, irc.read(line)?)).is_err() { peer.closing = true; peer.abort = true; break }
+                        }
+                    }
+                }
+                while !networks[i].connections.is_empty() {
+                    let connection = try { networks[i].connections.pop_linear()? } catch { std.NotFound { .. } => fail irc.Error.Closed }
+                    let _ = irc.transport.close(move connection)
+                }
+                networks[i].state = irc.bouncer.disconnect(networks[i].state).state
+                networks[i].retry_at = std.sys.Clock.now() + networks[i].backoff_ns
+                networks[i].backoff_ns = std.num.min(networks[i].backoff_ns * 2, 30000000000)
+            }
+        }
+        for listener in listeners {
+            let accepted: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(listener.fd)?) }
+                catch { std.sys.IoError { kind: .WouldBlock, .. } => .None, _ => ? }
+            if move accepted is .Some(fd) {
+                if peers.len() >= 128 { let _ = irc.transport.close_fd(move fd) }
+                else {
+                    let connection = if listener.secure { irc.transport.open_server(move fd, identities[0])? } else { irc.transport.open(move fd)? }
+                    let now = std.sys.Clock.now()
+                    peers.push_linear(Peer { connection: move connection, session: irc.server.State { server: "bouncer.local", advertised: capabilities() }, accepted: now, active: now })
+                }
+            }
+        }
+        for peer in mut peers {
+            let ticked: Option<()> = try front(mut peer, mut networks, config, store)
+            if ticked.is_none() { peer.closing = true; peer.abort = true }
+        }
+        let index = peers.len()
+        while index > 0 {
+            index = index - 1
+            if peers[index].closing && (peers[index].abort || peers[index].connection.drained()) {
+                let peer = try { peers.swap_remove(index)? } catch { std.NotFound { .. } => fail irc.Error.NoDownstream }
+                close_peer(move peer)
+            }
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 5000000 })
+    }
+}

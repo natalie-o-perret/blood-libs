@@ -1,0 +1,30 @@
+namespace api_docs.escape
+
+/// Escapes text and quoted HTML attribute values, not whole HTML fragments.
+pub fn html(text: str) -> str {
+    text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        .replace("\"", "&quot;").replace("'", "&#39;")
+}
+
+/// JSON embedded in a script must not contain HTML tag delimiters or JS line terminators.
+pub fn script(value: std.json.Value) -> str {
+    std.json.encode(value).replace("<", "\\u003c").replace(">", "\\u003e")
+        .replace("&", "\\u0026").replace("\u{2028}", "\\u2028").replace("\u{2029}", "\\u2029")
+}
+
+pub fn json_string(text: str) -> str { script(api_docs.json.text(text)) }
+
+/// Only HTTP(S), root-relative and ordinary relative asset URLs are accepted.
+pub fn url(text: str) -> str fails { api_docs.Error } {
+    if text.is_empty() || text.starts_with("//") || text.contains("\\") {
+        fail api_docs.Error.Invalid { message: "unsafe asset URL" }
+    }
+    for byte in std.bytes.of_str(text) {
+        if byte <= 32 || byte == 127 { fail api_docs.Error.Invalid { message: "unsafe asset URL" } }
+    }
+    let first = text.split("/")[0]
+    if first.contains(":") && !text.starts_with("https://") && !text.starts_with("http://") {
+        fail api_docs.Error.Invalid { message: "unsafe asset URL scheme" }
+    }
+    html(text)
+}

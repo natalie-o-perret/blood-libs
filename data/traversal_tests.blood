@@ -1,0 +1,95 @@
+namespace data.traversal_tests
+
+@derive(Eq)
+priv struct Stop { reason: str, code: u64 }
+
+test "walk is pre-order with sorted typed paths, root and immutable state" {
+    let value = std.json.decode<std.json.Value>(r#"{"b":["x","y"],"a":{"d":1,"c":2},"0":null}"#)?
+    let paths = data.walk.run(value, [], Vec.new<Vec<data.Segment>>(), { path, _, seen =>
+        let out = seen.clone()
+        out.push(path.clone())
+        out
+    })?
+    assert paths == [
+        [], [data.Segment.Key("0")], [data.Segment.Key("a")],
+        [data.Segment.Key("a"), data.Segment.Key("c")],
+        [data.Segment.Key("a"), data.Segment.Key("d")], [data.Segment.Key("b")],
+        [data.Segment.Key("b"), data.Segment.Index(0)],
+        [data.Segment.Key("b"), data.Segment.Index(1)],
+    ]
+    for text in ["null", "[]", "{}"] {
+        assert data.walk.run(std.json.decode<std.json.Value>(text)?, [], 0u64, { _, _, n => n + 1 })? == 1
+    }
+}
+
+test "walk and transform preserve arbitrary callback failures" {
+    let value = std.json.decode<std.json.Value>(r#"{"z":null,"a":null}"#)?
+    let result = try {
+        data.walk.run(value, [], 0u64, { path, _, n =>
+            if !path.is_empty() { fail Stop { reason: "walk", code: 4 } }
+            n + 1
+        })?
+        "not stopped"
+    } catch { Stop { reason, code } => "$reason:$code", _ => ? }
+    assert result == "walk:4"
+    let changed = try {
+        data.transform.run(value, [], { _, _ => fail Stop { reason: "transform", code: 5 } })?
+        "not stopped"
+    } catch { Stop { reason, code } => "$reason:$code", _ => ? }
+    assert changed == "transform:5"
+    let visited = try {
+        data.walk.run(value, [], 0u64, { path, _, n =>
+            if !path.is_empty() {
+                assert path == [data.Segment.Key("a")]
+                fail Stop { reason: "sorted", code: 6 }
+            }
+            n + 1
+        })?
+        "not stopped"
+    } catch { Stop { reason, code } => "$reason:$code", _ => ? }
+    assert visited == "sorted:6"
+    let transformed = try {
+        data.transform.run(value, [], { path, _ =>
+            assert path == [data.Segment.Key("a")]
+            fail Stop { reason: "sorted", code: 7 }
+        })?
+        "not stopped"
+    } catch { Stop { reason, code } => "$reason:$code", _ => ? }
+    assert transformed == "sorted:7"
+}
+
+test "transform is post-order and leaves the original unchanged" {
+    let value = std.json.decode<std.json.Value>("[1.00]")?
+    let changed = data.transform.run(value, [], { path, item =>
+        match item {
+            .Number { value: n } => std.json.Value.Str { value: n.text.clone() },
+            .List { items } => {
+                assert path.is_empty()
+                assert items[0] == std.json.Value.Str { value: "1.00" }
+                std.json.Value.Bool { value: true }
+            },
+            _ => item.clone(),
+        }
+    })?
+    assert changed == std.json.Value.Bool { value: true }
+    assert std.json.encode(value) == "[1.00]"
+    assert data.transform.run(std.json.Value.Null, [], { path, _ =>
+        assert path.is_empty()
+        data.core.list([std.json.Value.Null])?
+    })? == std.json.decode<std.json.Value>("[null]")?
+}
+
+test "transform selects typed indexes and shared subtrees are visited separately" {
+    let value = std.json.decode<std.json.Value>("[[null],[null]]")?
+    assert data.walk.run(value, [], 0u64, { _, _, n => n + 1 })? == 5
+    let changed = data.transform.run(value, [], { path, item =>
+        if item == std.json.Value.Null { data.core.number("${path.len()}") } else { item.clone() }
+    })?
+    assert std.json.encode(changed) == "[[2],[2]]"
+    let array = std.json.decode<std.json.Value>("[\"a\",\"b\"]")?
+    let selected = data.transform.run(array, [], { path, item =>
+        if path == [data.Segment.Index(1)] { std.json.Value.Str { value: "selected" } }
+        else { item.clone() }
+    })?
+    assert std.json.encode(selected) == "[\"a\",\"selected\"]"
+}

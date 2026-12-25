@@ -1,0 +1,254 @@
+namespace data.pretty
+
+@derive(Copy, Eq)
+pub enum Error { ExpectedRows, ExpectedScalars }
+
+// Public formatters check the entire input before these internal copies.
+priv fn field_bounded(value: std.json.Value, key: str) -> std.json.Value {
+    value.get(key) ?? std.json.Value.Null
+}
+
+/// Flat record arrays become Markdown tables, everything else becomes a tree.
+pub fn render(value: std.json.Value) -> str fails { data.core.EncodingError } {
+    check_depth(value)?
+    let records = try rows(value)
+    if records is .Ok(items) {
+        let flat = true
+        for row in items {
+            for key in data.core.keys(row) {
+                let cell = field_bounded(row, key)
+                if cell is .Object { .. } | .List { .. } { flat = false }
+            }
+        }
+        if flat { return table_rows(items)? }
+    }
+    tree(value)?
+}
+
+pub fn tree(value: std.json.Value) -> str fails { data.core.EncodingError } {
+    check_depth(value)?
+    let entries = children(value)
+    if entries.is_empty() { return "${clean(data.core.encode(value)?)}\n" }
+    let out = ""
+    draw(entries, "", 1, mut out)?
+    out
+}
+
+pub fn table(value: std.json.Value) -> str fails { Error, data.core.EncodingError } {
+    check_depth(value)?
+    table_rows(rows(value)?)?
+}
+
+/// Records use LF terminators. Strings remain quoted in NDJSON.
+pub fn ndjson(value: std.json.Value) -> str fails { data.core.EncodingError } {
+    check_depth(value)?
+    let out = ""
+    for row in records(value) { out.push("${data.core.encode(row)?}\n") }
+    out
+}
+
+/// Raw string lines and JSON scalars only, with no silent flattening.
+pub fn lines(value: std.json.Value) -> str fails { Error, data.core.EncodingError } {
+    check_depth(value)?
+    let out = ""
+    for row in records(value) {
+        let text = match row {
+            .Str { value: text } => text.clone(),
+            .List { .. } | .Object { .. } => fail Error.ExpectedScalars,
+            _ => data.core.encode(row)?,
+        }
+        out.push(text)
+        if !text.ends_with("\n") { out.push("\n") }
+    }
+    out
+}
+
+pub fn gron(value: std.json.Value) -> str fails { data.core.EncodingError } {
+    check_depth(value)?
+    let out = ""
+    gron_at(value, "json", 0, mut out)?
+    out
+}
+
+/// Records or record arrays, sorted union of keys, LF terminators.
+pub fn csv(value: std.json.Value) -> str fails { Error, data.core.EncodingError } {
+    check_depth(value)?
+    let items: Vec<std.json.Value> = match value {
+        .Null => Vec.new<std.json.Value>(),
+        .Object { .. } => [value.clone()],
+        _ => rows(value)?,
+    }
+    if items.is_empty() { return "" }
+    let columns = columns(items)
+    let out = csv_line(columns)
+    for row in items {
+        let cells: Vec<str> = []
+        for key in columns {
+            let cell = field_bounded(row, key)
+            cells.push(match cell {
+                .Null => "",
+                .Str { value: text } => text.clone(),
+                _ => data.core.encode(cell)?,
+            })
+        }
+        out.push(csv_line(cells))
+    }
+    out
+}
+
+priv fn check_depth(value: std.json.Value) fails { data.core.EncodingError } {
+    try { data.core.check_depth(value)? } catch {
+        data.traversal.Error.TooDeep => fail data.core.EncodingError.TooDeep,
+    }
+}
+
+priv fn records(value: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if value is .List { items } {
+        for at in 0..items.len() { out.push(items[at].clone()) }
+    } else { out.push(value.clone()) }
+    out
+}
+
+priv fn rows(value: std.json.Value) -> Vec<std.json.Value> fails { Error } {
+    if value is .List { items } {
+        let out: Vec<std.json.Value> = []
+        for at in 0..items.len() {
+            if !(items[at] is .Object { .. }) { fail Error.ExpectedRows }
+            out.push(items[at].clone())
+        }
+        out
+    } else { fail Error.ExpectedRows }
+}
+
+priv fn columns(items: Vec<std.json.Value>) -> Vec<str> {
+    let seen = Set.new<str>()
+    let out: Vec<str> = []
+    for row in items {
+        for key in data.core.keys(row) { if seen.insert(key.clone()) { out.push(key.clone()) } }
+    }
+    out.sort()
+    out
+}
+
+priv fn table_rows(items: Vec<std.json.Value>) -> str fails { data.core.EncodingError } {
+    let value = try { data.core.list(items)? } catch {
+        data.traversal.Error.TooDeep => fail data.core.EncodingError.TooDeep,
+    }
+    let encoded = data.core.encode(value)?
+    if items.is_empty() { return "(empty)\n" }
+    let columns = columns(items)
+    if columns.is_empty() { return "$encoded\n" }
+    let headings: Vec<str> = []
+    let separators: Vec<str> = []
+    for key in columns {
+        headings.push(markdown(key))
+        separators.push("---")
+    }
+    let out = "${table_line(headings)}\n${table_line(separators)}\n"
+    for row in items {
+        let cells: Vec<str> = []
+        for key in columns {
+            let cell = row.get_view(key)
+            cells.push(match cell {
+                .None => "",
+                .Some(value) => match value {
+                    .Str { value: text } => markdown(text),
+                    _ => markdown(data.core.encode(value)?),
+                },
+            })
+        }
+        out.push("${table_line(cells)}\n")
+    }
+    out
+}
+
+priv fn table_line(cells: Vec<str>) -> str { "| ${std.text.join(cells, " | ")} |" }
+
+priv fn csv_line(cells: Vec<str>) -> str {
+    let quoted: Vec<str> = []
+    for text in cells {
+        quoted.push(if text.contains(",") || text.contains("\"") || text.contains("\n") || text.contains("\r") || text.starts_with(" ") || text.starts_with("\t") {
+            "\"${text.replace("\"", "\"\"")}\""
+        } else { text.clone() })
+    }
+    "${std.text.join(quoted, ",")}\n"
+}
+
+priv fn children(value: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    match value {
+        .Object { .. } => {
+            for key in data.core.keys(value) { out.push((clean(std.json.encode(key)), field_bounded(value, key))) }
+        },
+        .List { items } => {
+            for at in 0..items.len() { out.push(("[$at]", items[at].clone())) }
+        },
+        _ => {},
+    }
+    out
+}
+
+priv fn draw(entries: Vec<(str, std.json.Value)>, prefix: str, depth: u64, mut out: str) fails { data.core.EncodingError } {
+    for at in 0..entries.len() {
+        let entry = entries[at]
+        if depth >= 128 && (entry.1 is .Object { .. } | .List { .. }) { fail data.core.EncodingError.TooDeep }
+        let last = at + 1 == entries.len()
+        out.push("$prefix${if last { "└── " } else { "├── " }}${entry.0}")
+        let nested = children(entry.1)
+        if nested.is_empty() { out.push(": ${clean(data.core.encode(entry.1)?)}\n") }
+        else {
+            out.push("\n")
+            draw(nested, "$prefix${if last { "    " } else { "│   " }}", depth + 1, mut out)?
+        }
+    }
+}
+
+priv fn gron_at(value: std.json.Value, path: str, depth: u64, mut out: str) fails { data.core.EncodingError } {
+    if depth > 128 { fail data.core.EncodingError.TooDeep }
+    match value {
+        .Object { .. } => {
+            out.push("$path = {};\n")
+            for key in data.core.keys(value) {
+                let suffix = if ascii_identifier(key) { ".$key" } else { "[${std.json.encode(key)}]" }
+                gron_at(field_bounded(value, key), "$path$suffix", depth + 1, mut out)?
+            }
+        },
+        .List { items } => {
+            out.push("$path = [];\n")
+            for at in 0..items.len() { gron_at(items[at], "$path[$at]", depth + 1, mut out)? }
+        },
+        _ => out.push("$path = ${data.core.encode(value)?};\n"),
+    }
+}
+
+priv fn ascii_identifier(text: str) -> bool {
+    if text.is_empty() { return false }
+    for at in 0..text.len() {
+        let b = text.byte(at)
+        let letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '$'
+        if !letter && !(at > 0 && b >= '0' && b <= '9') { return false }
+    }
+    true
+}
+
+priv fn clean(text: str) -> str {
+    let out = ""
+    let hex = "0123456789abcdef"
+    for c in text.chars() {
+        if c < 32 || (c >= 127 && c <= 159) {
+            let hi = (c / 16).to_u64()
+            let lo = (c % 16).to_u64()
+            out.push("\\u00${hex[hi..hi + 1]}${hex[lo..lo + 1]}")
+        } else if c == 0x2028 { out.push("\\u2028") }
+        else if c == 0x2029 { out.push("\\u2029") }
+        else { out.push_scalar(c) }
+    }
+    out
+}
+
+priv fn markdown(text: str) -> str {
+    clean(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        .replace("\\", "\\\\").replace("|", "\\|").replace("`", "\\`")
+        .replace("*", "\\*").replace("_", "\\_").replace("[", "\\[").replace("]", "\\]")
+}

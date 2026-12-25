@@ -1,0 +1,41 @@
+namespace irc.xdcc
+
+@derive(Eq)
+pub struct Pack { number: u64, gets: u64, size: Option<u64>, filename: str }
+
+pub fn parse_size(raw: str) -> Option<u64> {
+    let text = irc.upper(raw.trim())
+    if text.is_empty() { return .None }
+    let suffix = text.byte(text.len() - 1)
+    let unit: u64 = match suffix { 75 => 1024, 77 => 1048576, 71 => 1073741824, 84 => 1099511627776, _ => 1 }
+    let end = if unit > 1 || suffix == 66 { text.len() - 1 } else { text.len() }
+    let n: Option<f64> = try { .Some(std.num.parse_f64(text[0..end])?) } catch { std.Malformed { .. } => .None }
+    if n is .Some(value) {
+        let size = value * unit.to_f64()
+        if size >= 0.0 && size < 18446744073709551616.0 { return .Some(size.to_u64()) }
+    }
+    .None
+}
+
+pub fn parse_pack(raw: str) -> Pack from {} fails { irc.Error } {
+    let start = raw.find("[") ?? raw.len()
+    let end = raw.find_from("]", start) ?? raw.len()
+    if start == raw.len() || end == raw.len() { fail irc.Error.Malformed }
+    let parts = irc.words(raw[0..start].clone())
+    let name = raw[end + 1..raw.len()].trim()
+    if parts.len() < 2 || name.is_empty() { fail irc.Error.Malformed }
+    let number = parts[parts.len() - 2]
+    let gets = parts[parts.len() - 1]
+    if !number.starts_with("#") || !gets.ends_with("x") { fail irc.Error.Malformed }
+    Pack { number: irc.dcc.uint(number[1..number.len()])?, gets: irc.dcc.uint(gets[0..gets.len() - 1])?,
+        size: parse_size(raw[start + 1..end]), filename: name.clone() }
+}
+
+pub fn request(number: u64) -> str { "XDCC SEND #${number}" }
+pub fn format_size(size: u64) -> str {
+    let unit: u64 = if size >= 1073741824 { 1073741824 } else if size >= 1048576 { 1048576 } else if size >= 1024 { 1024 } else { 1 }
+    if unit == 1 { return "${size}B" }
+    let suffix = if unit == 1073741824 { "G" } else if unit == 1048576 { "M" } else { "K" }
+    let tenths = size / unit * 10 + (size % unit * 10 + unit / 2) / unit
+    "${tenths / 10}.${tenths % 10}${suffix}"
+}

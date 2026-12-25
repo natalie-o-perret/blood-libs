@@ -1,0 +1,213 @@
+namespace data.schema_example
+
+@derive(Copy, Eq)
+pub enum Error { InvalidSchema, UnsupportedSchema, MissingReference, TooDeep, TooLarge }
+
+@derive(Copy)
+priv struct InvalidExample {}
+
+// request checks both trees before resolving references or copying candidates.
+priv fn field_bounded(value: std.json.Value, key: str) -> std.json.Value {
+    value.get(key) ?? std.json.Value.Null
+}
+
+/// Bounded request examples, not schema validation. Local references use root.
+/// Omits read-only properties and redacts secret names and password formats.
+pub fn request(root: std.json.Value, schema: std.json.Value) -> std.json.Value fails { Error } {
+    try {
+        data.core.check_depth(root)?
+        data.core.check_depth(schema)?
+        let remaining = 4096u64
+        build(root, schema, 0, mut remaining)?
+    } catch { data.traversal.Error.TooDeep => fail Error.TooDeep, _ => ? }
+}
+
+priv fn resolve(root: std.json.Value, schema: std.json.Value, depth: u64) -> std.json.Value fails { Error, data.traversal.Error } {
+    if depth >= 32 { fail Error.TooDeep }
+    if schema is .Bool { value: true } { return data.core.object([])? }
+    if !(schema is .Object { .. }) { fail Error.InvalidSchema }
+    // shortcut: compositions need schema merging, reject them until that contract is supported.
+    for key in ["allOf", "anyOf", "oneOf", "not", "if"] {
+        if field_bounded(schema, key) != std.json.Value.Null { fail Error.UnsupportedSchema }
+    }
+    let reference = field_bounded(schema, "$$ref")
+    if reference == std.json.Value.Null { return schema.clone() }
+    if reference is .Str { value: pointer } {
+        if pointer != "#" && !pointer.starts_with("#/") { fail Error.UnsupportedSchema }
+        let target = try { data.path.get(root, pointer[1..pointer.len()])? } catch {
+            data.Error.InvalidPointer | data.Error.TooDeep | data.Error.MissingKey { .. } | data.Error.IndexOutOfBounds { .. } | data.Error.ExpectedContainer => fail Error.MissingReference,
+        }
+        let base = resolve(root, target, depth + 1)?
+        let fields: Vec<(str, std.json.Value)> = []
+        for key in data.core.keys(base) {
+            if schema.get_view(key).is_none() { fields.push((key.clone(), field_bounded(base, key))) }
+        }
+        for key in data.core.keys(schema) {
+            if key != "$$ref" { fields.push((key.clone(), field_bounded(schema, key))) }
+        }
+        return data.core.object(fields)?
+    }
+    fail Error.InvalidSchema
+}
+
+priv fn kind(schema: std.json.Value) -> str {
+    let value = field_bounded(schema, "type")
+    if value is .Str { value: text } { return text.clone() }
+    if value is .List { items } {
+        for at in 0..items.len() {
+            if !(items[at] is .Str { value: "null" }) {
+                return match items[at] { .Str { value: text } => text.clone(), _ => "" }
+            }
+        }
+        return "null"
+    }
+    if field_bounded(schema, "items") != std.json.Value.Null { "array" }
+    else if field_bounded(schema, "properties") != std.json.Value.Null || field_bounded(schema, "additionalProperties") != std.json.Value.Null { "object" }
+    else { "string" }
+}
+
+priv fn secret(name: str) -> bool {
+    let lower = ""
+    for c in name.chars() { lower.push_scalar(if c >= 65 && c <= 90 { c + 32 } else { c }) }
+    for marker in ["password", "secret", "token", "api_key", "apikey", "private_key", "credential", "bearer"] {
+        if lower.contains(marker) { return true }
+    }
+    false
+}
+
+priv fn string(schema: std.json.Value) -> std.json.Value {
+    let format = field_bounded(schema, "format")
+    let text = if format is .Str { value: name } {
+        match name {
+            "date" => "2020-05-14", "time" => "23:44:51-07:00", "date-time" => "2020-05-14T23:44:51-07:00",
+            "email" | "idn-email" => "user@example.com", "hostname" | "idn-hostname" => "example.com",
+            "ipv4" => "192.0.2.1", "ipv6" => "2001:db8::1", "uuid" => "3e4666bf-d5e5-4aa7-b8ce-cefe41c7568a",
+            "uri" | "iri" => "https://example.com/", "uri-reference" | "iri-reference" => "/example",
+            "password" => "<redacted>", _ => "string",
+        }
+    } else { "string" }
+    .Str { value: text }
+}
+
+priv fn leaf(value: std.json.Value, mut remaining: u64) -> std.json.Value fails { Error } {
+    if remaining == 0 { fail Error.TooLarge }
+    remaining = remaining - 1
+    value.clone()
+}
+
+priv fn candidates(schema: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for key in ["example", "examples", "const", "default", "enum"] {
+        if schema.get_view(key) is .Some(value) {
+            if key == "examples" || key == "enum" {
+                if value is .List { items } { if items.len() > 0 { out.push(items[0].clone()) } }
+            } else { out.push(field_bounded(schema, key)) }
+        }
+    }
+    out
+}
+
+priv fn build(root: std.json.Value, unresolved: std.json.Value, depth: u64, mut remaining: u64) -> std.json.Value fails { Error, data.traversal.Error } {
+    if remaining == 0 { fail Error.TooLarge }
+    let schema = resolve(root, unresolved, depth)?
+    if field_bounded(schema, "format") is .Str { value: "password" } {
+        return leaf(std.json.Value.Str { value: "<redacted>" }, mut remaining)?
+    }
+    for candidate in candidates(schema) {
+        let budget = remaining
+        let result: Option<std.json.Value> = try { Option.Some(normalise(root, schema, candidate, depth, mut budget)?) } catch {
+            InvalidExample {} => Option.None,
+            _ => ?,
+        }
+        if result is .Some(value) {
+            remaining = budget
+            return value.clone()
+        }
+    }
+    match kind(schema) {
+        "boolean" => leaf(std.json.Value.Bool { value: true }, mut remaining)?,
+        "integer" | "number" => leaf(data.core.number("1"), mut remaining)?,
+        "null" => leaf(std.json.Value.Null, mut remaining)?,
+        "string" => leaf(string(schema), mut remaining)?,
+        "array" => {
+            remaining = remaining - 1
+            let child = field_bounded(schema, "items")
+            let item = if child == std.json.Value.Null { leaf(std.json.Value.Null, mut remaining)? }
+            else { build(root, child, depth + 1, mut remaining)? }
+            data.core.list([item])?
+        },
+        "object" => {
+            let properties = field_bounded(schema, "properties")
+            if properties != std.json.Value.Null && !(properties is .Object { .. }) { fail Error.InvalidSchema }
+            remaining = remaining - 1
+            let fields: Vec<(str, std.json.Value)> = []
+            for key in data.core.keys(properties) {
+                let child = resolve(root, field_bounded(properties, key), depth + 1)?
+                if !(field_bounded(child, "readOnly") is .Bool { value: true }) {
+                    let value = if secret(key) { leaf(std.json.Value.Str { value: "<redacted>" }, mut remaining)? }
+                    else { build(root, child, depth + 1, mut remaining)? }
+                    fields.push((key.clone(), value))
+                }
+            }
+            if !fields.is_empty() { return data.core.object(fields)? }
+            let additional = field_bounded(schema, "additionalProperties")
+            match additional {
+                .Object { .. } => data.core.object([("<any>", build(root, additional, depth + 1, mut remaining)?)])?,
+                .Bool { value: true } => data.core.object([("<any>", leaf(std.json.Value.Null, mut remaining)?)])?,
+                .Null | .Bool { value: false } => data.core.object([])?,
+                _ => fail Error.InvalidSchema,
+            }
+        },
+        _ => fail Error.UnsupportedSchema,
+    }
+}
+
+priv fn normalise(root: std.json.Value, unresolved: std.json.Value, value: std.json.Value, depth: u64, mut remaining: u64) -> std.json.Value fails { Error, InvalidExample, data.traversal.Error } {
+    if remaining == 0 { fail Error.TooLarge }
+    let schema = if unresolved is .Bool { value: true } {
+        data.core.object([("type", std.json.Value.Str { value: data.core.kind(value) })])?
+    } else { unresolved.clone() }
+    let schema = resolve(root, schema, depth)?
+    if field_bounded(schema, "format") is .Str { value: "password" } {
+        return leaf(std.json.Value.Str { value: "<redacted>" }, mut remaining)?
+    }
+    let kind = kind(schema)
+    if kind == "array" {
+        if value is .List { items } {
+            remaining = remaining - 1
+            let item_schema = field_bounded(schema, "items")
+            let child = if item_schema == std.json.Value.Null { std.json.Value.Bool { value: true } } else { item_schema }
+            let out = std.buf.new<std.json.Value>()
+            for at in 0..items.len() { out.push(normalise(root, child, items[at], depth + 1, mut remaining)?) }
+            return .List { items: move out }
+        }
+    }
+    if kind == "object" {
+        if value is .Object { .. } {
+            remaining = remaining - 1
+            let properties = field_bounded(schema, "properties")
+            let additional = field_bounded(schema, "additionalProperties")
+            let any_schema = std.json.Value.Bool { value: true }
+            let fields: Vec<(str, std.json.Value)> = []
+            for key in data.core.keys(value) {
+                let declared = field_bounded(properties, key)
+                let child: view std.json.Value = if declared != std.json.Value.Null { declared }
+                else if additional != std.json.Value.Null { additional }
+                else { any_schema }
+                let resolved = resolve(root, child, depth + 1)?
+                if !(field_bounded(resolved, "readOnly") is .Bool { value: true }) {
+                    let next = if secret(key) || (field_bounded(resolved, "format") is .Str { value: "password" }) {
+                        leaf(std.json.Value.Str { value: "<redacted>" }, mut remaining)?
+                    } else {
+                        let input: view std.json.Value = if child is .Bool { value: true } { child } else { resolved }
+                        normalise(root, input, field_bounded(value, key), depth + 1, mut remaining)?
+                    }
+                    fields.push((key.clone(), next))
+                }
+            }
+            return data.core.object(fields)?
+        }
+    }
+    let next = scalar(kind, value)?
+    leaf(next, mut remaining)?
+}

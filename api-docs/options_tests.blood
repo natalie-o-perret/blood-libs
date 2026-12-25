@@ -1,0 +1,162 @@
+namespace api_docs
+
+test "source selection is last-wins and custom CSS and flag options accumulate like Go" {
+    let options = scalar.Options {}
+    options.with_sources([scalar.Source { url: "/a.json", title: "A", slug: "a", default: true }])
+    assert (try scalar.config(options).get("url")).is_err()
+    options.with_spec_url("/b.json")
+    assert scalar.config(options).get("url")?.as_str() == .Some("/b.json")
+    assert (try scalar.config(options).get("sources")).is_err()
+    options.with_sources([scalar.Source { url: "/c.json" }])
+    assert scalar.config(options).get("sources")?.at(0)?.get("url")?.as_str() == .Some("/c.json")
+    options.with_sources([])
+    assert (try scalar.config(options).get("url")).is_err()
+    assert (try scalar.config(options).get("sources")).is_err()
+    assert std.json.encode(scalar.Source {}) == "{}"
+    let source = std.json.decode<scalar.Source>(r#"{"url":"/spec.json","title":"A","slug":"a","default":true}"#)?
+    assert source.url == "/spec.json" && source.title == "A" && source.slug == "a" && source.default
+    assert std.json.decode<scalar.Source>("{}")?.url == ""
+    assert std.json.encode(std.json.decode<scalar.Source>("{}")?) == "{}"
+    assert (try std.json.decode<scalar.Source>(r#"{"default":"yes"}"#)).is_err()
+    assert scalar.Options.go_defaults().dark_mode
+    assert swagger.Options.go_defaults().dark_mode == .Some(true)
+    assert swagger.page(swagger.Options.go_defaults())?.contains("background: #09090c")
+    assert !swagger.page(swagger.Options.go_defaults())?.contains("class=\"dark-mode\"")
+    options.add_custom_css("first")
+    options.add_custom_css("second")
+    assert scalar.config(options).get("customCss")?.as_str() == .Some("first\nsecond")
+    options.apply_flags([.LightMode, .DarkMode, .DisableAgent, .DisableMCP, .HideClientButton, .HideModels, .HideDownloadButton, .HideSearch, .ShowOperationID])
+    assert !options.dark_mode
+    assert options.disable_agent && options.disable_mcp && options.hide_client_button && options.hide_models
+    assert options.hide_download_button && options.hide_search && options.show_operation_id
+}
+
+test "all source CustomTheme properties and arbitrary variables compose into safe configuration data" {
+    let theme = scalar.CustomTheme.new()
+    assert theme.css().is_empty()
+    theme.text("a")
+    theme.text_secondary("b")
+    theme.text_muted("c")
+    theme.text_disabled("d")
+    theme.text_ghost("e")
+    theme.accent("f")
+    theme.accent_background("g")
+    theme.background("h")
+    theme.background_secondary("i")
+    theme.background_tertiary("j")
+    theme.border("k")
+    theme.colour_green("l")
+    theme.colour_red("m")
+    theme.colour_yellow("n")
+    theme.colour_blue("o")
+    theme.colour_orange("p")
+    theme.colour_purple("q")
+    theme.font("r")
+    theme.font_code("s")
+    theme.radius("t")
+    theme.radius_lg("u")
+    theme.radius_xl("v")
+    theme.sidebar_background("w")
+    theme.sidebar_text("x")
+    theme.sidebar_text_secondary("y")
+    theme.sidebar_accent("z")
+    theme.sidebar_border("1")
+    theme.sidebar_item_hover_background("2")
+    theme.sidebar_item_hover_colour("3")
+    theme.sidebar_item_active_background("4")
+    theme.sidebar_search_background("5")
+    theme.sidebar_search_border("6")
+    theme.sidebar_search_colour("7")
+    theme.var("--custom", "</script><script>bad()</script>")
+    let css = theme.css()
+    assert css.starts_with(".light-mode, .dark-mode {\n")
+    assert css.contains("--scalar-sidebar-item-hover-color: 3;")
+    assert css.contains("--scalar-sidebar-search-color: 7;")
+    let options = scalar.Options {}
+    options.add_custom_css("before")
+    options.add_custom_theme(theme)
+    options.add_custom_css("after")
+    assert options.custom_css.starts_with("before\n.light-mode")
+    assert options.custom_css.ends_with("}\nafter")
+    assert !scalar.page(options)?.contains("<script>bad()")
+}
+
+test "explicit trusted JS never becomes executable HTML while ordinary options stay JSON data" {
+    let trusted = Map.new<str, TrustedJs>()
+    trusted.insert("onComplete", TrustedJs.from_trusted("function(){ return '</script><script>bad()</script>'; }"))
+    let extra = Map.new<str, std.json.Value>()
+    extra.insert("untrusted", json.text("function(){ bad(); }"))
+    extra.insert("__proto__", json.object([("polluted", .Bool { value: true })]))
+    let options = swagger.Options { trusted_options: trusted.clone(), extra: move extra,
+        request_interceptor: .Some(TrustedJs.function_body("request", "request.headers['X-Test']='safe'; return request;")?) }
+    let html = swagger.page(options)?
+    assert !html.contains("<script>bad()")
+    assert html.contains("\\u003c/script\\u003e")
+    assert html.contains("Object.defineProperty(config, key")
+    assert html.contains("new Function")
+    assert html.contains("api-docs-trusted")
+    let config = swagger.config(options)
+    assert config.get("untrusted")?.is_str()
+    assert config.get("__proto__")?.get("polluted")?.as_bool() == .Some(true)
+    assert !scalar.page(scalar.Options { trusted_options: move trusted })?.contains("<script>bad()")
+}
+
+test "trusted templates expand contextual slots once and native renderers support arbitrary control flow" {
+    let template = TrustedTemplate.from_trusted("{{head_html}}</head><body><aside>{{title_html}}</aside>{{body_html}}{{scripts_html}}</body></html>")
+    let title = "</aside><script>bad()</script>{{scripts_html}}"
+    let html = scalar.page(scalar.Options { title: title.clone(), template: .Some(template.clone()) })?
+    assert html.contains("<aside>&lt;/aside&gt;&lt;script&gt;bad()&lt;/script&gt;{{scripts_html}}</aside>")
+    assert !html.contains("<script>bad()")
+    assert html.contains("scalar-mount")
+    assert swagger.page(swagger.Options { template: .Some(template) })?.contains("swagger-ui")
+    assert (try scalar.page(scalar.Options { template: .Some(TrustedTemplate.from_trusted("{{unknown}}")) })).is_err()
+    assert (try scalar.page(scalar.Options { template: .Some(TrustedTemplate.from_trusted("{{title_html")) })).is_err()
+    let rendered = scalar.page_with(scalar.Options { title: title.clone() }) { data =>
+        let out = http.HtmlBuf.new()
+        for i in 0..2 { out.elem("h1", [], data.page_title) }
+        out.finish()
+    }?
+    assert !rendered.contains("<script>")
+    assert rendered.contains("&lt;script&gt;")
+    assert swagger.page_with(swagger.Options {}) { data => data.default_html.clone() }?.contains("swagger-ui")
+    let api = Api.new(Info { title: "Custom renderers", version: "1" })
+    api.scalar_with("/custom", scalar.Options { title: title.clone() }) { data =>
+        let out = http.HtmlBuf.new()
+        out.elem("h1", [], data.page_title)
+        out.finish()
+    }?
+    api.swagger_with("/original", swagger.Options {}) { data => data.default_html.clone() }?
+    assert !response_text(send(api.compile()?, .Get, "/custom")).contains("<script>")
+    assert response_text(send(api.compile()?, .Get, "/original")).contains("swagger-ui")
+}
+
+test "bundled assets load atomically through native Fs and remain available after the provider closes" {
+    let router = provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/bundles/scalar")?
+        std.sys.Fs.make_dir_all("/bundles/swagger")?
+        std.sys.write_text("/bundles/scalar/scalar.min.js", "window.Scalar = {};")?
+        std.sys.write_text("/bundles/swagger/swagger-ui-bundle.min.js", "window.SwaggerUIBundle = {};")?
+        std.sys.write_text("/bundles/swagger/swagger-ui-standalone-preset.min.js", "window.SwaggerUIStandalonePreset = {};")?
+        std.sys.write_text("/bundles/swagger/swagger-ui.min.css", "body { margin: 0; }")?
+        let api = Api.new(Info { title: "Offline", version: "1" })
+        api.scalar_bundled("/scalar", scalar.Options { js_url: "/static/scalar.js?v=1" }, "/bundles")?
+        api.swagger_bundled("/swagger", swagger.Options { dist_url: "/static" }, "/bundles")?
+        api.compile()?
+    }
+    assert response_text(send(router, .Get, "/scalar")).contains("src=\"/static/scalar.js?v=1\"")
+    let scalar_js = send(router, .Get, "/static/scalar.js?v=1")
+    assert scalar_js.status == 200
+    assert response_text(scalar_js) == "window.Scalar = {};"
+    assert scalar_js.header("Cache-Control") == .Some("public, max-age=31536000, immutable")
+    assert send(router, .Head, "/static/swagger-ui.css").status == 200
+    assert send(router, .Get, "/static/swagger-ui-bundle.js").content_type == "application/javascript"
+    assert send(router, .Get, "/static/swagger-ui-standalone-preset.js").status == 200
+    provide { std.sys.MemFs } {
+        let api = Api.new(Info { title: "Missing bundle", version: "1" })
+        let result: Option<()> = try api.swagger_bundled("/docs", swagger.Options {}, "/missing")
+        assert result.is_none()
+        assert api.compile()?.endpoints().len() == 1
+        api.scalar_bundled("/cdn", scalar.Options { js_url: "https://example.test/custom.js" }, "/not-read")?
+        assert api.compile()?.endpoints().len() == 2
+    }
+}

@@ -1,0 +1,34 @@
+namespace data.json_highlight
+
+pub fn tokens(source: str) -> Vec<data.highlight.Token> fails { data.codec.Error } {
+    data.json.validate(source, .Rfc8259)?
+    let out: Vec<data.highlight.Token> = []
+    let at = 0u64
+    while at < source.len() {
+        let c = source.byte(at)
+        let end = at + 1
+        let kind: data.highlight.Kind = .Punctuation
+        if c == '"' {
+            end = data.json.string_end(source, at)?
+            let next = data.json.skip_space(source, end)
+            kind = if next < source.len() && source.byte(next) == ':' { .Key } else { .String }
+        } else if c == '-' || c >= '0' && c <= '9' {
+            end = data.json.number_end(source, at)?
+            kind = .Number
+        } else if c == 't' || c == 'f' {
+            end = at + if c == 't' { 4 } else { 5 }
+            kind = .Boolean
+        } else if c == 'n' {
+            end = at + 4
+            kind = .Null
+        } else if std.json.is_ws(c) {
+            end = data.json.skip_space(source, at)
+            kind = .Plain
+        }
+        out.push(data.highlight.token(source, at, end, kind))
+        at = end
+    }
+    out
+}
+
+pub fn render(source: str, colour: bool) -> str fails { data.codec.Error } { data.highlight.render(tokens(source)?, colour) }

@@ -1,0 +1,102 @@
+namespace torrent.wire
+
+pub const MAX_MESSAGE_SIZE: u64 = 4194304
+
+@derive(Copy, Eq)
+pub struct Block { index: u32, begin: u32, length: u32 }
+
+@derive(Eq)
+pub enum Message {
+    KeepAlive, Choke, Unchoke, Interested, NotInterested,
+    Have { index: u32 },
+    Bitfield { bytes: Vec<u8> },
+    Request { block: Block },
+    Piece { index: u32, begin: u32, data: Vec<u8> },
+    Cancel { block: Block },
+    Unknown { id: u8, payload: Vec<u8> },
+}
+
+pub struct Decoded { message: Message, consumed: u64 }
+
+pub fn handshake(info_hash: [u8; 20], peer_id: [u8; 20]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(19)
+    out.push_str("BitTorrent protocol")
+    out.push_u64_be(0)
+    out.push_bytes(info_hash)
+    out.push_bytes(peer_id)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn read_handshake(data: [u8], expected: [u8; 20]) -> [u8; 20] fails { torrent.Error } {
+    if data.len() < 68 { fail torrent.Error.Incomplete }
+    if data[0] != 19 || !std.bytes.eq(data[1..20], "BitTorrent protocol") { fail torrent.Error.Invalid { field: "handshake protocol" } }
+    if !std.bytes.eq(data[28..48], expected) { fail torrent.Error.HashMismatch }
+    let id = [0u8; 20]
+    for i in 0..20 { id[i] = data[48 + i] }
+    id
+}
+
+priv fn put_block(block: Block, mut out: std.bytes.Bytes) {
+    out.push_u32_be(block.index)
+    out.push_u32_be(block.begin)
+    out.push_u32_be(block.length)
+}
+
+pub fn encode(message: Message) -> Vec<u8> fails { torrent.Error } {
+    let body = std.bytes.Bytes.new()
+    match message {
+        .KeepAlive => {},
+        .Choke => body.push_byte(0),
+        .Unchoke => body.push_byte(1),
+        .Interested => body.push_byte(2),
+        .NotInterested => body.push_byte(3),
+        .Have(index) => { body.push_byte(4); body.push_u32_be(index) },
+        .Bitfield(bytes) => { body.push_byte(5); body.push_bytes(bytes) },
+        .Request(block) => { body.push_byte(6); put_block(block, mut body) },
+        .Piece { index, begin, data } => { body.push_byte(7); body.push_u32_be(index); body.push_u32_be(begin); body.push_bytes(data) },
+        .Cancel(block) => { body.push_byte(8); put_block(block, mut body) },
+        .Unknown { id, payload } => {
+            if id <= 8 { fail torrent.Error.Invalid { field: "known message id" } }
+            body.push_byte(id)
+            body.push_bytes(payload)
+        },
+    }
+    if body.len() > MAX_MESSAGE_SIZE { fail torrent.Error.TooLarge }
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(body.len().to_u32())
+    out.push_bytes(body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode(data: [u8]) -> Decoded fails { torrent.Error } {
+    if data.len() < 4 { fail torrent.Error.Incomplete }
+    let length = std.bytes.load_u32_be(data, 0).to_u64()
+    if length > MAX_MESSAGE_SIZE { fail torrent.Error.TooLarge }
+    if data.len() - 4 < length { fail torrent.Error.Incomplete }
+    if length == 0 { return Decoded { message: .KeepAlive, consumed: 4 } }
+    let id = data[4]
+    let p = data[5..length + 4]
+    if (id <= 3 && !p.is_empty()) || (id == 4 && p.len() != 4) || ((id == 6 || id == 8) && p.len() != 12) || (id == 7 && p.len() < 8) { fail torrent.Error.BadPayload { id } }
+    let message: Message = match id {
+        0 => .Choke,
+        1 => .Unchoke,
+        2 => .Interested,
+        3 => .NotInterested,
+        4 => .Have(std.bytes.load_u32_be(p, 0)),
+        5 => .Bitfield(copy(p)),
+        6 | 8 => {
+            let block = Block { index: std.bytes.load_u32_be(p, 0), begin: std.bytes.load_u32_be(p, 4), length: std.bytes.load_u32_be(p, 8) }
+            if id == 6 { .Request(block) } else { .Cancel(block) }
+        },
+        7 => .Piece { index: std.bytes.load_u32_be(p, 0), begin: std.bytes.load_u32_be(p, 4), data: copy(p[8..p.len()]) },
+        _ => .Unknown { id, payload: copy(p) },
+    }
+    Decoded { message: move message, consumed: length + 4 }
+}
+
+priv fn copy(data: [u8]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    for byte in data { out.push(byte) }
+    move out
+}

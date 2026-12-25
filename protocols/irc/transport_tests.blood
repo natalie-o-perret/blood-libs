@@ -1,0 +1,128 @@
+namespace irc.tests
+
+test "stream decoder handles partial UTF8 CRLF and coalesced lines" {
+    let decoder = irc.transport.Decoder {}
+    assert decoder.feed(std.bytes.of_str("PRIVMSG #roc :caf"))?.is_empty()
+    assert decoder.feed([195])?.is_empty()
+    assert decoder.feed([169, 13])?.is_empty()
+    let lines = decoder.feed(std.bytes.of_str("\nPING x\r\n"))?
+    assert lines.len() == 2 && lines[0] == "PRIVMSG #roc :caf\u{e9}" && lines[1] == "PING x"
+    assert decoder.pending.is_empty()
+    assert (try decoder.feed([255, 10])).is_err()
+    let oversized = irc.transport.Decoder {}
+    let bytes: Vec<u8> = []
+    for _ in 0..4609 { bytes.push(120) }
+    assert (try oversized.feed(bytes)).is_err()
+}
+
+test "credentials validate accounts without fallback or duplicate tokens" {
+    let accounts = irc.config.accounts("alice=alice-test-token\nbob=bob-test-token-long")?
+    assert irc.config.verify(accounts, "alice:alice-test-token") == .Some(.Account("alice"))
+    assert irc.config.verify(accounts, "alice:wrong").is_none()
+    assert irc.config.verify(accounts, "unknown:alice-test-token").is_none()
+    assert (try irc.config.accounts("alice=short")).is_err()
+    assert (try irc.config.accounts("alice=alice-test-token\nbob=alice-test-token")).is_err()
+    assert (try irc.config.accounts("")).is_err()
+    assert (try irc.config.accounts("ALICE=alice-test-token")).is_err()
+}
+
+test "native loopback socket registration and buffered PING" {
+    provide { std.sys.Host } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer { let _ = try std.sys.Net.close(move listener) }
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .Some(std.os.Timespec { sec: 2, nsec: 0 }))?
+        let client = irc.transport.open(move fd)?
+        defer irc.transport.close(move client)
+        let accepted = std.sys.Net.accept(listener)?
+        let server = irc.transport.open(move accepted)?
+        defer irc.transport.close(move server)
+        client.queue("PASS secret")?
+        client.queue("NICK nick")?
+        client.queue("USER user 0 * :Name")?
+        client.queue("PING token")?
+        client.flush()?
+        let state = irc.server.start("irc.local")?
+        let count: u64 = 0
+        let end = std.sys.Clock.now() + 2000000000
+        while count < 4 && std.sys.Clock.now() < end {
+            for line in server.receive()?.lines {
+                let result = irc.server.receive(state, line)?
+                if result.auth is .Verify(_) { result = irc.server.authorise(result.state, true)? }
+                state = result.state.clone()
+                for reply in result.send { server.queue(reply)? }
+                count = count + 1
+            }
+            std.sys.Clock.sleep(std.time.Duration { ns: 1000000 })
+        }
+        assert count == 4 && state.phase == .Ready
+        server.flush()?
+        let got: Vec<str> = []
+        while got.len() < 3 && std.sys.Clock.now() < end {
+            for line in client.receive()?.lines { got.push(line.clone()) }
+            std.sys.Clock.sleep(std.time.Duration { ns: 1000000 })
+        }
+        assert got.len() == 3
+        assert got[0] == ":irc.local 001 nick :Welcome to the session"
+        assert got[2] == "PONG token"
+    }
+}
+
+test "DCC native loopback receive ACKs and exact remaining byte count" {
+    provide { std.sys.Host } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer { let _ = try std.sys.Net.close(move listener) }
+        let sender = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .Some(std.os.Timespec { sec: 2, nsec: 0 }))?
+        defer { let _ = try std.sys.Net.close(move sender) }
+        let receiver = std.sys.Net.accept(listener)?
+        defer { let _ = try std.sys.Net.close(move receiver) }
+        std.sys.Net.send(sender, std.bytes.of_str("payload"))?
+        assert irc.dcc.receive(receiver, 10, 3, 10)? == std.bytes.of_str("payload")
+        let ack = std.bytes.Bytes.new()
+        while ack.len() < 4 { let _ = std.sys.Net.recv_upto(sender, mut ack, 4 - ack.len())? }
+        assert irc.dcc.read_ack(ack)? == 10
+        assert (try irc.dcc.read_ack([1, 2])).is_err()
+        let oversized: Option<Vec<u8>> = try irc.dcc.receive(receiver, 100, 0, 10)
+        assert oversized.is_none()
+    }
+}
+
+test "DCC native sender consumes cumulative ACKs and detects short transfers" {
+    provide { std.sys.Host } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer { let _ = try std.sys.Net.close(move listener) }
+        let sender = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .Some(std.os.Timespec { sec: 2, nsec: 0 }))?
+        defer { let _ = try std.sys.Net.close(move sender) }
+        let receiver = std.sys.Net.accept(listener)?
+        defer { let _ = try std.sys.Net.close(move receiver) }
+        std.sys.Net.send(receiver, irc.dcc.ack(3))?
+        std.sys.Net.send(receiver, irc.dcc.ack(7))?
+        irc.dcc.send(sender, std.bytes.of_str("payload"), 0)?
+        let bytes = std.bytes.Bytes.new()
+        while bytes.len() < 7 { let _ = std.sys.Net.recv_upto(receiver, mut bytes, 7 - bytes.len())? }
+        assert bytes.to_str()? == "payload"
+        std.sys.Net.shutdown_write(sender)?
+        let short: Option<Vec<u8>> = try irc.dcc.receive(receiver, 1, 0, 10)
+        assert short.is_none()
+    }
+}
+
+test "native transport bounds queued writes and enforces the total write deadline" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test } {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            defer { let _ = try std.sys.Net.close(move listener) }
+            let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .Some(std.os.Timespec { sec: 2, nsec: 0 }))?
+            let connection = irc.transport.open(move fd)?
+            defer { let _ = irc.transport.close(move connection) }
+            let accepted = std.sys.Net.accept(listener)?
+            defer { let _ = try std.sys.Net.close(move accepted) }
+            let line = "PING "
+            for _ in 0..505 { line.push("a") }
+            for _ in 0..128 { connection.queue(line)? }
+            assert connection.tx.len() == 65536
+            assert (try connection.queue(line)).is_err()
+            std.sys.Clock.Test.advance(std.time.Duration { ns: 3000000000 })
+            assert (try connection.flush()).is_err()
+        }
+    }
+}

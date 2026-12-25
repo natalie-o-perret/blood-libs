@@ -1,0 +1,113 @@
+namespace typed_sql.tests
+
+test "SQLite typed queries use the same helpers in transactions" {
+    provide { sql.sqlite.Memory } {
+        seed()?
+        let committed = sql.tx(|mut tx: sql.Tx| -> i64 {
+            provide { sql.InTx(tx.id()) } {
+                let _ = sql.exec("INSERT INTO products VALUES (?, ?, ?, NULL)", [sql.int(4), sql.text("Pear"), sql.real(1.5)])?
+                let inserted = typed_sql.query.query_one<Product>("SELECT * FROM products WHERE id = ?", [sql.int(4)])?
+                match inserted {
+                    .Some(p) => p.id,
+                    .None => fail sql.Error.NotFound,
+                }
+            }
+        })?
+        assert committed == 4
+        assert typed_sql.query.query_all<Product>("SELECT * FROM products", [])?.len() == 4
+
+        let aborted = try {
+            sql.tx(|mut tx: sql.Tx| -> () {
+                provide { sql.InTx(tx.id()) } {
+                    let _ = sql.exec("DELETE FROM products", [])?
+                    assert typed_sql.query.query_all<Product>("SELECT * FROM products", [])?.is_empty()
+                    fail Aborted { code: 42 }
+                }
+            })?
+            0i64
+        } catch { Aborted { code } => code, _ => ? }
+        assert aborted == 42
+        assert typed_sql.query.query_all<Product>("SELECT * FROM products", [])?.len() == 4
+
+        let scan_error = try sql.tx(|mut tx: sql.Tx| -> () {
+            provide { sql.InTx(tx.id()) } {
+                let _ = sql.exec("DELETE FROM products WHERE id = ?", [sql.int(4)])?
+                let _ = typed_sql.query.query_one<Product>("SELECT label AS id FROM products", [])?
+            }
+        })
+        assert scan_error is .Err(sql.Error.Decode)
+        assert typed_sql.query.query_all<Product>("SELECT * FROM products", [])?.len() == 4
+    }
+}
+
+priv service TxCalls {
+    fn events() -> Vec<str>
+}
+
+// Only inject transaction lifecycle failures. This is not a database emulator.
+priv layer FaultDb(begin_error: Option<sql.Error>, commit_error: Option<sql.Error>, rollback_error: Option<sql.Error>): sql.Db, TxCalls {
+    let calls: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+
+    fn dialect() -> sql.Dialect { .Sqlite }
+
+    fn run(_tx: sql.TxScope, _kind: sql.BatchKind, _s: str, _params: [sql.Val], _stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        fail sql.Error.Usage
+    }
+
+    fn exec_script(_s: str) fails { sql.Error } { fail sql.Error.Usage }
+
+    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } {
+        calls.with({ mut events => events.push("begin") })
+        if begin_error is .Some(error) { fail error }
+        7
+    }
+
+    fn commit(tx_id: u64) fails { sql.Error } {
+        assert tx_id == 7
+        calls.with({ mut events => events.push("commit") })
+        if commit_error is .Some(error) { fail error }
+    }
+
+    fn rollback(tx_id: u64) fails { sql.Error } {
+        assert tx_id == 7
+        calls.with({ mut events => events.push("rollback") })
+        if rollback_error is .Some(error) { fail error }
+    }
+
+    fn events() -> Vec<str> {
+        calls.with({ mut events => events.clone() })
+    }
+}
+
+test "transaction success commits and begin failure never calls the body" {
+    provide { FaultDb(.None, .None, .None) } {
+        assert sql.tx(|mut _tx: sql.Tx| -> i64 { 23 })? == 23
+        assert TxCalls.events() == ["begin", "commit"]
+    }
+    provide { FaultDb(.Some(.Connection), .None, .None) } {
+        let called = false
+        let outcome = try sql.tx(|mut _tx: sql.Tx| -> () { called = true })
+        assert outcome is .Err(sql.Error.Connection)
+        assert !called
+        assert TxCalls.events() == ["begin"]
+    }
+}
+
+test "body failure survives rollback failure and never commits" {
+    provide { FaultDb(.None, .None, .Some(.Connection)) } {
+        let code = try {
+            sql.tx(|mut _tx: sql.Tx| -> i64 { fail Aborted { code: 99 } })?
+            0i64
+        } catch { Aborted { code } => code, _ => ? }
+        assert code == 99
+        assert TxCalls.events() == ["begin", "rollback"]
+    }
+}
+
+test "commit failure attempts rollback and preserves the commit error" {
+    provide { FaultDb(.None, .Some(.Constraint), .Some(.Connection)) } {
+        let outcome = try sql.tx(|mut _tx: sql.Tx| -> i64 { 23 })
+        assert outcome is .Err(sql.Error.Constraint)
+        assert TxCalls.events() == ["begin", "commit", "rollback"]
+    }
+}

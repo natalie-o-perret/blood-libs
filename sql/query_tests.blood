@@ -1,0 +1,115 @@
+namespace typed_sql.tests
+
+@derive(Copy, Eq)
+priv struct Aborted { code: i64 }
+
+priv fn seed() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("""
+        CREATE TABLE products (id INTEGER PRIMARY KEY, label TEXT NOT NULL, price REAL, note TEXT);
+        INSERT INTO products VALUES (1, 'Apple', 0.99, NULL), (2, 'Banana', 0.49, 'ripe'), (3, 'Cherry', 2.99, NULL);
+    """)?
+}
+
+test "SQLite queries map rows and bind parameters without interpolation" {
+    provide { sql.sqlite.Memory } {
+        seed()?
+        let all = typed_sql.query.query_all<Product>("SELECT label, id, note, price, 123 AS ignored FROM products ORDER BY id", [])?
+        assert all.len() == 3
+        assert all[0u64].label == "Apple"
+        assert all[1u64].id == 2
+        assert all[1u64].note == .Some("ripe")
+        assert all[2u64].price == 2.99
+
+        let found = typed_sql.query.query_one<Product>("SELECT * FROM products WHERE id = ?", [sql.int(2)])?
+        assert found is .Some(p) && p.label == "Banana"
+        assert typed_sql.query.query_one<Product>("SELECT * FROM products WHERE id = ?", [sql.int(999)])? is .None
+        assert typed_sql.query.query_all<Product>("SELECT * FROM products WHERE id = ?", [sql.int(999)])?.is_empty()
+        let first = typed_sql.query.query_one<Product>("SELECT * FROM products ORDER BY id", [])?
+        assert first is .Some(p) && p.id == 1
+
+        let literal = "' OR 1 = 1 --"
+        assert sql.exec("INSERT INTO products VALUES (?, ?, ?, ?)", [sql.int(4), sql.text(literal), sql.real(1.0), sql.null()])? == 1
+        let exact = typed_sql.query.query_all<Product>("SELECT * FROM products WHERE label = ?", [sql.text(literal)])?
+        assert exact.len() == 1
+        assert exact[0u64].id == 4
+        assert exact[0u64].label == literal
+    }
+}
+
+test "SQLite database and typed scan failures propagate" {
+    provide { sql.sqlite.Memory } {
+        seed()?
+        assert (try typed_sql.query.query_all<Product>("SELECT * FROM absent", [])) is .Err(_)
+        assert (try typed_sql.query.query_one<Product>("SELECT * FROM absent", [])) is .Err(_)
+        assert (try typed_sql.query.query<Product>("SELECT * FROM absent", [], { move _p => true })) is .Err(_)
+        assert (try typed_sql.query.query_all<Product>("SELECT * FROM products WHERE id = ?", [])) is .Err(sql.Error.Usage)
+        assert (try typed_sql.query.query_one<Product>("SELECT label AS id FROM products", [])) is .Err(sql.Error.Decode)
+        assert (try typed_sql.query.query_all<Product>("SELECT NULL AS id", [])) is .Err(sql.Error.Decode)
+        assert (try typed_sql.query.query<Product>("SELECT label AS id FROM products", [], { move _p => true })) is .Err(sql.Error.Decode)
+    }
+}
+
+test "query visits owned typed values and stops decoding on false" {
+    provide { sql.sqlite.Memory } {
+        seed()?
+        let labels: Vec<str> = []
+        typed_sql.query.query<Product>("SELECT * FROM products ORDER BY id", [], { move p =>
+            if p.price > 0.5 { labels.push(move p.label) }
+            true
+        })?
+        assert labels == ["Apple", "Cherry"]
+
+        sql.exec_script("CREATE TABLE mixed (id); INSERT INTO mixed VALUES (1), ('bad');")?
+        let count = 0u64
+        typed_sql.query.query<Product>("SELECT id FROM mixed", [], { move _p =>
+            count = count + 1
+            false
+        })?
+        assert count == 1
+        let first = typed_sql.query.query_one<Product>("SELECT id FROM mixed", [])?
+        assert first is .Some(p) && p.id == 1
+        assert (try typed_sql.query.query_all<Product>("SELECT id FROM mixed", [])) is .Err(sql.Error.Decode)
+
+        count = 0
+        typed_sql.query.query<Product>("SELECT * FROM products WHERE id = 999", [], { move _p =>
+            count = count + 1
+            true
+        })?
+        assert count == 0
+        assert sql.exec("DELETE FROM products WHERE id = ?", [sql.int(1)])? == 1
+    }
+}
+
+test "query preserves callback failures" {
+    provide { sql.sqlite.Memory } {
+        seed()?
+        let calls = 0u64
+        let code = try {
+            typed_sql.query.query<Product>("SELECT * FROM products ORDER BY id", [], { move p =>
+                calls = calls + 1
+                fail Aborted { code: p.id }
+            })?
+            0i64
+        } catch { Aborted { code } => code, _ => ? }
+        assert code == 1
+        assert calls == 1
+        assert sql.scalar<i64>("SELECT count(*) FROM products", [])? == 3
+    }
+}
+
+test "SQLite file writes survive closing and reopening the database" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("typed-sql-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = dir.join("products.sqlite")?
+        provide { sql.sqlite.Open(path, .{}) } {
+            seed()?
+            assert sql.exec("UPDATE products SET label = ? WHERE id = ?", [sql.text("Pear"), sql.int(1)])? == 1
+        }
+        provide { sql.sqlite.Open(path, .{}) } {
+            let found = typed_sql.query.query_one<Product>("SELECT * FROM products WHERE id = ?", [sql.int(1)])?
+            assert found is .Some(p) && p.label == "Pear"
+            assert sql.scalar<i64>("SELECT count(*) FROM products", [])? == 3
+        }
+    }
+}

@@ -1,0 +1,138 @@
+namespace functionalish.pseq;
+
+@derive(Copy)
+pub struct Options { pub workers: u64 = 0 }
+pub fn with_workers(workers: i64) -> Options { Options { workers: if workers > 0 { workers.to_u64() } else { 0u64 } } }
+fn width(options: Options) -> u64 needs { std.tasks.Tasks } {
+    if options.workers == 0 { std.num.max(1u64, std.tasks.Tasks.width()) } else { options.workers }
+}
+
+/// Index callbacks retain native shareable capabilities. Results are ordered and all jobs join.
+pub fn for_n<U: std.Portable>(count: u64, options: Options, f: |u64| -> U from {}) -> Vec<U> needs { std.tasks.Tasks } {
+    std.tasks.for_n_bounded(count, width(options), f)
+}
+pub fn try_for_n<U: std.Portable, E: std.Portable>(count: u64, options: Options, f: |u64| -> Result<U, E> from {}) -> Result<Vec<U>, E> needs { std.tasks.Tasks } {
+    std.tasks.all_n(count, width(options), f)
+}
+pub trait Transform<T, U> { fn transform(s: Self, x: T) -> U from {}; }
+pub trait TryTransform<T, U, E> { fn transform(s: Self, x: T) -> Result<U, E> from {}; }
+pub trait Visitor<T> { fn visit_item(s: Self, x: T); }
+
+pub fn map_with_workers<T: std.Shareable, U: std.Portable, F: Transform<T, U> + std.Shareable>(items: Vec<T>, options: Options, transform: F) -> Vec<U> needs { std.tasks.Tasks } {
+    std.tasks.for_n_bounded(items.len(), width(options)) { i => Transform.transform(transform, items[i]) }
+}
+pub fn try_map_with_workers<T: std.Shareable, U: std.Portable, E: std.Portable, F: TryTransform<T, U, E> + std.Shareable>(items: Vec<T>, options: Options, transform: F) -> Result<Vec<U>, E> needs { std.tasks.Tasks } {
+    std.tasks.all_n(items.len(), width(options)) { i => TryTransform.transform(transform, items[i]) }
+}
+pub fn filter_with_workers<T: std.Clone + std.Shareable, F: Predicate<T> + std.Shareable>(items: Vec<T>, options: Options, predicate: F) -> Vec<T> needs { std.tasks.Tasks } {
+    let flags = std.tasks.for_n_bounded(items.len(), width(options)) { i => Predicate.check(predicate, items[i]) }
+    let output: Vec<T> = []
+    for i in 0..items.len() { if flags[i] { output.push(items[i].clone()) } }
+    output
+}
+pub fn choose_with_workers<T: std.Shareable, U: std.Portable, F: Transform<T, Option<U>> + std.Shareable>(items: Vec<T>, options: Options, transform: F) -> Vec<U> needs { std.tasks.Tasks } {
+    let values: Vec<Option<U>> = map_with_workers(items, options, transform)
+    let output: Vec<U> = []
+    for value in move values { if move value is .Some(x) { output.push(move x) } }
+    output
+}
+pub fn collect_with_workers<T: std.Shareable, U: std.Portable, F: Transform<T, Vec<U>> + std.Shareable>(items: Vec<T>, options: Options, transform: F) -> Vec<U> needs { std.tasks.Tasks } {
+    let groups: Vec<Vec<U>> = map_with_workers(items, options, transform)
+    let output: Vec<U> = []
+    for group in move groups { for x in move group { output.push(move x) } }
+    output
+}
+pub fn partition_with_workers<T: std.Clone + std.Shareable, F: Predicate<T> + std.Shareable>(items: Vec<T>, options: Options, predicate: F) -> (Vec<T>, Vec<T>) needs { std.tasks.Tasks } {
+    let flags = std.tasks.for_n_bounded(items.len(), width(options)) { i => Predicate.check(predicate, items[i]) }
+    let yes: Vec<T> = []
+    let no: Vec<T> = []
+    for i in 0..items.len() { if flags[i] { yes.push(items[i].clone()) } else { no.push(items[i].clone()) } }
+    (move yes, move no)
+}
+pub fn group_by_with_workers<T: std.Clone + std.Shareable, K: std.Clone + std.Portable + std.Eq + std.Hash, F: Transform<T, K> + std.Shareable>(items: Vec<T>, options: Options, projection: F) -> Map<K, Vec<T>> needs { std.tasks.Tasks } {
+    let keys: Vec<K> = map_with_workers(items, options, projection)
+    let output: Map<K, Vec<T>> = Map.new()
+    for i in 0..items.len() {
+        let key = keys[i].clone()
+        let group = output.remove(key).unwrap_or([])
+        group.push(items[i].clone())
+        output.insert(move key, move group)
+    }
+    output
+}
+pub fn count_by_key_with_workers<T: std.Shareable, K: std.Portable + std.Eq + std.Hash, F: Transform<T, K> + std.Shareable>(items: Vec<T>, options: Options, projection: F) -> Map<K, u64> needs { std.tasks.Tasks } {
+    let keys: Vec<K> = map_with_workers(items, options, projection)
+    let output: Map<K, u64> = Map.new()
+    for key in move keys { let n = output.lookup(key).unwrap_or(0); output.insert(move key, n + 1) }
+    output
+}
+pub fn reduce_with_workers<T: std.Clone + std.Storable + std.Shareable + std.Portable, F: Reducer<T> + std.Shareable>(items: Vec<T>, options: Options, reducer: F) -> Option<T> needs { std.tasks.Tasks } {
+    if items.is_empty() { return .None }
+    let groups = functionalish.vec.split_into(items, std.num.min(items.len(), width(options)))
+    let partials = std.tasks.for_n_bounded(groups.len(), width(options)) { i => reduce_group(groups[i], reducer) }
+    let values: Vec<T> = []
+    for partial in move partials { if move partial is .Some(x) { values.push(move x) } }
+    reduce_group(values, reducer)
+}
+pub fn for_each_with_workers<T: std.Shareable, F: Visitor<T> + std.Shareable>(items: Vec<T>, options: Options, visitor: F) needs { std.tasks.Tasks } {
+    let _ = std.tasks.for_n_bounded(items.len(), width(options)) { i => Visitor.visit_item(visitor, items[i]) }
+}
+fn quantify_with_workers<T: std.Shareable, F: Predicate<T> + std.Shareable>(items: Vec<T>, options: Options, predicate: F, wanted: bool) -> bool needs { std.tasks.Tasks } {
+    let found = std.sync.Atomic.new(false)
+    let _ = std.tasks.for_n_bounded(items.len(), width(options)) { i =>
+        if !found.load(.Acquire) && Predicate.check(predicate, items[i]) == wanted { found.store(true, .Release) }
+    }
+    found.load(.Acquire)
+}
+pub fn exists_with_workers<T: std.Shareable, F: Predicate<T> + std.Shareable>(items: Vec<T>, options: Options, predicate: F) -> bool needs { std.tasks.Tasks } {
+    quantify_with_workers(items, options, predicate, true)
+}
+pub fn for_all_with_workers<T: std.Shareable, F: Predicate<T> + std.Shareable>(items: Vec<T>, options: Options, predicate: F) -> bool needs { std.tasks.Tasks } {
+    !quantify_with_workers(items, options, predicate, false)
+}
+
+pub struct PSeq<I, T> { priv source: I, priv options: Options, priv marker: Option<T> = .None }
+pub fn of<T, I: std.Iter<T>>(move source: I, options: Options) -> PSeq<I, T> { PSeq { source: move source, options } }
+pub fn of_slice<T: std.Storable>(move items: Vec<T>, options: Options) -> PSeq<functionalish.seq.Values<T>, T> { of(functionalish.seq.into_iter(move items), options) }
+pub fn PSeq.seq<I, T>(move pipeline: PSeq<I, T>) -> I from { pipeline } { pipeline.source }
+pub fn PSeq.to_vec<T, I: std.Iter<T>>(move pipeline: PSeq<I, T>) -> Vec<T> { functionalish.seq.to_vec(move pipeline.source) }
+pub fn PSeq.with_options<I, T>(move pipeline: PSeq<I, T>, options: Options) -> PSeq<I, T> {
+    PSeq { source: move pipeline.source, options }
+}
+pub fn PSeq.map<T: std.Shareable, U: std.Portable + std.Storable, I: std.Iter<T>, F: Transform<T, U> + std.Shareable>(move pipeline: PSeq<I, T>, transform: F) -> PSeq<functionalish.seq.Values<U>, U> needs { std.tasks.Tasks } {
+    let items = functionalish.seq.to_vec(move pipeline.source)
+    of_slice(map_with_workers(items, pipeline.options, transform), pipeline.options)
+}
+pub fn PSeq.filter<T: std.Clone + std.Shareable + std.Storable, I: std.Iter<T>, F: Predicate<T> + std.Shareable>(move pipeline: PSeq<I, T>, predicate: F) -> PSeq<functionalish.seq.Values<T>, T> needs { std.tasks.Tasks } {
+    let items = functionalish.seq.to_vec(move pipeline.source)
+    of_slice(filter_with_workers(items, pipeline.options, predicate), pipeline.options)
+}
+pub fn PSeq.choose<T: std.Shareable, U: std.Portable + std.Storable, I: std.Iter<T>, F: Transform<T, Option<U>> + std.Shareable>(move pipeline: PSeq<I, T>, transform: F) -> PSeq<functionalish.seq.Values<U>, U> needs { std.tasks.Tasks } {
+    let items = functionalish.seq.to_vec(move pipeline.source)
+    of_slice(choose_with_workers(items, pipeline.options, transform), pipeline.options)
+}
+pub fn PSeq.collect<T: std.Shareable, U: std.Portable + std.Storable, I: std.Iter<T>, F: Transform<T, Vec<U>> + std.Shareable>(move pipeline: PSeq<I, T>, transform: F) -> PSeq<functionalish.seq.Values<U>, U> needs { std.tasks.Tasks } {
+    let items = functionalish.seq.to_vec(move pipeline.source)
+    of_slice(collect_with_workers(items, pipeline.options, transform), pipeline.options)
+}
+pub fn PSeq.group_by<T: std.Clone + std.Shareable, K: std.Clone + std.Portable + std.Eq + std.Hash, I: std.Iter<T>, F: Transform<T, K> + std.Shareable>(move pipeline: PSeq<I, T>, projection: F) -> Map<K, Vec<T>> needs { std.tasks.Tasks } {
+    group_by_with_workers(functionalish.seq.to_vec(move pipeline.source), pipeline.options, projection)
+}
+pub fn PSeq.count_by_key<T: std.Shareable, K: std.Portable + std.Eq + std.Hash, I: std.Iter<T>, F: Transform<T, K> + std.Shareable>(move pipeline: PSeq<I, T>, projection: F) -> Map<K, u64> needs { std.tasks.Tasks } {
+    count_by_key_with_workers(functionalish.seq.to_vec(move pipeline.source), pipeline.options, projection)
+}
+pub fn PSeq.reduce<T: std.Clone + std.Storable + std.Shareable + std.Portable, I: std.Iter<T>, F: Reducer<T> + std.Shareable>(move pipeline: PSeq<I, T>, reducer: F) -> Option<T> needs { std.tasks.Tasks } {
+    reduce_with_workers(functionalish.seq.to_vec(move pipeline.source), pipeline.options, reducer)
+}
+pub fn PSeq.partition<T: std.Clone + std.Shareable, I: std.Iter<T>, F: Predicate<T> + std.Shareable>(move pipeline: PSeq<I, T>, predicate: F) -> (Vec<T>, Vec<T>) needs { std.tasks.Tasks } {
+    partition_with_workers(functionalish.seq.to_vec(move pipeline.source), pipeline.options, predicate)
+}
+pub fn PSeq.exists<T: std.Shareable, I: std.Iter<T>, F: Predicate<T> + std.Shareable>(move pipeline: PSeq<I, T>, predicate: F) -> bool needs { std.tasks.Tasks } {
+    exists_with_workers(functionalish.seq.to_vec(move pipeline.source), pipeline.options, predicate)
+}
+pub fn PSeq.for_all<T: std.Shareable, I: std.Iter<T>, F: Predicate<T> + std.Shareable>(move pipeline: PSeq<I, T>, predicate: F) -> bool needs { std.tasks.Tasks } {
+    for_all_with_workers(functionalish.seq.to_vec(move pipeline.source), pipeline.options, predicate)
+}
+pub fn PSeq.for_each<T: std.Shareable, I: std.Iter<T>, F: Visitor<T> + std.Shareable>(move pipeline: PSeq<I, T>, visitor: F) needs { std.tasks.Tasks } {
+    for_each_with_workers(functionalish.seq.to_vec(move pipeline.source), pipeline.options, visitor)
+}

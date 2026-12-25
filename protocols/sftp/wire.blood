@@ -1,0 +1,151 @@
+namespace sftp
+
+/// Decodes one frame, leaving any subsequent frame in the caller's buffer.
+pub fn decode(bytes: [u8]) -> Frame fails { Error } {
+    if bytes.len() < 4 { fail Error.Incomplete }
+    let r = std.bytes.Reader.new(bytes)
+    let length = r.u32_be() ?? 0u32
+    if length == 0 || length.to_u64() > MAX_PACKET { fail Error.InvalidLength { length } }
+    let consumed = length.to_u64() + 4
+    if bytes.len() < consumed { fail Error.Incomplete }
+    Frame { packet: Packet { kind: bytes[4], payload: copy_bytes(bytes[5..consumed]) }, consumed }
+}
+
+pub fn encode(packet: Packet) -> Vec<u8> fails { Error } {
+    if packet.payload.len() >= MAX_PACKET { fail Error.TooLarge }
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be((packet.payload.len() + 1).to_u32())
+    out.push_byte(packet.kind)
+    out.push_bytes(packet.payload)
+    out.into_vec()
+}
+
+priv fn copy_bytes(bytes: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(bytes)
+    out.into_vec()
+}
+
+priv fn u32(mut r: std.bytes.Reader) -> u32 fails { Error } {
+    let .Some(v) = r.u32_be() else { fail Error.Malformed }
+    v
+}
+
+priv fn u64(mut r: std.bytes.Reader) -> u64 fails { Error } {
+    let .Some(v) = r.u64_be() else { fail Error.Malformed }
+    v
+}
+
+priv fn string(mut r: std.bytes.Reader) -> Vec<u8> fails { Error } {
+    let n = u32(mut r)?.to_u64()
+    let .Some(v) = r.take(n) else { fail Error.Malformed }
+    copy_bytes(v)
+}
+
+priv fn text(mut r: std.bytes.Reader) -> str fails { Error } {
+    let bytes = string(mut r)?
+    try { std.text.from_utf8(bytes)? } catch { std.Malformed { .. } => fail Error.InvalidUtf8 }
+}
+
+priv fn finish(r: std.bytes.Reader) -> () fails { Error } {
+    if r.remaining() != 0 { fail Error.TrailingBytes }
+}
+
+priv fn put(mut out: std.bytes.Bytes, bytes: [u8]) -> () fails { Error } {
+    if out.len() > MAX_PACKET - 1 || bytes.len() > MAX_PACKET - 1 { fail Error.TooLarge }
+    if bytes.len() + 4 > MAX_PACKET - 1 - out.len() { fail Error.TooLarge }
+    out.push_u32_be(bytes.len().to_u32())
+    out.push_bytes(bytes)
+}
+
+priv fn raw(mut out: std.bytes.Bytes, bytes: [u8]) -> () fails { Error } {
+    if out.len() > MAX_PACKET - 1 || bytes.len() > MAX_PACKET - 1 - out.len() { fail Error.TooLarge }
+    out.push_bytes(bytes)
+}
+
+priv fn pairs(mut r: std.bytes.Reader, count: u64) -> Vec<Pair> fails { Error } {
+    if count > r.remaining() / 8 { fail Error.Malformed }
+    let out: Vec<Pair> = []
+    for _ in 0..count {
+        out.push(Pair { name: string(mut r)?, data: string(mut r)? })
+    }
+    out
+}
+
+priv fn put_pairs(mut out: std.bytes.Bytes, pairs: Vec<Pair>) -> () fails { Error } {
+    for pair in pairs { put(mut out, pair.name)?; put(mut out, pair.data)? }
+}
+
+pub fn encode_version(version: Version, kind: u8) -> Packet fails { Error } {
+    if kind != 1 && kind != 2 { fail Error.UnsupportedPacket { kind } }
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(version.version)
+    put_pairs(mut out, version.extensions)?
+    Packet { kind, payload: out.into_vec() }
+}
+
+pub fn decode_version(packet: Packet) -> Version fails { Error } {
+    if packet.payload.len() >= MAX_PACKET { fail Error.TooLarge }
+    if packet.kind != 1 && packet.kind != 2 { fail Error.UnsupportedPacket { kind: packet.kind } }
+    let r = std.bytes.Reader.new(packet.payload)
+    let version = u32(mut r)?
+    let extensions: Vec<Pair> = []
+    while r.remaining() > 0 { extensions.push(Pair { name: string(mut r)?, data: string(mut r)? }) }
+    Version { version, extensions: move extensions }
+}
+
+pub fn encode_attributes(attrs: Attributes) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.new()
+    put_attrs(mut out, attrs)?
+    out.into_vec()
+}
+
+/// Attribute fields can prefix another structure. The returned offset is exact.
+pub fn decode_attributes(bytes: [u8]) -> (Attributes, u64) fails { Error } {
+    let r = std.bytes.Reader.new(bytes)
+    let attrs = attrs(mut r)?
+    (move attrs, r.pos())
+}
+
+priv fn put_attrs(mut out: std.bytes.Bytes, attrs: Attributes) -> () fails { Error } {
+    let flags: u32 = 0
+    if attrs.size.is_some() { flags = flags | 1 }
+    if attrs.owner.is_some() { flags = flags | 2 }
+    if attrs.permissions.is_some() { flags = flags | 4 }
+    if attrs.times.is_some() { flags = flags | 8 }
+    if attrs.extended.is_some() { flags = flags | 2147483648 }
+    let fields = std.bytes.Bytes.new()
+    fields.push_u32_be(flags)
+    if attrs.size is .Some(v) { fields.push_u64_be(v) }
+    if attrs.owner is .Some(v) { fields.push_u32_be(v.uid); fields.push_u32_be(v.gid) }
+    if attrs.permissions is .Some(v) { fields.push_u32_be(v) }
+    if attrs.times is .Some(v) { fields.push_u32_be(v.atime); fields.push_u32_be(v.mtime) }
+    raw(mut out, fields)?
+    if attrs.extended is .Some(v) {
+        if v.len() > (MAX_PACKET - 5) / 8 { fail Error.TooLarge }
+        let count = std.bytes.Bytes.new()
+        count.push_u32_be(v.len().to_u32())
+        raw(mut out, count)?
+        put_pairs(mut out, v)?
+    }
+}
+
+priv fn attrs(mut r: std.bytes.Reader) -> Attributes fails { Error } {
+    let flags = u32(mut r)?
+    if flags & 2147483632 != 0 { fail Error.UnsupportedFlags { flags } }
+    let out = Attributes {}
+    if flags & 1 != 0 { out.size = .Some(u64(mut r)?) }
+    if flags & 2 != 0 { out.owner = .Some(Owner { uid: u32(mut r)?, gid: u32(mut r)? }) }
+    if flags & 4 != 0 { out.permissions = .Some(u32(mut r)?) }
+    if flags & 8 != 0 { out.times = .Some(Times { atime: u32(mut r)?, mtime: u32(mut r)? }) }
+    if flags & 2147483648 != 0 { let count = u32(mut r)?.to_u64(); out.extended = .Some(pairs(mut r, count)?) }
+    out
+}
+
+pub fn validate_open_flags(flags: u32) -> () fails { Error } {
+    if flags & 4294967232 != 0 || (flags & 48 != 0 && flags & 8 == 0) { fail Error.InvalidOpenFlags { flags } }
+}
+
+priv fn check_handle(handle: [u8]) -> () fails { Error } {
+    if handle.len() > 256 { fail Error.HandleTooLong }
+}

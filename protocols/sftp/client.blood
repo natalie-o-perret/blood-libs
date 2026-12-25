@@ -1,0 +1,248 @@
+namespace sftp
+
+@derive(Copy)
+priv struct Pending { id: u32, kind: u8, length: u32 }
+pub struct Client {
+    priv ready: bool = false,
+    priv closed: bool = false,
+    priv next: u64 = 1,
+    priv pending: Vec<Pending> = [],
+    extensions: Vec<Pair> = [],
+}
+
+pub fn Client.new() -> Client { Client {} }
+
+pub fn Client.connect() -> Client needs { Channel } fails { Error, std.sys.IoError } {
+    write_packet(encode_version(Version {}, 1)?)?
+    let .Some(packet) = read_packet()? else { fail Error.Closed }
+    let client = Client.new()
+    client.negotiate(packet)?
+    client
+}
+
+pub fn Client.negotiate(mut client: Client, packet: Packet) -> () fails { Error } {
+    if client.closed { fail Error.Closed }
+    if client.ready || packet.kind != 2 { fail Error.UnexpectedReply }
+    let version = decode_version(packet)?
+    if version.version != VERSION { fail Error.UnsupportedVersion { version: version.version } }
+    client.extensions = version.extensions.clone()
+    client.ready = true
+}
+
+/// Allocates a unique id and records reply expectations before the caller writes it.
+pub fn Client.prepare(mut client: Client, body: RequestBody) -> Request fails { Error } {
+    if client.closed { fail Error.Closed }
+    if !client.ready { fail Error.NotReady }
+    if client.next > 4294967295 { fail Error.IdsExhausted }
+    let request = Request { id: client.next.to_u32(), body: body.clone() }
+    let _ = encode_request(request)?
+    let length: u32 = match body { .Read { length, .. } => length, _ => 0 }
+    client.pending.push(Pending { id: request.id, kind: body.kind(), length })
+    client.next = client.next + 1
+    request
+}
+
+/// Accepts out-of-order replies. Unknown, cancelled and duplicate ids fail.
+pub fn Client.accept(mut client: Client, response: Response) -> ResponseBody fails { Error } {
+    if client.closed { fail Error.Closed }
+    for i in 0..client.pending.len() {
+        if client.pending[i].id == response.id {
+            validate_reply(client.pending[i].kind, client.pending[i].length, response.body)?
+            let _ = client.pending.try_remove(i)
+            return response.body.clone()
+        }
+    }
+    fail Error.UnknownRequest { id: response.id }
+}
+
+pub fn Client.cancel(mut client: Client, id: u32) -> () fails { Error } {
+    for i in 0..client.pending.len() {
+        if client.pending[i].id == id { let _ = client.pending.try_remove(i); return }
+    }
+    fail Error.UnknownRequest { id }
+}
+
+pub fn Client.pending_count(client: Client) -> u64 { client.pending.len() }
+
+/// Closes local session state. The stream remains owned by the caller.
+pub fn Client.close(mut client: Client) -> () { client.closed = true; client.pending.clear() }
+
+/// Sequential convenience driver. Multiplexed callers use prepare/accept instead.
+pub fn Client.request(mut client: Client, body: RequestBody) -> ResponseBody needs { Channel } fails { Error, std.sys.IoError } {
+    if !client.pending.is_empty() { fail Error.NotReady }
+    let request = client.prepare(body)?
+    let result = try {
+        write_packet(encode_request(request)?)?
+        let .Some(packet) = read_packet()? else { fail Error.Closed }
+        client.accept(decode_response(packet)?)?
+    } catch { e => { Client.close(mut client); fail e } }
+    result
+}
+
+priv fn expect_ok(body: ResponseBody) -> () fails { Error, StatusError } {
+    match body {
+        .Status(status) => if status.code != 0 { fail StatusError { status: status.clone() } },
+        _ => fail Error.UnexpectedReply,
+    }
+}
+
+priv fn expect_handle(body: ResponseBody) -> Vec<u8> fails { Error, StatusError } {
+    match body {
+        .Handle(handle) => handle.clone(),
+        .Status(status) => fail StatusError { status: status.clone() },
+        _ => fail Error.UnexpectedReply,
+    }
+}
+
+pub fn Client.open_file(mut client: Client, path: [u8], flags: u32, attrs: Attributes) -> File needs { Channel } fails { Error, StatusError, std.sys.IoError } {
+    let handle = expect_handle(client.request(.Open { path: copy_bytes(path), flags, attrs: attrs.clone() })?)?
+    File { handle: move handle }
+}
+
+pub fn Client.open(mut client: Client, path: [u8]) -> File needs { Channel } fails { Error, StatusError, std.sys.IoError } {
+    client.open_file(path, OPEN_READ, Attributes {})?
+}
+
+pub fn Client.create(mut client: Client, path: [u8]) -> File needs { Channel } fails { Error, StatusError, std.sys.IoError } {
+    client.open_file(path, OPEN_WRITE | OPEN_CREATE | OPEN_TRUNCATE, Attributes {})?
+}
+
+pub fn Client.append(mut client: Client, path: [u8]) -> File needs { Channel } fails { Error, StatusError, std.sys.IoError } {
+    client.open_file(path, OPEN_WRITE | OPEN_APPEND, Attributes {})?
+}
+
+pub fn Client.close_handle(mut client: Client, handle: [u8]) -> () needs { Channel } fails { Error, StatusError, std.sys.IoError } {
+    expect_ok(client.request(.Close(copy_bytes(handle)))?)?
+}
+
+/// Empty data is distinct from EOF, which is returned as None.
+pub fn Client.read(mut client: Client, handle: [u8], offset: u64, length: u32) -> Option<Vec<u8>> needs { Channel } fails { Error, StatusError, std.sys.IoError } {
+    match client.request(.Read { handle: copy_bytes(handle), offset, length })? {
+        .Data(data) => .Some(data.clone()),
+        .Status(status) => if status.code == 1 { .None } else { fail StatusError { status: status.clone() } },
+        _ => fail Error.UnexpectedReply,
+    }
+}
+
+pub fn Client.write(mut client: Client, handle: [u8], offset: u64, data: [u8]) -> u64 needs { Channel } fails { Error, StatusError, std.sys.IoError } {
+    expect_ok(client.request(.Write { handle: copy_bytes(handle), offset, data: copy_bytes(data) })?)?
+    data.len()
+}
+
+pub fn Client.stat(mut client: Client, path: [u8]) -> Attributes needs { Channel } fails { Error, StatusError, std.sys.IoError } {
+    expect_attrs(client.request(.Stat(copy_bytes(path)))?)?
+}
+
+pub fn Client.lstat(mut client: Client, path: [u8]) -> Attributes needs { Channel } fails { Error, StatusError, std.sys.IoError } {
+    expect_attrs(client.request(.Lstat(copy_bytes(path)))?)?
+}
+
+pub fn Client.fstat(mut client: Client, handle: [u8]) -> Attributes needs { Channel } fails { Error, StatusError, std.sys.IoError } {
+    expect_attrs(client.request(.Fstat(copy_bytes(handle)))?)?
+}
+
+priv fn expect_attrs(body: ResponseBody) -> Attributes fails { Error, StatusError } {
+    match body { .Attrs(attrs) => attrs.clone(), .Status(status) => fail StatusError { status: status.clone() }, _ => fail Error.UnexpectedReply }
+}
+
+pub fn Client.setstat(mut client: Client, path: [u8], attrs: Attributes) -> () needs { Channel } fails { Error, StatusError, std.sys.IoError } {
+    expect_ok(client.request(.Setstat { path: copy_bytes(path), attrs: attrs.clone() })?)?
+}
+
+pub fn Client.fsetstat(mut client: Client, handle: [u8], attrs: Attributes) -> () needs { Channel } fails { Error, StatusError, std.sys.IoError } {
+    expect_ok(client.request(.Fsetstat { handle: copy_bytes(handle), attrs: attrs.clone() })?)?
+}
+
+pub fn Client.mkdir(mut client: Client, path: [u8], attrs: Attributes) -> () needs { Channel } fails { Error, StatusError, std.sys.IoError } {
+    expect_ok(client.request(.Mkdir { path: copy_bytes(path), attrs: attrs.clone() })?)?
+}
+
+pub fn Client.remove(mut client: Client, path: [u8]) -> () needs { Channel } fails { Error, StatusError, std.sys.IoError } {
+    expect_ok(client.request(.Remove(copy_bytes(path)))?)?
+}
+
+pub fn Client.rmdir(mut client: Client, path: [u8]) -> () needs { Channel } fails { Error, StatusError, std.sys.IoError } {
+    expect_ok(client.request(.Rmdir(copy_bytes(path)))?)?
+}
+
+pub fn Client.rename(mut client: Client, oldpath: [u8], newpath: [u8]) -> () needs { Channel } fails { Error, StatusError, std.sys.IoError } {
+    expect_ok(client.request(.Rename { oldpath: copy_bytes(oldpath), newpath: copy_bytes(newpath) })?)?
+}
+
+/// Explicit replacement semantics, only when advertised by the server.
+pub fn Client.posix_rename(mut client: Client, oldpath: [u8], newpath: [u8]) -> () needs { Channel } fails { Error, StatusError, std.sys.IoError } {
+    let supported = false
+    for pair in client.extensions { if pair.name == b"posix-rename@openssh.com" && pair.data == b"1" { supported = true } }
+    if !supported { fail StatusError { status: Status { code: 8, message: "server does not advertise posix-rename@openssh.com" } } }
+    let data = std.bytes.Bytes.new()
+    put(mut data, oldpath)?
+    put(mut data, newpath)?
+    expect_ok(client.request(.Extended { name: std.bytes.of_str("posix-rename@openssh.com"), data: data.into_vec() })?)?
+}
+
+pub fn Client.symlink(mut client: Client, linkpath: [u8], targetpath: [u8]) -> () needs { Channel } fails { Error, StatusError, std.sys.IoError } {
+    expect_ok(client.request(.Symlink { linkpath: copy_bytes(linkpath), targetpath: copy_bytes(targetpath) })?)?
+}
+
+pub fn Client.realpath(mut client: Client, path: [u8]) -> Vec<Entry> needs { Channel } fails { Error, StatusError, std.sys.IoError } {
+    expect_names(client.request(.Realpath(copy_bytes(path)))?)?
+}
+
+pub fn Client.readlink(mut client: Client, path: [u8]) -> Vec<Entry> needs { Channel } fails { Error, StatusError, std.sys.IoError } {
+    expect_names(client.request(.Readlink(copy_bytes(path)))?)?
+}
+
+pub fn Client.opendir(mut client: Client, path: [u8]) -> Vec<u8> needs { Channel } fails { Error, StatusError, std.sys.IoError } {
+    expect_handle(client.request(.Opendir(copy_bytes(path)))?)?
+}
+
+pub fn Client.readdir(mut client: Client, handle: [u8]) -> Option<Vec<Entry>> needs { Channel } fails { Error, StatusError, std.sys.IoError } {
+    let body = client.request(.Readdir(copy_bytes(handle)))?
+    if body is .Status(status) { if status.code == 1 { return .None } }
+    .Some(expect_names(body)?)
+}
+
+priv fn expect_names(body: ResponseBody) -> Vec<Entry> fails { Error, StatusError } {
+    match body { .Names(entries) => entries.clone(), .Status(status) => fail StatusError { status: status.clone() }, _ => fail Error.UnexpectedReply }
+}
+
+pub fn Client.read_dir(mut client: Client, path: [u8]) -> Vec<Entry> needs { Channel } fails { Error, StatusError, std.sys.IoError } {
+    let handle = client.opendir(path)?
+    errdefer close_handle_quiet(mut client, handle)
+    let out: Vec<Entry> = []
+    loop {
+        let .Some(entries) = client.readdir(handle)? else { break }
+        if entries.is_empty() { fail Error.UnexpectedReply }
+        for entry in move entries {
+            if entry.filename != b"." && entry.filename != b".." { out.push(move entry) }
+        }
+    }
+    client.close_handle(handle)?
+    out
+}
+
+priv fn close_handle_quiet(mut client: Client, handle: [u8]) -> () needs { Channel } {
+    let _ignored: Option<()> = try { client.close_handle(handle)? }
+}
+
+pub struct File { handle: Vec<u8>, offset: u64 = 0, priv closed: bool = false }
+
+pub fn File.read(mut file: File, mut client: Client, length: u32) -> Option<Vec<u8>> needs { Channel } fails { Error, StatusError, std.sys.IoError } {
+    if file.closed { fail Error.Closed }
+    if length.to_u64() > 18446744073709551615 - file.offset { fail Error.TooLarge }
+    let data = client.read(file.handle, file.offset, length)?
+    if data is .Some(bytes) { file.offset = file.offset + bytes.len() }
+    data
+}
+
+pub fn File.write(mut file: File, mut client: Client, data: [u8]) -> u64 needs { Channel } fails { Error, StatusError, std.sys.IoError } {
+    if file.closed { fail Error.Closed }
+    if data.len() > 18446744073709551615 - file.offset { fail Error.TooLarge }
+    let n = client.write(file.handle, file.offset, data)?
+    file.offset = file.offset + n
+    n
+}
+
+pub fn File.close(mut file: File, mut client: Client) -> () needs { Channel } fails { Error, StatusError, std.sys.IoError } {
+    if !file.closed { client.close_handle(file.handle)?; file.closed = true }
+}

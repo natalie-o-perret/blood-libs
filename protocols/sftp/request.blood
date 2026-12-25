@@ -1,0 +1,96 @@
+namespace sftp
+
+pub fn RequestBody.kind(body: RequestBody) -> u8 {
+    match body {
+        .Open { .. } => 3, .Close(_) => 4, .Read { .. } => 5, .Write { .. } => 6,
+        .Lstat(_) => 7, .Fstat(_) => 8, .Setstat { .. } => 9, .Fsetstat { .. } => 10,
+        .Opendir(_) => 11, .Readdir(_) => 12, .Remove(_) => 13, .Mkdir { .. } => 14,
+        .Rmdir(_) => 15, .Realpath(_) => 16, .Stat(_) => 17, .Rename { .. } => 18,
+        .Readlink(_) => 19, .Symlink { .. } => 20, .Extended { .. } => 200,
+    }
+}
+
+pub fn encode_request(request: Request) -> Packet fails { Error } {
+    validate_request(request.body)?
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(request.id)
+    match request.body {
+        .Open { path, flags, attrs } => {
+            validate_open_flags(flags)?
+            put(mut out, path)?
+            out.push_u32_be(flags)
+            put_attrs(mut out, attrs)?
+        },
+        .Close(h) | .Fstat(h) | .Readdir(h) => { check_handle(h)?; put(mut out, h)? },
+        .Read { handle, offset, length } => {
+            check_handle(handle)?
+            if length.to_u64() > MAX_DATA { fail Error.TooLarge }
+            put(mut out, handle)?
+            out.push_u64_be(offset)
+            out.push_u32_be(length)
+        },
+        .Write { handle, offset, data } => {
+            check_handle(handle)?
+            put(mut out, handle)?
+            out.push_u64_be(offset)
+            put(mut out, data)?
+        },
+        .Lstat(path) | .Opendir(path) | .Remove(path) | .Rmdir(path) | .Realpath(path) | .Stat(path) | .Readlink(path) => put(mut out, path)?,
+        .Setstat { path, attrs } | .Mkdir { path, attrs } => { put(mut out, path)?; put_attrs(mut out, attrs)? },
+        .Fsetstat { handle, attrs } => { check_handle(handle)?; put(mut out, handle)?; put_attrs(mut out, attrs)? },
+        .Rename { oldpath, newpath } => { put(mut out, oldpath)?; put(mut out, newpath)? },
+        .Symlink { linkpath, targetpath } => { put(mut out, linkpath)?; put(mut out, targetpath)? },
+        .Extended { name, data } => { put(mut out, name)?; raw(mut out, data)? },
+    }
+    if out.len() >= MAX_PACKET { fail Error.TooLarge }
+    Packet { kind: request.body.kind(), payload: out.into_vec() }
+}
+
+pub fn decode_request(packet: Packet) -> Request fails { Error } {
+    if packet.payload.len() >= MAX_PACKET { fail Error.TooLarge }
+    let r = std.bytes.Reader.new(packet.payload)
+    let id = u32(mut r)?
+    let body: RequestBody = match packet.kind {
+        3 => .Open { path: string(mut r)?, flags: u32(mut r)?, attrs: attrs(mut r)? },
+        4 => .Close(string(mut r)?),
+        5 => .Read { handle: string(mut r)?, offset: u64(mut r)?, length: u32(mut r)? },
+        6 => .Write { handle: string(mut r)?, offset: u64(mut r)?, data: string(mut r)? },
+        7 => .Lstat(string(mut r)?),
+        8 => .Fstat(string(mut r)?),
+        9 => .Setstat { path: string(mut r)?, attrs: attrs(mut r)? },
+        10 => .Fsetstat { handle: string(mut r)?, attrs: attrs(mut r)? },
+        11 => .Opendir(string(mut r)?),
+        12 => .Readdir(string(mut r)?),
+        13 => .Remove(string(mut r)?),
+        14 => .Mkdir { path: string(mut r)?, attrs: attrs(mut r)? },
+        15 => .Rmdir(string(mut r)?),
+        16 => .Realpath(string(mut r)?),
+        17 => .Stat(string(mut r)?),
+        18 => .Rename { oldpath: string(mut r)?, newpath: string(mut r)? },
+        19 => .Readlink(string(mut r)?),
+        20 => .Symlink { linkpath: string(mut r)?, targetpath: string(mut r)? },
+        200 => {
+            let name = string(mut r)?
+            let data = copy_bytes(r.take(r.remaining()) ?? b"")
+            .Extended { name: move name, data: move data }
+        },
+        _ => fail Error.UnsupportedPacket { kind: packet.kind },
+    }
+    finish(r)?
+    let request = Request { id, body: move body }
+    validate_request(request.body)?
+    request
+}
+
+pub fn validate_request(body: RequestBody) -> () fails { Error } {
+    match body {
+        .Open { flags, .. } => validate_open_flags(flags)?,
+        .Close(h) | .Fstat(h) | .Readdir(h) => check_handle(h)?,
+        .Write { handle, .. } | .Fsetstat { handle, .. } => check_handle(handle)?,
+        .Read { handle, length, .. } => {
+            check_handle(handle)?
+            if length.to_u64() > MAX_DATA { fail Error.TooLarge }
+        },
+        _ => (),
+    }
+}

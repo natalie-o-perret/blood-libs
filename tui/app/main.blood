@@ -1,0 +1,69 @@
+namespace tui_demo;
+
+@derive(Copy)
+priv enum RunError { Terminal { code: i32 }, TooSmall }
+
+pub fn main() -> u8 {
+    provide { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+        let host = terminal.Host.open_options(terminal.HostOptions { kitty: false, probes: false })
+        let message = try { run(mut host)?; "" } catch {
+            RunError.Terminal { code } => "tui-demo: terminal error ($code)\n",
+            RunError.TooSmall => "tui-demo: needs a terminal at least 60 columns by 12 rows\n",
+            tui.screen.Error.InvalidSize | tui.screen.Error.InvalidCursor |
+            tui.table.Error.InvalidColumns | tui.table.Error.InvalidRow | tui.table.Error.TableTooTall => "tui-demo: invalid frame\n",
+        }
+        let closed = terminal.Host.close(move host)
+        if message.is_empty() && closed != 0 { message = "tui-demo: terminal cleanup failed ($closed)\n" }
+        if !message.is_empty() {
+            try { std.os.eprint(message)?; 1u8 } catch { std.os.Errno { .. } => 2u8 }
+        } else { 0 }
+    }
+}
+
+priv fn require_size(host: terminal.Host) needs { terminal.HostSys, std.os.Libc } fails { RunError } {
+    let size = host.size()
+    if size.ws_col < 60 || size.ws_row < 12 { fail RunError.TooSmall }
+}
+
+priv fn run(mut host: terminal.Host) needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup }
+    fails { RunError, tui.screen.Error, tui.table.Error } {
+    if !host.is_tty() { fail RunError.Terminal(host.status()) }
+    require_size(host)?
+    let state = tui.demo.State {}
+    let keys = tui.keys.empty()
+    let previous: tui.screen.Previous = .First
+    let input: [u8; 4096] = [0; 4096]
+    let started = host.now()
+    let deadline = 0u64
+    loop {
+        let next = tui.demo.frame(state)?
+        let output = tui.screen.render(previous, next)
+        if !host.write(std.bytes.of_str(output)) { fail RunError.Terminal(host.status()) }
+        previous = .After(move next)
+        host.sync_input_deadline(deadline)
+        let n = host.read(deadline, mut input)
+        let now = host.now()
+        if n < 0 {
+            if host.status() != 0 { fail RunError.Terminal(host.status()) }
+            return
+        }
+        if host.last_read_was_report() {
+            require_size(host)?
+            previous = .First
+            continue
+        }
+        if n == 0 {
+            if deadline > 0 && now >= deadline {
+                for key in tui.keys.finish(keys) { tui.demo.update(mut state, key, (now - started) / 1_000_000) }
+                keys = tui.keys.empty()
+                deadline = 0
+            }
+        } else {
+            let decoded = tui.keys.feed(keys, input[0..n.to_u64()])
+            for key in decoded.keys { tui.demo.update(mut state, key, (now - started) / 1_000_000) }
+            keys = decoded.state.clone()
+            deadline = if keys is .Ready { 0 } else { now + 250_000_000 }
+        }
+        if state.done { return }
+    }
+}

@@ -1,0 +1,18 @@
+namespace irc.apps.fixtures
+
+/// Prints public deterministic test identities, never production keys.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let ok: Option<()> = try generate()
+        if ok.is_some() { 0 } else { 1 }
+    }
+}
+
+priv fn generate() needs { std.sys.Stdio } fails { std.Malformed, tls.CertWriteError, std.sys.IoError } {
+    let validity = tls.CertValidity { not_before: std.time.parse_rfc3339("2025-01-01T00:00:00Z")?, not_after: std.time.parse_rfc3339("2040-01-01T00:00:00Z")? }
+    let ca = tls.cert_ca_p256(tls.CertAuthority { common_name: "IRC fixture CA", key: [1; 32], serial: [1; 16], validity })?
+    let leaf = tls.cert_leaf_p256("example.test", validity, ca, [1; 32], [2; 32], [2; 16])?
+    std.sys.Stdio.write_out(tls.cert_pem(ca))?
+    std.sys.Stdio.write_out(tls.cert_pem(leaf))?
+    std.sys.Stdio.write_out(tls.p256_pkcs8_pem([2; 32])?)?
+}

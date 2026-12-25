@@ -1,0 +1,122 @@
+namespace data.barcode
+
+@derive(Copy, Eq)
+pub enum Format {
+    Aztec, Codabar, Code39, Code93, Code128, DataMatrix,
+    EAN8, EAN13, ITF, QRCode, RSS14, UPCA,
+}
+
+pub fn Format.dimension(format: Format) -> u64 {
+    match format {
+        .Aztec | .DataMatrix | .QRCode => 2,
+        _ => 1,
+    }
+}
+
+pub fn Format.name(format: Format) -> str {
+    match format {
+        .Aztec => "AZTEC", .Codabar => "CODABAR", .Code39 => "CODE_39",
+        .Code93 => "CODE_93", .Code128 => "CODE_128", .DataMatrix => "DATA_MATRIX",
+        .EAN8 => "EAN_8", .EAN13 => "EAN_13", .ITF => "ITF", .QRCode => "QR_CODE",
+        .RSS14 => "RSS_14", .UPCA => "UPC_A",
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Error {
+    InvalidDimensions, InvalidImage, InvalidContents, UnsupportedFormat, NotFound, NativeError, NulPayload,
+}
+
+/// Tightly packed rows, one grayscale byte per pixel (0 black, 255 white).
+pub struct Image { width: i64, height: i64, pixels: Vec<u8> }
+
+/// Bytes are ZXing's decoded payload, not the original symbol's codewords.
+/// Decode rejects NUL-bearing payloads because the native C text API has no length.
+pub struct Decoded { text: str, bytes: Vec<u8>, format: Format }
+
+pub extern service ZXing {
+    fn encode(contents: [u8], format: i32, width: i64, height: i64,
+        mut pixels: [u8], mut dimensions: [i32]) -> i32 = "blood_barcode_encode"
+    fn decode(pixels: [u8], width: i64, height: i64,
+        mut text: [u8], mut bytes: [u8], mut metadata: [i32]) -> i32 = "blood_barcode_decode"
+}
+
+priv fn pixel_count(width: i64, height: i64) -> u64 fails { Error } {
+    if width <= 0 || height <= 0 || width > 16384 || height > 16384 {
+        fail Error.InvalidDimensions
+    }
+    let count = width.to_u64() * height.to_u64()
+    if count > 16777216 { fail Error.InvalidDimensions }
+    count
+}
+
+priv fn status(code: i32) fails { Error } {
+    match code {
+        0 => (),
+        1 => fail Error.InvalidDimensions,
+        2 => fail Error.InvalidImage,
+        3 => fail Error.InvalidContents,
+        4 => fail Error.UnsupportedFormat,
+        5 => fail Error.NotFound,
+        7 => fail Error.NulPayload,
+        _ => fail Error.NativeError,
+    }
+}
+
+priv fn format_id(format: Format) -> i32 {
+    match format {
+        .Aztec => 0, .Codabar => 1, .Code39 => 2, .Code93 => 3,
+        .Code128 => 4, .DataMatrix => 5, .EAN8 => 6, .EAN13 => 7,
+        .ITF => 8, .QRCode => 9, .RSS14 => 10, .UPCA => 11,
+    }
+}
+
+priv fn from_id(id: i32) -> Format fails { Error } {
+    match id {
+        0 => .Aztec, 1 => .Codabar, 2 => .Code39, 3 => .Code93,
+        4 => .Code128, 5 => .DataMatrix, 6 => .EAN8, 7 => .EAN13,
+        8 => .ITF, 9 => .QRCode, 10 => .RSS14, 11 => .UPCA,
+        _ => fail Error.NativeError,
+    }
+}
+
+/// Dimensions are minimum sizes. Small requests grow to fit the symbol.
+pub fn encode(contents: str, format: Format, width: i64, height: i64) -> Image needs { ZXing } fails { Error } {
+    pixel_count(width, height)?
+    if format is .Aztec | .RSS14 { fail Error.UnsupportedFormat }
+    if contents.is_empty() || contents.len() > 65536 { fail Error.InvalidContents }
+    if format is .ITF && contents.len() % 2 != 0 { fail Error.InvalidContents }
+    let input = std.bytes.of_str(contents)
+    let dimensions: Vec<i32> = [0, 0]
+    let pixels: Vec<u8> = []
+    status(ZXing.encode(input, format_id(format), width, height,
+        mut pixels.view_of_mut(), mut dimensions.view_of_mut()))?
+    let out_width = dimensions[0].to_i64()
+    let out_height = dimensions[1].to_i64()
+    pixels.resize_u8(pixel_count(out_width, out_height)?, 255)
+    status(ZXing.encode(input, format_id(format), width, height,
+        mut pixels.view_of_mut(), mut dimensions.view_of_mut()))?
+    Image { width: out_width, height: out_height, pixels: move pixels }
+}
+
+/// Returns the first supported symbol, retrying pure-symbol detection if needed.
+pub fn decode(image: Image) -> Decoded needs { ZXing } fails { Error } {
+    if image.pixels.len() != pixel_count(image.width, image.height)? { fail Error.InvalidImage }
+    let metadata: Vec<i32> = [0, 0, 0]
+    let text: Vec<u8> = []
+    let bytes: Vec<u8> = []
+    status(ZXing.decode(image.pixels, image.width, image.height,
+        mut text.view_of_mut(), mut bytes.view_of_mut(), mut metadata.view_of_mut()))?
+    if metadata[1] < 0 || metadata[1] > 262144 || metadata[2] < 0 || metadata[2] > 65536 {
+        fail Error.NativeError
+    }
+    let format = from_id(metadata[0])?
+    text.resize_u8(metadata[1].to_u64(), 0)
+    bytes.resize_u8(metadata[2].to_u64(), 0)
+    status(ZXing.decode(image.pixels, image.width, image.height,
+        mut text.view_of_mut(), mut bytes.view_of_mut(), mut metadata.view_of_mut()))?
+    let decoded_text = try { text.to_str()? } catch {
+        std.Malformed { .. } => fail Error.NativeError,
+    }
+    Decoded { text: decoded_text, bytes: move bytes, format }
+}

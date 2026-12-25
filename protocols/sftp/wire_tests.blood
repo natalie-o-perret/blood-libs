@@ -1,0 +1,175 @@
+namespace sftp
+
+test "framing exact bytes unknown types and concatenated frames" {
+    let hello = encode_version(Version {}, 1)?
+    let bytes = encode(hello)?
+    assert bytes == b"\x00\x00\x00\x05\x01\x00\x00\x00\x03"
+    let joined = std.bytes.Bytes.new()
+    joined.push_bytes(bytes)
+    joined.push_bytes(b"\x00\x00\x00\x01\xfa")
+    let first = decode(joined)?
+    assert first.packet == hello
+    assert first.consumed == 9
+    let second = decode(joined.view_of()[first.consumed..joined.len()])?
+    assert second.packet == Packet { kind: 250, payload: [] }
+    assert second.consumed == 5
+    for n in 0..bytes.len() {
+        assert (try { decode(bytes.view_of()[0..n])? }) == .Err(Error.Incomplete)
+    }
+    assert (try { decode(b"\x00\x00\x00\x00")? }) == .Err(Error.InvalidLength { length: 0 })
+    assert (try { decode(b"\x01\x00\x00\x01")? }) == .Err(Error.InvalidLength { length: 16777217 })
+    assert (try { decode(b"\xff\xff\xff\xff")? }) == .Err(Error.InvalidLength { length: 4294967295 })
+    assert (try { decode(b"\x01\x00\x00\x00")? }) == .Err(Error.Incomplete)
+}
+
+test "frame inclusive maximum and oversized encodes" {
+    let payload = std.bytes.Bytes.zeroed(MAX_PACKET - 1).into_vec()
+    let packet = Packet { kind: 250, payload: move payload }
+    let frame = encode(packet)?
+    assert frame.len() == MAX_PACKET + 4
+    assert decode(frame)?.packet == packet
+    let too_large = Packet { kind: 250, payload: std.bytes.Bytes.zeroed(MAX_PACKET).into_vec() }
+    assert (try { encode(too_large)? }) == .Err(Error.TooLarge)
+}
+
+test "version extensions retain order duplicates and binary bytes" {
+    let version = Version { extensions: [Pair { name: [255], data: [0, 254] }, Pair { name: [255], data: [] }] }
+    for kind in [1u8, 2u8] {
+        let packet = encode_version(version, kind)?
+        assert decode_version(packet)? == version
+        assert decode(encode(packet)?)?.packet == packet
+    }
+    assert (try { decode_version(Packet { kind: 2, payload: [0, 0, 0, 3, 0] })? }) == .Err(Error.Malformed)
+}
+
+test "all 32 v3 attribute presence combinations independent fixtures" {
+    for bits in 0u32..32u32 {
+        let attrs = Attributes {}
+        let bytes = std.bytes.Bytes.new()
+        let flags = (bits & 15) | (if bits & 16 != 0 { 2147483648u32 } else { 0u32 })
+        bytes.push_u32_be(flags)
+        if bits & 1 != 0 { attrs.size = .Some(0); bytes.push_u64_be(0) }
+        if bits & 2 != 0 { attrs.owner = .Some(Owner { uid: 0, gid: 17 }); bytes.push_u32_be(0); bytes.push_u32_be(17) }
+        if bits & 4 != 0 { attrs.permissions = .Some(0); bytes.push_u32_be(0) }
+        if bits & 8 != 0 { attrs.times = .Some(Times { atime: 1, mtime: 2 }); bytes.push_u32_be(1); bytes.push_u32_be(2) }
+        if bits & 16 != 0 {
+            attrs.extended = .Some([Pair { name: [255], data: [0] }])
+            bytes.push_u32_be(1)
+            bytes.push_bytes(b"\x00\x00\x00\x01\xff\x00\x00\x00\x01\x00")
+        }
+        assert encode_attributes(attrs)? == bytes.into_vec()
+        let encoded = encode_attributes(attrs)?
+        let decoded = decode_attributes(encoded)?
+        assert decoded.0 == attrs
+        assert decoded.1 == encoded.len()
+        for n in 0..encoded.len() {
+            assert (try { decode_attributes(encoded.view_of()[0..n])? }).is_err()
+        }
+    }
+    let present_empty = Attributes { extended: .Some([]) }
+    assert encode_attributes(present_empty)? == b"\x80\x00\x00\x00\x00\x00\x00\x00"
+    assert present_empty != Attributes {}
+    assert (try { decode_attributes(b"\x00\x00\x00\x10")? }) == .Err(Error.UnsupportedFlags { flags: 16 })
+    assert (try { decode_attributes(b"\x80\x00\x00\x00\xff\xff\xff\xff")? }).is_err()
+}
+
+priv fn request_fixtures() -> Vec<RequestBody> {
+    let attrs = Attributes { size: .Some(18446744073709551615), times: .Some(Times { atime: 0, mtime: 4294967295 }) }
+    [
+        .Open { path: [255, 0], flags: 43, attrs: attrs.clone() },
+        .Close([255]), .Read { handle: [255], offset: 18446744073709551615, length: MAX_DATA.to_u32() },
+        .Write { handle: [255], offset: 0, data: [0, 255] },
+        .Lstat([255]), .Fstat([255]), .Setstat { path: [255], attrs: attrs.clone() },
+        .Fsetstat { handle: [255], attrs: attrs.clone() }, .Opendir([255]), .Readdir([255]), .Remove([255]),
+        .Mkdir { path: [255], attrs: attrs.clone() }, .Rmdir([255]), .Realpath([255]), .Stat([255]),
+        .Rename { oldpath: [255], newpath: [0] }, .Readlink([255]),
+        .Symlink { linkpath: [1], targetpath: [2] }, .Extended { name: [255], data: [0, 255] },
+    ]
+}
+
+test "all typed requests exact roundtrip and truncation rejection" {
+    let id: u32 = 4294967295
+    for body in request_fixtures() {
+        let request = Request { id, body: body.clone() }
+        let packet = encode_request(request)?
+        assert decode_request(packet)? == request
+        assert encode_request(decode_request(packet)?)? == packet
+        if packet.kind != 200 {
+            for n in 0..packet.payload.len() {
+                let short = Packet { kind: packet.kind, payload: packet.payload.slice(0, n) }
+                assert (try { decode_request(short)? }).is_err()
+            }
+            let extra = packet.clone()
+            extra.payload.push(0)
+            assert (try { decode_request(extra)? }) == .Err(Error.TrailingBytes)
+        }
+    }
+    assert encode_request(Request { id: 1, body: .Rename { oldpath: [65], newpath: [66] } })? == Packet { kind: 18, payload: [0, 0, 0, 1, 0, 0, 0, 1, 65, 0, 0, 0, 1, 66] }
+    assert encode_request(Request { id: 1, body: .Symlink { linkpath: [65], targetpath: [66] } })?.payload == [0, 0, 0, 1, 0, 0, 0, 1, 65, 0, 0, 0, 1, 66]
+    assert RequestBody.Realpath([]).kind() == 16
+    assert RequestBody.Stat([]).kind() == 17
+    assert RequestBody.Readlink([]).kind() == 19
+}
+
+test "request validation rejects bad flags handles lengths and unknown packets" {
+    for flags in 0u32..128u32 {
+        let valid = flags < 64 && (flags & 48 == 0 || flags & 8 != 0)
+        assert (try { validate_open_flags(flags)? }).is_ok() == valid
+    }
+    let handle = std.bytes.Bytes.zeroed(257).into_vec()
+    assert (try { encode_request(Request { id: 1, body: .Close(handle.clone()) })? }) == .Err(Error.HandleTooLong)
+    assert (try { encode_request(Request { id: 1, body: .Read { handle: [], offset: 0, length: 16777208 } })? }) == .Err(Error.TooLarge)
+    assert (try { decode_request(Packet { kind: 250, payload: [0, 0, 0, 1] })? }) == .Err(Error.UnsupportedPacket { kind: 250 })
+    let packet = Packet { kind: 3, payload: [0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 16, 0, 0, 0, 0] }
+    assert (try { decode_request(packet)? }) == .Err(Error.InvalidOpenFlags { flags: 16 })
+}
+
+test "all response types roundtrip and reject truncated and trailing fields" {
+    let bodies: Vec<ResponseBody> = [
+        .Status(Status { code: 4294967295, message: "file", language: "en" }),
+        .Handle([0, 255]), .Data([0, 255]),
+        .Names([Entry { filename: [255], longname: [0], attrs: Attributes { size: .Some(0) } }]),
+        .Attrs(Attributes { extended: .Some([]) }), .ExtendedReply([0, 255]),
+    ]
+    for body in bodies {
+        let response = Response { id: 42, body: body.clone() }
+        let packet = encode_response(response)?
+        assert decode_response(packet)? == response
+        assert encode_response(decode_response(packet)?)? == packet
+        if packet.kind != 201 {
+            for n in 0..packet.payload.len() {
+                assert (try { decode_response(Packet { kind: packet.kind, payload: packet.payload.slice(0, n) })? }).is_err()
+            }
+            let extra = packet.clone()
+            extra.payload.push(0)
+            assert (try { decode_response(extra)? }) == .Err(Error.TrailingBytes)
+        }
+    }
+    let names = encode_response(Response { id: 1, body: .Names([Entry { filename: [65] }]) })?
+    assert names == Packet { kind: 104, payload: [0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 65, 0, 0, 0, 0, 0, 0, 0, 0] }
+    assert (try { decode_response(Packet { kind: 104, payload: [0, 0, 0, 1, 255, 255, 255, 255] })? }) == .Err(Error.Malformed)
+    assert (try { decode_response(Packet { kind: 101, payload: [0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 255, 0, 0, 0, 0] })? }) == .Err(Error.InvalidUtf8)
+}
+
+test "data maximum is exactly the largest frameable DATA reply" {
+    let data = std.bytes.Bytes.zeroed(MAX_DATA).into_vec()
+    let response = Response { id: 0, body: .Data(data.clone()) }
+    assert encode(encode_response(response)?)?.len() == MAX_PACKET + 4
+    let too_large = Response { id: 0, body: .Data(std.bytes.Bytes.zeroed(MAX_DATA + 1).into_vec()) }
+    assert (try { encode_response(too_large)? }) == .Err(Error.TooLarge)
+}
+
+test "bounded adversarial packet corpus never traps and accepted packets reencode exactly" {
+    for kind in 0u16..256u16 {
+        for size in 0u64..16u64 {
+            let payload: Vec<u8> = []
+            for i in 0..size { payload.push(((i * 73 + kind.to_u64() * 17 + size) % 256).to_u8()) }
+            let packet = Packet { kind: kind.to_u8(), payload: move payload }
+            assert decode(encode(packet)?)?.packet == packet
+            let request = try { decode_request(packet)? }
+            if request is .Ok(request) { assert encode_request(request)? == packet }
+            let response = try { decode_response(packet)? }
+            if response is .Ok(response) { assert encode_response(response)? == packet }
+        }
+    }
+}

@@ -1,0 +1,36 @@
+namespace tui.style;
+
+test "style source SGR clipping and reset expectations" {
+    assert line([span("abcdef", Config {})], 3) == "abc"
+    assert line([span("red", Config { fg: .Ansi(1) })], 3) == "\u{1b}[0;31;49mred\u{1b}[0m"
+    assert line([span("abc", Config { fg: .Ansi(6), bold: true, underline: true })], 2) == "\u{1b}[0;1;4;36;49mab\u{1b}[0m"
+    assert line([span("a", Config { bg: .Palette(255), fg: .Rgb { r: 1, g: 2, b: 3 } })], 1) == "\u{1b}[0;38;2;1;2;3;48;5;255ma\u{1b}[0m"
+    assert line([span("x", Config { fg: .Ansi(1) }), span("y", Config {})], 2) == "\u{1b}[0;31;49mx\u{1b}[0my"
+    assert line([span("\u{1b}[31mé", Config { fg: .Ansi(2) })], 7) == "\u{1b}[0;32;49m?[31m?\u{1b}[0m"
+    assert line([span("x", Config { fg: .Ansi(1) })], 0) == ""
+    assert line([span("", Config { fg: .Ansi(1) }), span("x", Config {})], 1) == "x"
+    assert line([span("x", Config { fg: .Palette(8) }), span("discarded", Config { bg: .Ansi(7) })], 1) == "\u{1b}[0;38;5;8;49mx\u{1b}[0m"
+    for index in 0u8..8 {
+        assert line([span("x", Config { fg: .Ansi(index), bg: .Ansi(index) })], 1) == "\u{1b}[0;${30 + index.to_u64()};${40 + index.to_u64()}mx\u{1b}[0m"
+    }
+    assert line([span("┌──┐", Config {})], 3) == "┌──"
+    assert line([span("│", Config { fg: .Ansi(1) }), span("x│", Config {})], 2) == "\u{1b}[0;31;49m│\u{1b}[0mx"
+}
+
+test "style gradient source endpoints and scalar semantics" {
+    let colors = gradient("abc", (255, 0, 0), (0, 0, 255))
+    assert colors[0].style.fg == .Rgb { r: 255, g: 0, b: 0 }
+    assert colors[1].style.fg == .Rgb { r: 127, g: 0, b: 127 }
+    assert colors[2].style.fg == .Rgb { r: 0, g: 0, b: 255 }
+    assert gradient("", (0, 0, 0), (255, 255, 255)) == []
+    assert gradient("é", (1, 2, 3), (4, 5, 6)) == [span("é", Config { fg: .Rgb { r: 1, g: 2, b: 3 } })]
+    assert gradient("e\u{301}", (0, 0, 0), (1, 1, 1)).len() == 2
+    assert line(gradient("abc", (255, 0, 0), (0, 0, 255)), 1) == "\u{1b}[0;38;2;255;0;0;49ma\u{1b}[0m"
+}
+
+test "style native bright ANSI colours stay in the palette" {
+    for index in 8u8..16 {
+        assert line([span("x", Config { fg: .Ansi(index), bg: .Ansi(index) })], 1) == "\u{1b}[0;${82 + index.to_u64()};${92 + index.to_u64()}mx\u{1b}[0m"
+    }
+    assert line([span("x", Config { fg: .Ansi(255) })], 1) == "\u{1b}[0;97;49mx\u{1b}[0m"
+}

@@ -1,0 +1,68 @@
+namespace functionalish.list;
+
+/// Owned backing storage, never mutated through the public API.
+pub struct List<T> { priv items: Vec<T> = [] }
+pub fn List.new<T>() -> List<T> { List {} }
+pub fn List.from_vec<T: std.Clone>(items: Vec<T>) -> List<T> { List { items: items.clone() } }
+pub fn List.replicate<T>(move value: T, n: u64) -> List<T> { List { items: Vec.filled(n, move value) } }
+pub fn List.init<T>(n: u64, f: |u64| -> T from { f }) -> List<T> {
+    let items: Vec<T> = []
+    for i in 0..n { items.push(f(i)) }
+    List { items: move items }
+}
+pub fn List.len<T>(l: List<T>) -> u64 { l.items.len() }
+pub fn List.is_empty<T>(l: List<T>) -> bool { l.items.is_empty() }
+pub fn List.view_of<T>(l: List<T>) -> [T] { l.items.view_of() }
+pub fn List.to_vec<T: std.Clone>(l: List<T>) -> Vec<T> { l.items.clone() }
+pub fn List.at<T: std.Clone>(l: List<T>, index: u64) -> Option<T> { l.items.get_cloned(index) }
+pub fn List.head<T: std.Clone>(l: List<T>) -> Option<T> { l.at(0) }
+pub fn List.last<T: std.Clone>(l: List<T>) -> Option<T> { functionalish.vec.last(l.items) }
+pub fn List.contains<T: std.Eq>(l: List<T>, value: T) -> bool { l.items.contains(value) }
+pub fn List.filter<T: std.Clone>(l: List<T>, f: T -> bool) -> List<T> { List { items: l.items.filter(f) } }
+pub fn List.exclude<T: std.Clone>(l: List<T>, f: T -> bool) -> List<T> { List { items: functionalish.vec.exclude(l.items, f) } }
+pub fn List.append<T: std.Clone>(l: List<T>, items: Vec<T>) -> List<T> { List { items: functionalish.vec.append(l.items, items) } }
+pub fn List.concat<T: std.Clone>(l: List<T>, others: Vec<List<T>>) -> List<T> {
+    let items = l.to_vec()
+    for i in 0..others.len() { Vec.append_cloned(mut items, others[i].items) }
+    List { items: move items }
+}
+pub fn List.truncate<T: std.Clone>(l: List<T>, n: u64) -> List<T> { List { items: functionalish.vec.truncate(l.items, n) } }
+pub fn List.skip<T: std.Clone>(l: List<T>, n: u64) -> List<T> { List { items: functionalish.vec.skip(l.items, n) } }
+pub fn List.tail<T: std.Clone>(l: List<T>) -> List<T> { l.skip(1) }
+pub fn List.take_while<T: std.Clone>(l: List<T>, f: T -> bool) -> List<T> { List { items: functionalish.vec.take_while(l.items, f) } }
+pub fn List.skip_while<T: std.Clone>(l: List<T>, f: T -> bool) -> List<T> { List { items: functionalish.vec.skip_while(l.items, f) } }
+pub fn List.rev<T: std.Clone>(l: List<T>) -> List<T> { List { items: functionalish.vec.rev(l.items) } }
+pub fn List.sort_with<T: std.Clone>(l: List<T>, f: (T, T) -> std.Ordering) -> List<T> { List { items: functionalish.vec.sort_with(l.items, f) } }
+pub fn List.sort_by<T: std.Clone, K: std.Ord>(l: List<T>, key: T -> K) -> List<T> { List { items: functionalish.vec.sort_by(l.items, key) } }
+pub fn List.sort_by_descending<T: std.Clone, K: std.Ord>(l: List<T>, key: T -> K) -> List<T> { List { items: functionalish.vec.sort_by_descending(l.items, key) } }
+pub fn List.insert_at<T: std.Clone>(l: List<T>, at: u64, move value: T) -> List<T> fails { std.NotFound } { List { items: functionalish.vec.insert_at(l.items, at, move value)? } }
+pub fn List.remove_at<T: std.Clone>(l: List<T>, at: u64) -> List<T> fails { std.NotFound } { List { items: functionalish.vec.remove_at(l.items, at)? } }
+pub fn List.update_at<T: std.Clone>(l: List<T>, at: u64, move value: T) -> List<T> fails { std.NotFound } { List { items: functionalish.vec.update_at(l.items, at, move value)? } }
+pub fn List.iter<T>(l: List<T>, f: T -> ()) { l.items.for_each(f) }
+pub fn List.iteri<T>(l: List<T>, f: (u64, T) -> ()) { functionalish.vec.iteri(l.items, f) }
+pub fn List.count_by<T>(l: List<T>, f: T -> bool) -> u64 { functionalish.vec.count_by(l.items, f) }
+pub fn List.exists<T>(l: List<T>, f: T -> bool) -> bool { std.slice.any(l.items, f) }
+pub fn List.for_all<T>(l: List<T>, f: T -> bool) -> bool { std.slice.all(l.items, f) }
+pub fn List.find<T: std.Clone>(l: List<T>, f: T -> bool) -> Option<T> { functionalish.vec.find(l.items, f) }
+pub fn List.find_back<T: std.Clone>(l: List<T>, f: T -> bool) -> Option<T> { functionalish.vec.find_back(l.items, f) }
+pub fn List.reduce<T: std.Clone>(l: List<T>, f: (T, T) -> T) -> Option<T> { functionalish.vec.reduce(l.items, f) }
+pub fn List.map<T, U>(l: List<T>, f: |T| -> U from { f }) -> List<U> { List { items: l.items.map(f) } }
+pub fn List.mapi<T, U>(l: List<T>, f: (u64, T) -> U) -> List<U> { List { items: functionalish.vec.mapi(l.items, f) } }
+pub fn List.collect<T, U>(l: List<T>, f: T -> Vec<U>) -> List<U> { List { items: functionalish.vec.collect(l.items, f) } }
+pub fn List.choose<T, U>(l: List<T>, f: T -> Option<U>) -> List<U> { List { items: functionalish.vec.choose(l.items, f) } }
+pub fn List.fold<T, S>(l: List<T>, move initial: S, f: |S, T| -> S from { f }) -> S { l.items.fold(move initial, f) }
+pub fn List.fold_back<T, S>(l: List<T>, move initial: S, f: (T, S) -> S) -> S { functionalish.vec.fold_back(l.items, move initial, f) }
+pub fn List.scan<T, S: std.Clone>(l: List<T>, move initial: S, f: (S, T) -> S) -> List<S> { List { items: functionalish.vec.scan(l.items, move initial, f) } }
+pub fn List.scan_back<T, S: std.Clone>(l: List<T>, move initial: S, f: (T, S) -> S) -> List<S> { List { items: functionalish.vec.scan_back(l.items, move initial, f) } }
+pub fn List.map_fold<T, S, U>(l: List<T>, move initial: S, f: (S, T) -> (U, S)) -> (List<U>, S) {
+    let (items, state) = functionalish.vec.map_fold(l.items, move initial, f)
+    (List { items: move items }, move state)
+}
+pub fn List.group_by<T: std.Clone, K: std.Eq + std.Hash>(l: List<T>, key: T -> K) -> Map<K, Vec<T>> { functionalish.vec.group_by(l.items, key) }
+pub fn List.distinct_by<T: std.Clone, K: std.Eq + std.Hash>(l: List<T>, key: |T| -> K from { key }) -> List<T> { List { items: functionalish.vec.distinct_by(l.items, key) } }
+pub fn List.distinct<T: std.Clone + std.Eq + std.Hash>(l: List<T>) -> List<T> { List { items: functionalish.vec.distinct(l.items) } }
+pub fn List.except<T: std.Clone + std.Eq + std.Hash>(l: List<T>, excluded: List<T>) -> List<T> { List { items: functionalish.vec.except(l.items, excluded.items) } }
+pub fn List.try_pick<T, U>(l: List<T>, f: T -> Option<U>) -> Option<U> { functionalish.vec.try_pick(l.items, f) }
+pub fn List.zip_with<T, U, R>(l: List<T>, other: List<U>, f: (T, U) -> R) -> List<R> { List { items: functionalish.vec.zip_with(l.items, other.items, f) } }
+pub fn List.zip_with3<T, U, V, R>(l: List<T>, b: List<U>, c: List<V>, f: (T, U, V) -> R) -> List<R> { List { items: functionalish.vec.zip_with3(l.items, b.items, c.items, f) } }
+pub fn zip<T: std.Clone, U: std.Clone>(a: List<T>, b: List<U>) -> List<(T, U)> { List { items: functionalish.vec.zip(a.items, b.items) } }

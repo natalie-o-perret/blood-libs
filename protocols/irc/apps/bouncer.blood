@@ -1,0 +1,115 @@
+namespace irc.apps.bouncer
+
+priv linear struct Front {
+    connection: irc.transport.Connection, accepted: u64, active: u64, ping: bool = false, closing: bool = false,
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let ok: Option<()> = try run()
+        if ok.is_some() { 0 } else { std.sys.Stdio.eprintln("IRC bouncer stopped. Check arguments, credentials and upstream connection."); 1 }
+    }
+}
+
+priv fn close_front(move front: Front) needs { std.sys.Net } {
+    let Front { connection, .. } = move front
+    let _ = irc.transport.close(move connection)
+}
+
+priv fn apply(mut state: irc.bouncer.State, result: irc.bouncer.Output, mut upstream: irc.transport.Connection, mut front: Vec<Front>)
+    needs { std.sys.Clock } fails { irc.Error } {
+    state = result.state.clone()
+    for line in result.upstream { upstream.queue(line)? }
+    for peer in mut front {
+        for line in result.downstream { peer.connection.queue(line)? }
+        if result.close { peer.closing = true }
+    }
+}
+
+priv fn run() needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots }
+    fails { irc.Error, std.sys.IoError, std.os.Errno } {
+    let args = std.os.args()
+    if args.len() == 2 && (args[0] == "--config" || args[0] == "-config") {
+        let .Some(config) = irc.settings.load(args[1])?.bouncer else { fail irc.Error.InvalidConfig }
+        return irc.apps.proxy.run(config)?
+    }
+    if args.len() != 3 { fail irc.Error.InvalidConfig }
+    let password = std.sys.Env.var("IRC_PASSWORD") ?? ""
+    if !irc.config.valid_token(password) { fail irc.Error.InvalidConfig }
+    let auth = irc.config.Credentials.Shared(password.clone())
+    let started = irc.bouncer.start(irc.client.Config { nick: args[2].clone(), user: args[2].clone(), real_name: args[2].clone(), password }, "bouncer.local", 100)?
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(irc.config.port(args[0])?), std.sys.ListenOptions {})?
+    defer { let _ = try std.sys.Net.close(move listener) }
+    std.sys.Net.set_nonblocking(listener, true)?
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(irc.config.port(args[1])?), .Some(std.os.Timespec { sec: 2, nsec: 0 }))?
+    let upstream = irc.transport.open(move fd)?
+    defer irc.transport.close(move upstream)
+    let front = Vec.new_linear<Front>()
+    defer { Vec.drain_with(move front) { move peer => close_front(move peer) } }
+    let state = started.state.clone()
+    for line in started.upstream { upstream.queue(line)? }
+    std.sys.Stdio.write_out(std.bytes.of_str("LISTEN ${std.sys.Net.local_port(listener)?}\n"))?
+    let active = std.sys.Clock.now()
+    let accepted_at = active
+    let ping = false
+    while true {
+        upstream.flush()?
+        let received = upstream.receive()?
+        if received.eof { fail irc.Error.Closed }
+        for line in received.lines {
+            active = std.sys.Clock.now()
+            ping = false
+            apply(mut state, irc.bouncer.upstream(state, line)?, mut upstream, mut front)?
+            if state.upstream.phase == .Closed { fail irc.Error.Closed }
+        }
+        let now = std.sys.Clock.now()
+        if state.upstream.phase != .Ready && now - accepted_at >= 10000000000 || now - active >= 60000000000 { fail std.sys.IoError { kind: .TimedOut, path: "IRC upstream" } }
+        if !ping && now - active >= 30000000000 { upstream.queue("PING keepalive")?; ping = true }
+        let accepted: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(listener)?) }
+            catch { std.sys.IoError { kind: .WouldBlock, .. } => .None, _ => ? }
+        if move accepted is .Some(fd) {
+            if !front.is_empty() || state.upstream.phase != .Ready { let _ = irc.transport.close_fd(move fd) }
+            else {
+                let connection = irc.transport.open(move fd)?
+                errdefer irc.transport.close(move connection)
+                let result = irc.bouncer.attach(state)?
+                state = result.state.clone()
+                front.push_linear(Front { connection: move connection, accepted: now, active: now })
+            }
+        }
+        let ticked: Option<()> = try tick(mut state, mut front, mut upstream, auth)
+        if ticked.is_none() { for peer in mut front { peer.closing = true; peer.connection.tx.clear(); peer.connection.offset = 0 } }
+        let close = !front.is_empty() && front[0].closing && front[0].connection.drained()
+        if close {
+            state = irc.bouncer.detach(state)
+            let peer = try { front.pop_linear()? } catch { std.NotFound { .. } => fail irc.Error.NoDownstream }
+            close_front(move peer)
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 5000000 })
+    }
+}
+
+priv fn tick(mut state: irc.bouncer.State, mut front: Vec<Front>, mut upstream: irc.transport.Connection, auth: irc.config.Credentials)
+    needs { std.sys.Net, std.sys.Clock } fails { irc.Error, std.sys.IoError } {
+    for peer in mut front {
+    if peer.closing { peer.connection.flush()?; return }
+    let now = std.sys.Clock.now()
+    let ready = match state.downstream { .Some(session) => session.phase == .Ready, .None => false }
+    if !ready && now - peer.accepted >= 10000000000 || now - peer.active >= 60000000000 { peer.closing = true; return }
+    if ready && !peer.ping && now - peer.active >= 30000000000 { peer.connection.queue("PING keepalive")?; peer.ping = true }
+    peer.connection.flush()?
+    let received = peer.connection.receive()?
+    if received.eof { peer.closing = true; return }
+    for line in received.lines {
+        peer.active = now
+        peer.ping = false
+        let result = irc.bouncer.downstream(state, line)?
+        if result.auth is .Verify(password) { result = irc.bouncer.authorise(result.state, irc.config.verify(auth, password).is_some())? }
+        state = result.state.clone()
+        for raw in result.upstream { upstream.queue(raw)? }
+        for raw in result.downstream { peer.connection.queue(raw)? }
+        if result.close { peer.closing = true; break }
+    }
+    peer.connection.flush()?
+    }
+}

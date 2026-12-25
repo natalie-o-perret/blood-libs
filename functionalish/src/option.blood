@@ -1,0 +1,6 @@
+namespace functionalish.option;
+
+pub fn zip<T, U>(move a: Option<T>, move b: Option<U>) -> Option<(T, U)> {
+    match a { .None => .None, .Some(x) => match b { .None => .None, .Some(y) => .Some((move x, move y)) } }
+}
+pub fn to_vec<T>(move value: Option<T>) -> Vec<T> { match value { .None => [], .Some(x) => [move x] } }

@@ -1,0 +1,23 @@
+namespace functionalish.pipe;
+
+/// Executes immediately. Composition that returns a captured closure is not supported by Blood.
+pub fn pipe2<A, B, C>(move value: A, f: (move A) -> B, g: (move B) -> C) -> C { g(f(move value)) }
+pub fn pipe3<A, B, C, D>(move value: A, f: (move A) -> B, g: (move B) -> C, h: (move C) -> D) -> D { h(g(f(move value))) }
+pub fn pipe4<A, B, C, D, E>(move value: A, f: (move A) -> B, g: (move B) -> C, h: (move C) -> D, i: (move D) -> E) -> E { i(h(g(f(move value)))) }
+pub fn pipe5<A, B, C, D, E, F>(move value: A, f: (move A) -> B, g: (move B) -> C, h: (move C) -> D, i: (move D) -> E, j: (move E) -> F) -> F { j(i(h(g(f(move value))))) }
+pub fn pipe6<A, B, C, D, E, F, G>(move value: A, f: (move A) -> B, g: (move B) -> C, h: (move C) -> D, i: (move D) -> E, j: (move E) -> F, k: (move F) -> G) -> G { k(j(i(h(g(f(move value)))))) }
+pub fn pipe7<A, B, C, D, E, F, G, H>(move value: A, f: (move A) -> B, g: (move B) -> C, h: (move C) -> D, i: (move D) -> E, j: (move E) -> F, k: (move F) -> G, l: (move G) -> H) -> H { l(k(j(i(h(g(f(move value))))))) }
+pub fn pipe8<A, B, C, D, E, F, G, H, I>(move value: A, f: (move A) -> B, g: (move B) -> C, h: (move C) -> D, i: (move D) -> E, j: (move E) -> F, k: (move F) -> G, l: (move G) -> H, m: (move H) -> I) -> I { m(l(k(j(i(h(g(f(move value)))))))) }
+pub fn tap<T>(move value: T, f: T -> ()) -> T { f(value); value }
+
+pub struct Composed<F, G, B> { priv first: F, priv second: G, priv marker: Option<B> = .None }
+/// A reusable, stateful function object. Nest compose2 for three or more stages.
+pub fn compose2<A, B, C, F: functionalish.seq.Transform<A, B>, G: functionalish.seq.Transform<B, C>>(move first: F, move second: G) -> Composed<F, G, B> {
+    Composed { first: move first, second: move second }
+}
+impl<A, B, C, F: functionalish.seq.Transform<A, B>, G: functionalish.seq.Transform<B, C>> functionalish.seq.Transform<A, C> for Composed<F, G, B> {
+    fn apply(mut s: Self, move x: A) -> C {
+        let next = functionalish.seq.Transform.apply(mut s.first, move x)
+        functionalish.seq.Transform.apply(mut s.second, move next)
+    }
+}

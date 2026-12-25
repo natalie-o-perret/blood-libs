@@ -1,0 +1,119 @@
+namespace torrent.tracker
+
+pub const MAX_RESPONSE_SIZE: u64 = 4194304
+pub const MAX_PEERS: u64 = 50
+
+@derive(Copy, Eq)
+pub enum Event { None, Started, Stopped, Completed }
+
+pub struct AnnounceRequest {
+    info_hash: [u8; 20], peer_id: [u8; 20], port: u16, left: u64,
+    uploaded: u64 = 0, downloaded: u64 = 0, event: Event = .None, numwant: i64 = 50,
+}
+
+@derive(Eq)
+pub struct Peer { host: str, port: u16 }
+
+pub fn Peer.address(p: Peer) -> str {
+    if p.host.contains(":") { "[${p.host}]:${p.port}" } else { "${p.host}:${p.port}" }
+}
+
+pub struct Reply {
+    interval: i64 = 0, min_interval: i64 = 0, complete: i64 = 0, incomplete: i64 = 0,
+    tracker_id: str = "", peers: Vec<Peer> = [],
+}
+
+pub fn percent(data: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in data {
+        if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 46 || b == 95 || b == 126 {
+            out.push_byte(b)
+        } else {
+            out.push_byte(37)
+            out.push_hex(b.to_u64(), 2, .Upper)
+        }
+    }
+    out.to_str_ascii() ?? ""
+}
+
+/// Keeps unrelated tracker query parameters, replaces announce fields and drops fragments.
+pub fn announce_url(tracker: str, req: AnnounceRequest) -> str fails { torrent.Error } {
+    let parsed = try { http.parse_url(tracker)? } catch { http.BadUrl { .. } => fail torrent.Error.Invalid { field: "tracker url" } }
+    if req.port == 0 { fail torrent.Error.Invalid { field: "announce port" } }
+    let query_at = parsed.target.find("?") ?? parsed.target.len()
+    let path = parsed.target[0..query_at].clone()
+    let fields = Vec.new<str>()
+    let replaced: Vec<str> = ["info_hash", "peer_id", "port", "uploaded", "downloaded", "left", "compact", "event", "numwant"]
+    if query_at < parsed.target.len() {
+        let query = parsed.target[query_at + 1..parsed.target.len()].clone()
+        for field in query.split("&") {
+            if field.is_empty() { continue }
+            let key = field.split("=")[0].clone()
+            let decoded = try { http.parse_query_pairs("$key=")? } catch { _ => fail torrent.Error.Invalid { field: "tracker query" } }
+            let name = if decoded.is_empty() { key.clone() } else { decoded[0].0.clone() }
+            if !replaced.contains(name) { fields.push(field.clone()) }
+        }
+    }
+    fields.push("info_hash=${percent(req.info_hash)}")
+    fields.push("peer_id=${percent(req.peer_id)}")
+    fields.push("port=${req.port}")
+    fields.push("uploaded=${req.uploaded}")
+    fields.push("downloaded=${req.downloaded}")
+    fields.push("left=${req.left}")
+    fields.push("compact=1")
+    match req.event {
+        .None => {},
+        .Started => fields.push("event=started"),
+        .Stopped => fields.push("event=stopped"),
+        .Completed => fields.push("event=completed"),
+    }
+    if req.numwant >= 0 { fields.push("numwant=${req.numwant}") }
+    "${http.origin(parsed)}$path?${std.text.join(fields, "&")}"
+}
+
+pub fn read(data: [u8]) -> Reply fails { torrent.Error } {
+    if data.len() > MAX_RESPONSE_SIZE { fail torrent.Error.TooLarge }
+    let root = torrent.bencode.decode(data)?
+    if !(root is .Dict { .. }) { fail torrent.Error.Invalid { field: "tracker dictionary" } }
+    if torrent.bencode.optional(root, "failure reason") is .Some(reason) { fail torrent.Error.TrackerFailure { reason: torrent.bencode.as_text(reason)? } }
+    let peers = Vec.new<Peer>()
+    match torrent.bencode.optional(root, "peers") {
+        .Some(.Bytes(bytes)) => {
+            if bytes.len() % 6 != 0 { fail torrent.Error.Invalid { field: "compact peers length" } }
+            for i in 0..std.num.min(bytes.len() / 6, MAX_PEERS) {
+                let at = i * 6
+                let port = std.bytes.load_u16_be(bytes, at + 4)
+                if port != 0 { peers.push(Peer { host: "${bytes[at]}.${bytes[at + 1]}.${bytes[at + 2]}.${bytes[at + 3]}", port }) }
+            }
+        },
+        .Some(.List(items)) => {
+            for item in items {
+                if peers.len() == MAX_PEERS { break }
+                let host = torrent.metainfo.optional_text(item, "ip")
+                let port = torrent.metainfo.optional_int(item, "port")
+                if !host.is_empty() && port > 0 && port <= 65535 { peers.push(Peer { host: move host, port: port.to_u16() }) }
+            }
+        },
+        _ => {},
+    }
+    Reply {
+        peers: move peers,
+        interval: torrent.metainfo.optional_int(root, "interval"), min_interval: torrent.metainfo.optional_int(root, "min interval"),
+        complete: torrent.metainfo.optional_int(root, "complete"), incomplete: torrent.metainfo.optional_int(root, "incomplete"),
+        tracker_id: torrent.metainfo.optional_text(root, "tracker id"),
+    }
+}
+
+pub fn announce(url: str, req: AnnounceRequest) -> Reply needs { http.Client, std.sys.Clock } fails { torrent.Error } {
+    let timeout_ms = if req.event == .Stopped { 2000u64 } else if req.event == .Completed { 5000u64 } else { 30000u64 }
+    let request = http.ClientRequest.get(announce_url(url, req)?)
+        .with_max_response_bytes(MAX_RESPONSE_SIZE)
+        .with_timeout(http.ClientTimeout { total_ms: timeout_ms })
+    let response = try {
+        http.execute_with_retry_and_redirects(request,
+            http.RetryConfig.backoff(http.BackoffOptions { attempts: 1, deadline_ms: .Some(timeout_ms) }),
+            http.RedirectConfig { max_redirects: 10 })?
+    } catch { error => fail torrent.Error.Http { error } }
+    if response.status < 200 || response.status >= 300 { fail torrent.Error.HttpStatus { status: response.status } }
+    read(response.body)?
+}

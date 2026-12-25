@@ -1,0 +1,52 @@
+namespace data.json_prettifier
+
+@derive(Copy, Eq)
+pub enum Indent { Tab, Spaces { count: u8 } }
+
+/// Best-effort formatting, deliberately not validation. Stray closing brackets saturate depth.
+pub fn reindent(bytes: [u8], indent: Indent) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let depth = 0u64
+    let quoted = false
+    let escaped = false
+    let opened = false
+    for at in 0..bytes.len {
+        let c = bytes[at]
+        if quoted {
+            out.push_byte(c)
+            if escaped { escaped = false }
+            else if c == '\\' { escaped = true }
+            else if c == '"' { quoted = false }
+            continue
+        }
+        if std.json.is_ws(c) { continue }
+        if opened && c != ']' && c != '}' { newline(mut out, depth, indent) }
+        if c == '{' || c == '[' {
+            out.push_byte(c)
+            depth += 1
+            opened = true
+            continue
+        }
+        if c == '}' || c == ']' {
+            if depth > 0 { depth -= 1 }
+            if !opened { newline(mut out, depth, indent) }
+        }
+        opened = false
+        out.push_byte(c)
+        if c == ',' { newline(mut out, depth, indent) }
+        if c == ':' { out.push_byte(' ') }
+        if c == '"' { quoted = true }
+    }
+    out.into_vec()
+}
+
+pub fn reindent_str(text: str, indent: Indent) -> str {
+    std.text.from_utf8_lossy(reindent(text, indent))
+}
+
+priv fn newline(mut out: std.bytes.Bytes, depth: u64, indent: Indent) {
+    out.push_byte('\n')
+    let width = match indent { .Tab => 1u64, .Spaces(n) => n.to_u64() }
+    let fill = match indent { .Tab => '\t', .Spaces(_) => ' ' }
+    for _ in 0..depth { for _ in 0..width { out.push_byte(fill) } }
+}

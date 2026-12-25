@@ -1,0 +1,49 @@
+namespace torrent.cli
+
+priv enum TransferFailure {
+    Protocol { error: torrent.Error },
+    Io { error: std.sys.IoError },
+    Os { code: i32 },
+}
+
+priv fn transfer(meta: torrent.metainfo.MetaInfo, output: Output) -> Result<(), TransferFailure>
+    needs { http.Client, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } {
+    try {
+        torrent.download(meta) { offset, data => output.write(offset, data)? }?
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, path } => .Err(.Io(std.sys.IoError { kind, path })),
+        std.os.Errno { code } => .Err(.Os(code)),
+        error => .Err(.Protocol(error)),
+    }
+}
+
+/// Keep signal handling on the watcher thread. Workers inherit its blocked mask on Linux.
+priv fn download_with_signals(meta: torrent.metainfo.MetaInfo, output: Output, signals: std.sys.SignalWatcher)
+    needs { http.Client, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.Signals, std.tasks.Tasks }
+    fails { torrent.Error, std.sys.IoError, std.os.Errno } {
+    let done = std.sync.Atomic.new(false)
+    scope {
+        let task = fork {
+            let result = transfer(meta, output)
+            done.store(true, .Release)
+            move result
+        }
+        while !done.load(.Acquire) {
+            let signal = try std.sys.Signals.wait(signals, .Some(50000000))
+            match move signal {
+                .Ok(.Some(_)) => { std.tasks.Task.cancel(move task); fail torrent.Error.Cancelled },
+                .Ok(.None) => {},
+                .Err(error) => { std.tasks.Task.cancel(move task); fail error.clone() },
+            }
+        }
+        let result = std.tasks.Task.join_ok(move task)
+        if std.sys.Signals.try_recv(signals)?.is_some() { fail torrent.Error.Cancelled }
+        match move result {
+            .Ok(()) => {},
+            .Err(.Protocol(error)) => fail error.clone(),
+            .Err(.Io(error)) => fail error.clone(),
+            .Err(.Os(code)) => fail std.os.Errno { code },
+        }
+    }
+}

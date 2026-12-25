@@ -1,0 +1,22 @@
+namespace data.codec
+
+test "codec normalisation checks even shadowed deep members before copying" {
+    let deep = std.json.Value.Null
+    for _ in 0..10000 {
+        let items = std.buf.new<std.json.Value>()
+        items.push(move deep)
+        deep = .List(move items)
+    }
+    let keys = std.buf.new<str>()
+    keys.push("x")
+    keys.push("x")
+    let values = std.buf.new<std.json.Value>()
+    values.push(move deep)
+    values.push(.Null)
+    let root = std.json.Value.Object { keys: move keys, values: move values }
+    assert (try data.json.encode(root)).err() == .Some(Error.TooDeep)
+    assert (try data.toml.encode(root)).err() == .Some(Error.TooDeep)
+    assert (try data.yaml.encode(root)).err() == .Some(Error.TooDeep)
+    assert (try data.json.canonical(root, 0)).err() == .Some(Error.TooDeep)
+    data.core.discard(move root)
+}

@@ -1,0 +1,82 @@
+namespace sftp
+
+pub fn encode_response(response: Response) -> Packet fails { Error } {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(response.id)
+    let kind: u8 = match response.body {
+        .Status(status) => {
+            out.push_u32_be(status.code)
+            put(mut out, status.message)?
+            put(mut out, status.language)?
+            101
+        },
+        .Handle(handle) => { check_handle(handle)?; put(mut out, handle)?; 102 },
+        .Data(data) => { put(mut out, data)?; 103 },
+        .Names(entries) => {
+            if entries.len() > (MAX_PACKET - 9) / 12 { fail Error.TooLarge }
+            out.push_u32_be(entries.len().to_u32())
+            for entry in entries {
+                put(mut out, entry.filename)?
+                put(mut out, entry.longname)?
+                put_attrs(mut out, entry.attrs)?
+            }
+            104
+        },
+        .Attrs(attrs) => { put_attrs(mut out, attrs)?; 105 },
+        .ExtendedReply(data) => { raw(mut out, data)?; 201 },
+    }
+    Packet { kind, payload: out.into_vec() }
+}
+
+pub fn decode_response(packet: Packet) -> Response fails { Error } {
+    if packet.payload.len() >= MAX_PACKET { fail Error.TooLarge }
+    let r = std.bytes.Reader.new(packet.payload)
+    let id = u32(mut r)?
+    let body: ResponseBody = match packet.kind {
+        101 => .Status(Status { code: u32(mut r)?, message: text(mut r)?, language: text(mut r)? }),
+        102 => { let h = string(mut r)?; check_handle(h)?; .Handle(move h) },
+        103 => .Data(string(mut r)?),
+        104 => {
+            let count = u32(mut r)?.to_u64()
+            if count > r.remaining() / 12 { fail Error.Malformed }
+            let entries: Vec<Entry> = []
+            for _ in 0..count {
+                entries.push(Entry { filename: string(mut r)?, longname: string(mut r)?, attrs: attrs(mut r)? })
+            }
+            .Names(move entries)
+        },
+        105 => .Attrs(attrs(mut r)?),
+        201 => .ExtendedReply(copy_bytes(r.take(r.remaining()) ?? b"")),
+        _ => fail Error.UnsupportedPacket { kind: packet.kind },
+    }
+    finish(r)?
+    Response { id, body: move body }
+}
+
+pub fn status(id: u32, code: u32, message: str) -> Response {
+    Response { id, body: .Status(Status { code, message: message.clone() }) }
+}
+
+/// Enforces reply family and DATA length, without treating errors as success.
+pub fn validate_response(request: RequestBody, response: ResponseBody) -> () fails { Error } {
+    let length: u32 = match request { .Read { length, .. } => length, _ => 0 }
+    validate_reply(request.kind(), length, response)?
+}
+
+priv fn validate_reply(kind: u8, length: u32, response: ResponseBody) -> () fails { Error } {
+    if response is .Status(status) {
+        if status.code != 0 { return }
+        if kind == 4 || kind == 6 || kind == 9 || kind == 10 || kind == 13 || kind == 14 || kind == 15 || kind == 18 || kind == 20 || kind == 200 { return }
+        fail Error.UnexpectedReply
+    }
+    let valid = match kind {
+        3 | 11 => response is .Handle(_),
+        5 => match response { .Data(data) => data.len() <= length.to_u64(), _ => false },
+        7 | 8 | 17 => response is .Attrs(_),
+        12 => response is .Names(_),
+        16 | 19 => match response { .Names(entries) => entries.len() == 1, _ => false },
+        200 => response is .ExtendedReply(_),
+        _ => false,
+    }
+    if !valid { fail Error.UnexpectedReply }
+}

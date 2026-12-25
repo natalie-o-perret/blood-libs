@@ -1,0 +1,252 @@
+namespace api_docs
+
+@derive(std.Json)
+pub struct Info { pub title: str, pub version: str, pub description: str = "" }
+@derive(std.Json)
+pub struct Server { pub url: str, pub description: str = "" }
+@derive(std.Json)
+pub struct Tag { pub name: str, pub description: str = "" }
+
+@derive(Copy, Eq)
+pub enum Location { Path, Query, Header }
+@derive(Copy, Eq)
+pub enum Scalar { String, Bool, Integer, Unsigned, Number }
+
+pub struct ParameterField { pub name: str, pub kind: Scalar = .String, pub required: bool = false }
+pub enum Shape { Scalar, Array, Object { fields: Vec<ParameterField> }, Map, Json }
+
+/// A parameter column defines both its OpenAPI entry and its runtime decoder.
+pub struct Binding {
+    pub name: str,
+    pub location: Location,
+    pub kind: Scalar = .String,
+    pub shape: Shape = .Scalar,
+    pub explode: bool = false,
+    pub deep_object: bool = false,
+    pub required: bool = false,
+    pub description: str = "",
+    pub schema: Option<Schema> = .None,
+}
+
+pub struct ResponseSpec {
+    pub description: str,
+    pub schema: Option<Schema> = .None,
+    pub content_type: str = "application/json",
+}
+
+pub struct Route {
+    pub method: http.Method,
+    pub path: str,
+    pub operation_id: str,
+    pub summary: str = "",
+    pub description: str = "",
+    pub tags: Vec<str> = [],
+    pub security: Vec<Map<str, Vec<str>>> = [],
+    pub deprecated: bool = false,
+    pub bindings: Vec<Binding> = [],
+    pub body: Option<Schema> = .None,
+    pub body_required: bool = true,
+    pub output: Option<Schema> = .None,
+    pub status: u16 = 0,
+    pub responses: Map<str, ResponseSpec> = Map.new(),
+    pub max_body: u64 = 1048576,
+}
+
+pub fn Route.success_status(route: Route) -> u16 {
+    if route.status != 0 { route.status }
+    else if route.output.is_none() || route.method is .Delete { 204 }
+    else if route.method is .Post { 201 }
+    else { 200 }
+}
+
+pub struct Resource {
+    pub path: str,
+    pub content_type: str,
+    pub body: str,
+    pub cache_control: str = "no-cache",
+}
+
+/// Register once, then compile an immutable router and a matching specification.
+pub struct Api {
+    pub info: Info,
+    pub servers: Vec<Server> = [],
+    pub tags: Vec<Tag> = [],
+    pub spec_path: str = "/openapi.json",
+    priv schemas: Map<str, Schema> = Map.new(),
+    priv security_schemes: Map<str, std.json.Value> = Map.new(),
+    priv routes: Vec<Route> = [],
+    priv resources: Vec<Resource> = [],
+}
+
+pub fn Api.new(info: Info) -> Api { Api { info: info.clone() } }
+pub fn Api.register(mut api: Api, route: Route) { api.routes.push(route.clone()) }
+pub fn Api.resource(mut api: Api, resource: Resource) { api.resources.push(resource.clone()) }
+
+pub fn Api.scalar(mut api: Api, path: str, options: scalar.Options) fails { Error } {
+    api.resource(Resource { path: path.clone(), content_type: "text/html; charset=utf-8", body: scalar.page(options)? })
+}
+
+pub fn Api.swagger(mut api: Api, path: str, options: swagger.Options) fails { Error } {
+    api.resource(Resource { path: path.clone(), content_type: "text/html; charset=utf-8", body: swagger.page(options)? })
+}
+
+pub fn Api.scalar_with(mut api: Api, path: str, options: scalar.Options, render: PageData -> http.SafeHtml from { render }) fails { Error } {
+    api.resource(Resource { path: path.clone(), content_type: "text/html; charset=utf-8", body: scalar.page_with(options, render)? })
+}
+
+pub fn Api.swagger_with(mut api: Api, path: str, options: swagger.Options, render: PageData -> http.SafeHtml from { render }) fails { Error } {
+    api.resource(Resource { path: path.clone(), content_type: "text/html; charset=utf-8", body: swagger.page_with(options, render)? })
+}
+
+priv fn component_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    for byte in std.bytes.of_str(name) {
+        if !((byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z')
+            || (byte >= '0' && byte <= '9') || byte == '.' || byte == '_' || byte == '-') { return false }
+    }
+    true
+}
+
+pub fn Api.schema(mut api: Api, name: str, schema: Schema) fails { Error } {
+    if !component_name(name) { fail invalid("invalid schema component name") }
+    if api.schemas.contains(name) { fail invalid("duplicate schema component") }
+    api.schemas.insert(name.clone(), schema.clone())
+}
+
+pub fn Api.security_scheme(mut api: Api, name: str, scheme: std.json.Value) fails { Error } {
+    if !component_name(name) || !scheme.is_object() { fail invalid("invalid security scheme") }
+    if api.security_schemes.contains(name) { fail invalid("duplicate security scheme") }
+    api.security_schemes.insert(name.clone(), scheme.clone())
+}
+
+pub fn bearer_auth() -> std.json.Value {
+    json.object([("type", json.text("http")), ("scheme", json.text("bearer")), ("bearerFormat", json.text("JWT"))])
+}
+pub fn basic_auth() -> std.json.Value {
+    json.object([("type", json.text("http")), ("scheme", json.text("basic"))])
+}
+pub fn api_key_header(name: str) -> std.json.Value {
+    json.object([("type", json.text("apiKey")), ("in", json.text("header")), ("name", json.text(name))])
+}
+pub fn api_key_query(name: str) -> std.json.Value {
+    json.object([("type", json.text("apiKey")), ("in", json.text("query")), ("name", json.text(name))])
+}
+
+priv fn binding_schema(binding: Binding) -> std.json.Value {
+    if binding.schema is .Some(schema) { return schema.value() }
+    let primitive = scalar_schema(binding.kind)
+    match binding.shape {
+        .Scalar => primitive,
+        .Array => json.object([("type", json.text("array")), ("items", primitive)]),
+        .Map => json.object([("type", json.text("object")), ("additionalProperties", primitive)]),
+        .Json => Schema.any().value(),
+        .Object { fields } => {
+            let properties = std.json.object()
+            let required: Vec<str> = []
+            for field in fields {
+                properties.push(field.name, scalar_schema(field.kind))
+                if field.required { required.push(field.name.clone()) }
+            }
+            json.object([("type", json.text("object")), ("properties", std.json.ObjectBuilder.finish(move properties)), ("required", json.strings(required))])
+        },
+    }
+}
+
+priv fn scalar_schema(kind: Scalar) -> std.json.Value {
+    match kind {
+        .String => Schema.string().value(), .Bool => Schema.boolean().value(),
+        .Integer | .Unsigned => Schema.integer().value(), .Number => Schema.number().value(),
+    }
+}
+
+priv fn location_name(location: Location) -> str {
+    match location { .Path => "path", .Query => "query", .Header => "header" }
+}
+
+priv fn media(schema: Schema, content_type: str) -> std.json.Value {
+    json.object([(content_type.clone(), json.object([("schema", schema.value())]))])
+}
+
+priv fn response_value(response: ResponseSpec) -> std.json.Value {
+    let out = json.object([("description", json.text(response.description))])
+    if response.schema is .Some(schema) { json.set(mut out, "content", media(schema, response.content_type)) }
+    out
+}
+
+priv fn error_schema() -> Schema {
+    Schema { value: json.object([
+        ("type", json.text("object")),
+        ("properties", json.object([
+            ("code", Schema.string().value()), ("message", Schema.string().value()),
+        ])),
+        ("required", json.strings(["code", "message"])),
+    ]) }
+}
+
+priv fn operation(route: Route) -> std.json.Value {
+    let parameters: Vec<std.json.Value> = []
+    for binding in route.bindings {
+        let parameter = json.object([
+            ("name", json.text(binding.name)), ("in", json.text(location_name(binding.location))),
+            ("description", json.text(binding.description)),
+            ("required", .Bool { value: binding.required || binding.location is .Path }),
+        ])
+        if binding.shape is .Json {
+            json.set(mut parameter, "content", json.object([("application/json", json.object([("schema", binding_schema(binding))]))]))
+        } else {
+            json.set(mut parameter, "schema", binding_schema(binding))
+            json.set(mut parameter, "style", json.text(if binding.deep_object { "deepObject" } else if binding.location is .Query { "form" } else { "simple" }))
+            json.set(mut parameter, "explode", .Bool { value: binding.explode || binding.deep_object })
+        }
+        parameters.push(move parameter)
+    }
+    let responses = Map.new<str, std.json.Value>()
+    let status = route.success_status()
+    let schema = if status == 204 { Option<Schema>.None } else { route.output.clone() }
+    responses.insert("$status", response_value(ResponseSpec {
+        description: if status == 204 { "No content" } else { "Success" }, schema: move schema,
+    }))
+    responses.insert("default", response_value(ResponseSpec { description: "Error", schema: .Some(error_schema()) }))
+    route.responses.for_each { code, response => responses.insert(code.clone(), response_value(response)) }
+    let security: Vec<std.json.Value> = []
+    for requirement in route.security {
+        let schemes = std.json.object()
+        requirement.for_each { name, scopes => schemes.push(name, json.strings(scopes)) }
+        security.push(std.json.ObjectBuilder.finish(move schemes))
+    }
+    let out = json.object([
+        ("operationId", json.text(route.operation_id)), ("summary", json.text(route.summary)),
+        ("description", json.text(route.description)), ("tags", json.strings(route.tags)),
+        ("deprecated", .Bool { value: route.deprecated }), ("parameters", json.array(parameters)),
+        ("security", json.array(security)), ("responses", json.map(responses)),
+    ])
+    if route.body is .Some(schema) {
+        json.set(mut out, "requestBody", json.object([
+            ("required", .Bool { value: route.body_required }), ("content", media(schema, "application/json")),
+        ]))
+    }
+    out
+}
+
+priv fn document(api: Api) -> std.json.Value {
+    let paths = Map.new<str, std.json.Value>()
+    for route in api.routes {
+        let path = paths.lookup(route.path) ?? json.object([])
+        json.set(mut path, std.text.lower(http.method_name(route.method)), operation(route))
+        paths.insert(route.path.clone(), move path)
+    }
+    let schemas = std.json.object()
+    api.schemas.for_each { name, schema => schemas.push(name, schema.value()) }
+    let servers: Vec<std.json.Value> = []
+    for server in api.servers { servers.push(json.object([("url", json.text(server.url)), ("description", json.text(server.description))])) }
+    let tags: Vec<std.json.Value> = []
+    for tag in api.tags { tags.push(json.object([("name", json.text(tag.name)), ("description", json.text(tag.description))])) }
+    json.object([
+        ("openapi", json.text("3.1.0")),
+        ("info", json.object([("title", json.text(api.info.title)), ("version", json.text(api.info.version)), ("description", json.text(api.info.description))])),
+        ("paths", json.map(paths)), ("servers", json.array(servers)), ("tags", json.array(tags)),
+        ("components", json.object([
+            ("schemas", std.json.ObjectBuilder.finish(move schemas)), ("securitySchemes", json.map(api.security_schemes)),
+        ])),
+    ])
+}

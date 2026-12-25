@@ -1,0 +1,83 @@
+namespace mail.smtp
+
+pub enum Command { Ehlo(str), Helo(str), MailFrom(str), RcptTo(str), Data, Rset, Noop, StartTls, Quit }
+@derive(Eq)
+pub struct Reply { code: u16, lines: Vec<str> }
+pub struct Read { reply: Reply, consumed: u64 }
+@derive(Copy, Eq)
+pub enum Kind { Success, Continue, TemporaryFailure, PermanentFailure, Unknown }
+
+pub fn command(value: Command) -> str fails { mail.Error } {
+    let raw = match value {
+        .Ehlo(name) => "EHLO ${domain(name)?}", .Helo(name) => "HELO ${domain(name)?}",
+        .MailFrom(address) => if address.is_empty() { "MAIL FROM:<>" } else { "MAIL FROM:<${mailbox(address)?}>" },
+        .RcptTo(address) => "RCPT TO:<${mailbox(address)?}>",
+        .Data => "DATA", .Rset => "RSET", .Noop => "NOOP", .StartTls => "STARTTLS", .Quit => "QUIT",
+    }
+    mail.wire.line(raw, 512)?
+}
+
+pub fn read(buffer: [u8]) -> Read fails { mail.Error } {
+    let at: u64 = 0
+    let code: u16 = 0
+    let lines: Vec<str> = []
+    loop {
+        if lines.len() >= 128 { fail .TooLarge }
+        let line = mail.wire.read(buffer, mut at, 512)?
+        if line.len() < 3 { fail .InvalidReply }
+        for i in 0..3 { if line[i] < 48 || line[i] > 57 { fail .InvalidReply } }
+        let next = (line[0] - 48).to_u16() * 100 + (line[1] - 48).to_u16() * 10 + (line[2] - 48).to_u16()
+        if next < 200 || next >= 600 || (code != 0 && code != next) { fail .InvalidReply }
+        code = next
+        let offset: u64 = if line.len() == 3 { 3 } else { 4 }
+        if line.len() > 3 && line[3] != 32 && line[3] != 45 { fail .InvalidReply }
+        lines.push(mail.wire.text(line[offset..line.len()])?)
+        if line.len() == 3 || line[3] == 32 { return Read { reply: Reply { code, lines: move lines }, consumed: at } }
+    }
+}
+
+pub fn data(body: [u8], limit: u64) -> Vec<u8> fails { mail.Error } {
+    seven_bit(body)?
+    mail.dots.encode(body, limit)?
+}
+
+pub fn read_data(buffer: [u8], limit: u64) -> mail.dots.Block fails { mail.Error } {
+    let block = mail.dots.read(buffer, limit)?
+    seven_bit(block.body)?
+    block
+}
+
+pub fn classify(reply: Reply) -> Kind {
+    match reply.code / 100 { 2 => .Success, 3 => .Continue, 4 => .TemporaryFailure, 5 => .PermanentFailure, _ => .Unknown }
+}
+
+priv fn seven_bit(body: [u8]) fails { mail.Error } {
+    for b in body { if b == 0 || b > 127 { fail .InvalidLine } }
+}
+
+priv fn domain(name: str) -> str fails { mail.Error } {
+    if name.len() > 255 { fail .InvalidCommand }
+    for label in name.split(".") {
+        if label.is_empty() || label.len() > 63 || label.starts_with("-") || label.ends_with("-") { fail .InvalidCommand }
+        for i in 0..label.len() {
+            let b = label.byte(i)
+            if !((b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45) { fail .InvalidCommand }
+        }
+    }
+    name.clone()
+}
+
+priv fn mailbox(address: str) -> str fails { mail.Error } {
+    // shortcut: unquoted ASCII dot-atoms only, extend when SMTPUTF8 and quoted paths are negotiated.
+    if address.len() > 254 { fail .InvalidCommand }
+    let parts = address.split("@")
+    if parts.len() != 2 { fail .InvalidCommand }
+    let local = parts[0]
+    if local.is_empty() || local.len() > 64 || local.starts_with(".") || local.ends_with(".") || local.contains("..") { fail .InvalidCommand }
+    for i in 0..local.len() {
+        let b = local.byte(i)
+        if !((b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || std.bytes.find_byte_opt(b"!#$%&'*+-/=?^_`{|}~.", b).is_some()) { fail .InvalidCommand }
+    }
+    let host = domain(parts[1])?
+    "${local}@${host}"
+}

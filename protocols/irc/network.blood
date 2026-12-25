@@ -1,0 +1,423 @@
+namespace irc.network
+
+pub struct User {
+    nick: str, user: str, real_name: str, host: str = "localhost", away: str = "",
+    oper: bool = false, modes: irc.modes.ModeSet = irc.modes.ModeSet {},
+    account: str = "", capabilities: Set<str> = Set.new<str>(), monitor: Map<str, str> = Map.new<str, str>(),
+    secure: bool = false,
+    signon: i64 = 0, active: i64 = 0,
+}
+pub struct Channel {
+    name: str, topic: str = "", members: Map<u64, Set<u8>> = Map.new<u64, Set<u8>>(),
+    invited: Set<u64> = Set.new<u64>(), modes: irc.modes.ModeSet = irc.modes.ModeSet {},
+    created: i64 = 0, topic_by: str = "", topic_at: i64 = 0,
+}
+pub struct State {
+    server: str = "irc.local", users: Map<u64, User> = Map.new<u64, User>(),
+    channels: Map<str, Channel> = Map.new<str, Channel>(), whowas: Map<str, User> = Map.new<str, User>(),
+    max_users: u64 = 1024,
+    network_name: str = "LocalNet", motd: str = "Welcome to Blood IRC",
+    time: str = "1970-01-01T00:00:00.000Z", started: str = "1970-01-01T00:00:00.000Z",
+    instance: str = "", history: irc.history.Store = irc.history.Store {}, next_batch: u64 = 1,
+}
+pub struct OperRequest { id: u64, name: str, password: str }
+pub struct Output {
+    state: State, deliveries: Vec<irc.room.Delivery> = [], close: Vec<u64> = [], oper: Option<OperRequest> = .None,
+}
+
+pub fn source(user: User) -> str { "${user.nick}!${user.user}@${user.host}" }
+pub fn find(state: State, nick: str) -> Option<u64> {
+    for id in state.users.keys_view() {
+        if state.users.lookup(id) is .Some(user) { if irc.key(user.nick) == irc.key(nick) { return .Some(id) } }
+    }
+    .None
+}
+pub fn add(state: State, id: u64, nick: str, user: str, real_name: str) -> State fails { irc.Error } {
+    if !irc.valid_nick(nick) || nick.len() > 24 { fail irc.Error.InvalidNick }
+    let _ = irc.line("USER", [user.clone(), "0", "*", real_name.clone()])?
+    if user.is_empty() || user.len() > 32 || user.contains("@") || user.contains("!") || user.contains(":") || real_name.is_empty() || real_name.len() > 128 { fail irc.Error.InvalidConfig }
+    if state.users.len() >= state.max_users { fail irc.Error.RoomFull }
+    if state.users.contains(id) || find(state, nick).is_some() { fail irc.Error.NickInUse }
+    let out = state.clone()
+    let now = irc.history.timestamp(state.time)?.ns / 1000000000
+    out.users.insert(id, User { nick: nick.clone(), user: user.clone(), real_name: real_name.clone(), signon: now, active: now })
+    out
+}
+
+priv fn user(state: State, id: u64) -> User fails { irc.Error } {
+    try { state.users.get(id)? } catch { std.NotFound { .. } => fail irc.Error.UnknownMember }
+}
+priv fn emit(mut out: Output, id: u64, line: str) { out.deliveries.push(irc.room.Delivery { id, line: line.clone() }) }
+priv fn reply(mut out: Output, id: u64, code: str, params: Vec<str>) fails { irc.Error } {
+    let all: Vec<str> = [user(out.state, id)?.nick.clone()]
+    for p in params { all.push(p.clone()) }
+    emit(mut out, id, irc.sourced(out.state.server, code, all)?)
+}
+priv fn broadcast(mut out: Output, channel: Channel, line: str, exclude: Option<u64>) {
+    for id in channel.members.keys_view() { if exclude != .Some(id) { emit(mut out, id, line) } }
+}
+priv fn operator(channel: Channel, id: u64) -> bool {
+    let roles = channel.members.get(id) ?? Set.new<u8>()
+    roles.contains(111) || roles.contains(113) || roles.contains(97)
+}
+priv fn role_prefix(roles: Set<u8>) -> str {
+    if roles.contains(113) { "~" } else if roles.contains(97) { "&" } else if roles.contains(111) { "@" } else if roles.contains(104) { "%" } else if roles.contains(118) { "+" } else { "" }
+}
+
+priv fn names(mut out: Output, id: u64, channel: Channel) fails { irc.Error } {
+    if (channel.modes.flags.contains(115) || channel.modes.flags.contains(112)) && !channel.members.contains(id) { return }
+    let chunk = ""
+    for member in channel.members.keys_view() {
+        let recipient = user(out.state, id)?
+        let person = user(out.state, member)?
+        let roles = channel.members.get(member) ?? Set.new<u8>()
+        let prefix = if recipient.capabilities.contains("multi-prefix") { prefixes(roles) } else { role_prefix(roles) }
+        let next = "${prefix}${person.nick}${if recipient.capabilities.contains("userhost-in-names") { "!${person.user}@${person.host}" } else { "" }}"
+        if chunk.len() + next.len() > 350 { reply(mut out, id, "353", ["=", channel.name.clone(), chunk.clone()])?; chunk = "" }
+        if !chunk.is_empty() { chunk.push(" ") }
+        chunk.push(next)
+    }
+    reply(mut out, id, "353", ["=", channel.name.clone(), chunk])?
+    reply(mut out, id, "366", [channel.name.clone(), "End of /NAMES list"])?
+}
+
+/// IRC masks use RFC 1459 casing, with '*' and '?' wildcard bytes.
+pub fn matches(mask: str, text: str) -> bool {
+    let pattern = irc.key(mask)
+    let value = irc.key(text)
+    let p: u64 = 0
+    let t: u64 = 0
+    let star: Option<u64> = .None
+    let mark: u64 = 0
+    while t < value.len() {
+        if p < pattern.len() && (pattern.byte(p) == 63 || pattern.byte(p) == value.byte(t)) { p = p + 1; t = t + 1 }
+        else if p < pattern.len() && pattern.byte(p) == 42 { star = .Some(p); p = p + 1; mark = t }
+        else if star is .Some(at) { p = at + 1; mark = mark + 1; t = mark }
+        else { return false }
+    }
+    while p < pattern.len() && pattern.byte(p) == 42 { p = p + 1 }
+    p == pattern.len()
+}
+priv fn listed(channel: Channel, mode: u8, mask: str) -> bool {
+    for pattern in channel.modes.lists.get(mode) ?? [] { if matches(pattern, mask) { return true } }
+    false
+}
+
+priv fn join(mut out: Output, id: u64, name: str, key: str) fails { irc.Error } {
+    if !irc.valid_channel(name) || name.len() > 64 { reply(mut out, id, "403", [name.clone(), "No such channel"])?; return }
+    let channel_key = irc.key(name)
+    let channel = out.state.channels.get(channel_key) ?? Channel { name: name.clone(), created: irc.history.timestamp(out.state.time)?.ns / 1000000000 }
+    if channel.members.contains(id) { return }
+    let who = user(out.state, id)?
+    let mask = source(who)
+    let wrong_key = match channel.modes.args.lookup(107) { .Some(expected) => expected != key, .None => false }
+    let full = match channel.modes.args.lookup(108) { .Some(limit) => channel.members.len() >= (std.num.parse_u64(limit) ?? 0), .None => false }
+    let error = if channel.modes.flags.contains(105) && !channel.invited.contains(id) && !listed(channel, 73, mask) { "473" }
+        else if channel.modes.flags.contains(122) && !who.secure { "489" }
+        else if channel.modes.flags.contains(114) && who.account.is_empty() { "477" }
+        else if wrong_key { "475" }
+        else if full { "471" }
+        else if listed(channel, 98, mask) && !listed(channel, 101, mask) { "474" } else { "" }
+    if !error.is_empty() { reply(mut out, id, error, [name.clone(), "Cannot join channel"])?; return }
+    let roles = Set.new<u8>()
+    if channel.members.len() == 0 { let _ = roles.insert(111); let _ = channel.modes.flags.insert(110); let _ = channel.modes.flags.insert(116) }
+    channel.members.insert(id, move roles)
+    let _ = channel.invited.remove(id)
+    out.state.channels.insert(channel_key, channel.clone())
+    broadcast(mut out, channel, irc.sourced(mask, "JOIN", [channel.name.clone()])?, .None)
+    if !channel.topic.is_empty() { topic_reply(mut out, id, channel)? }
+    if !who.capabilities.contains("no-implicit-names") { names(mut out, id, channel)? }
+}
+
+priv fn part(mut out: Output, id: u64, name: str, reason: str) fails { irc.Error } {
+    let .Some(channel) = out.state.channels.lookup(irc.key(name)) else { reply(mut out, id, "403", [name.clone(), "No such channel"])?; return }
+    if !channel.members.contains(id) { reply(mut out, id, "442", [name.clone(), "You are not on that channel"])?; return }
+    let updated = channel.clone()
+    broadcast(mut out, channel, irc.sourced(source(user(out.state, id)?), "PART", [channel.name.clone(), reason.clone()])?, .None)
+    let _ = updated.members.remove(id)
+    if updated.members.len() == 0 { purge_channel(mut out.state, name) } else { out.state.channels.insert(irc.key(name), move updated) }
+}
+
+pub fn remove(state: State, id: u64, reason: str) -> Output fails { irc.Error } {
+    let out = Output { state: state.clone() }
+    let .Some(who) = state.users.lookup(id) else { return out }
+    let sent = Set.new<u64>()
+    let line = irc.sourced(source(who), "QUIT", [reason.clone()])?
+    for name in state.channels.keys_view() {
+        if state.channels.lookup(name) is .Some(channel) {
+            let updated = channel.clone()
+            let _ = updated.invited.remove(id)
+            if channel.members.contains(id) {
+                for other in channel.members.keys_view() { if other != id && sent.insert(other) { emit(mut out, other, line) } }
+                let _ = updated.members.remove(id)
+            }
+            if updated.members.len() == 0 { purge_channel(mut out.state, name) } else { out.state.channels.insert(name.clone(), move updated) }
+        }
+    }
+    let _ = out.state.users.remove(id)
+    out.state.whowas.insert(irc.key(who.nick), who.clone())
+    while out.state.whowas.len() > 100 {
+        let first = out.state.whowas.keys_view()[0].clone()
+        let _ = out.state.whowas.shift_remove(first)
+    }
+    monitor_event(mut out, who, false)?
+    render_all(mut out)?
+    out
+}
+
+priv fn chat(mut out: Output, id: u64, msg: irc.Message) fails { irc.Error } {
+    let notice = msg.command == "NOTICE"
+    let tagmsg = msg.command == "TAGMSG"
+    if !tagmsg && (msg.params.len() != 2 || msg.param(1).is_empty()) { if !notice { reply(mut out, id, "412", ["No text to send"])? }; return }
+    let who = user(out.state, id)?
+    if tagmsg && (!who.capabilities.contains("message-tags") || msg.params.len() != 1) { return }
+    let tags = Map.new<str, str>()
+    if who.capabilities.contains("message-tags") { for key in msg.tags.keys_view() { if key.starts_with("+") { tags.insert(key.clone(), msg.tags.get(key) ?? "") } } }
+    if tagmsg && tags.len() == 0 { return }
+    if !who.account.is_empty() { tags.insert("account", who.account.clone()) }
+    for target in msg.param(0).split(",") {
+        let outgoing = irc.Message { prefix: .Some(irc.parse_prefix(source(who))), command: msg.command.clone(), tags: tags.clone(), params: if tagmsg { [target.clone()] } else { [target.clone(), msg.param(1)] } }
+        if irc.valid_channel(target) {
+            if out.state.channels.lookup(irc.key(target)) is .Some(channel) {
+                let roles = channel.members.get(id) ?? Set.new<u8>()
+                if channel.modes.flags.contains(110) && !channel.members.contains(id) || channel.modes.flags.contains(109) && !operator(channel, id) && !roles.contains(118) {
+                    if !notice { reply(mut out, id, "404", [target.clone(), "Cannot send to channel"])? }
+                } else {
+                    outgoing.params[0] = channel.name.clone()
+                    outgoing = out.state.history.append(out.state.server, channel.name, out.state.time, outgoing)?
+                    let accounts = Set.new<str>()
+                    for member in channel.members.keys_view() {
+                        let person = user(out.state, member)?
+                        if !person.account.is_empty() && accounts.insert(person.account.clone()) { let _ = out.state.history.append(private_scope(out.state, member)?, channel.name, out.state.time, outgoing)? }
+                    }
+                    broadcast(mut out, channel, irc.format(outgoing), if who.capabilities.contains("echo-message") { .None } else { .Some(id) })
+                }
+            } else if !notice { reply(mut out, id, "403", [target.clone(), "No such channel"])? }
+        } else if find(out.state, target) is .Some(other) {
+            let recipient = user(out.state, other)?
+            outgoing.params[0] = recipient.nick.clone()
+            let own_scope = private_scope(out.state, id)?
+            if !own_scope.is_empty() { outgoing = out.state.history.append(own_scope, recipient.nick, out.state.time, outgoing)? }
+            let other_scope = private_scope(out.state, other)?
+            if other != id && !other_scope.is_empty() { outgoing = out.state.history.append(other_scope, who.nick, out.state.time, outgoing)? }
+            emit(mut out, other, irc.format(outgoing))
+            if other != id && who.capabilities.contains("echo-message") { emit(mut out, id, irc.format(outgoing)) }
+            if !notice && !recipient.away.is_empty() { reply(mut out, id, "301", [recipient.nick.clone(), recipient.away.clone()])? }
+        } else if !notice { reply(mut out, id, "401", [target.clone(), "No such nick"])? }
+    }
+}
+
+priv fn mode(mut out: Output, id: u64, msg: irc.Message) fails { irc.Error } {
+    let target = msg.param(0)
+    if !irc.valid_channel(target) {
+        if find(out.state, target) != .Some(id) { reply(mut out, id, "502", ["Cannot change mode for other users"])?; return }
+        let who = user(out.state, id)?
+        if msg.params.len() == 1 { reply(mut out, id, "221", [who.modes.format()])?; return }
+        let changes = irc.modes.parse(msg.param(1), msg.params.slice(2, msg.params.len()))
+        let applied: Vec<irc.modes.Change> = []
+        for c in changes {
+            if c.mode == 105 || c.mode == 119 || c.mode == 103 || c.mode == 111 && !c.add {
+                for actual in who.modes.apply([c.clone()], true)? { applied.push(actual.clone()) }
+                if c.mode == 111 { who.oper = false }
+            }
+        }
+        if !applied.is_empty() { emit(mut out, id, irc.sourced(source(who), "MODE", [who.nick.clone(), irc.modes.format(applied).modes])?) }
+        out.state.users.insert(id, move who)
+        return
+    }
+    let .Some(existing) = out.state.channels.lookup(irc.key(target)) else { reply(mut out, id, "403", [target.clone(), "No such channel"])?; return }
+    let channel = existing.clone()
+    if msg.params.len() == 1 {
+        if !channel.members.contains(id) { reply(mut out, id, "442", [channel.name.clone(), "You are not on that channel"])?; return }
+        let params: Vec<str> = [channel.name.clone()]
+        for part in irc.words(channel.modes.format()) { params.push(part.clone()) }
+        reply(mut out, id, "324", params)?
+        reply(mut out, id, "329", [channel.name.clone(), "${channel.created}"])?
+        return
+    }
+    let changes = irc.modes.parse(msg.param(1), msg.params.slice(2, msg.params.len()))
+    let applied: Vec<irc.modes.Change> = []
+    for change in changes {
+        if change.mode == 98 || change.mode == 101 || change.mode == 73 {
+            if change.arg.is_none() {
+                let code = if change.mode == 98 { "367" } else if change.mode == 101 { "348" } else { "346" }
+                let end = if change.mode == 98 { "368" } else if change.mode == 101 { "349" } else { "347" }
+                for mask in channel.modes.lists.get(change.mode) ?? [] { reply(mut out, id, code, [channel.name.clone(), mask.clone()])? }
+                reply(mut out, id, end, [channel.name.clone(), "End of channel list"])?
+                continue
+            }
+        }
+        if !operator(channel, id) { reply(mut out, id, "482", [channel.name.clone(), "You are not channel operator"])?; return }
+        let mode_name = std.text.from_utf8([change.mode]) ?? ""
+        if !mode_name.is_empty() && "ohvaq".contains(mode_name) {
+            if change.arg is .Some(nick) {
+                if find(out.state, nick) is .Some(member) {
+                    if channel.members.lookup(member) is .Some(stored_roles) {
+                        let roles = stored_roles.clone()
+                        let changed = if change.add { roles.insert(change.mode) } else { roles.remove(change.mode) }
+                        channel.members.insert(member, move roles)
+                        if changed { applied.push(change.clone()) }
+                    } else { reply(mut out, id, "441", [nick.clone(), channel.name.clone(), "They are not on that channel"])? }
+                } else { reply(mut out, id, "401", [nick.clone(), "No such nick"])? }
+            }
+        } else { for c in channel.modes.apply([change.clone()], false)? { applied.push(c.clone()) } }
+    }
+    if !applied.is_empty() {
+        let formatted = irc.modes.format(applied)
+        let params: Vec<str> = [channel.name.clone(), formatted.modes.clone()]
+        for arg in formatted.args { params.push(arg.clone()) }
+        broadcast(mut out, channel, irc.sourced(source(user(out.state, id)?), "MODE", params)?, .None)
+    }
+    out.state.channels.insert(irc.key(target), move channel)
+}
+
+pub fn authorise_oper(state: State, id: u64, accepted: bool) -> Output fails { irc.Error } {
+    let out = Output { state: state.clone() }
+    if accepted { let who = user(state, id)?; who.oper = true; let _ = who.modes.flags.insert(111); out.state.users.insert(id, move who); reply(mut out, id, "381", ["You are now an IRC operator"])? }
+    else { reply(mut out, id, "464", ["Password incorrect"])? }
+    out
+}
+
+pub fn receive(state: State, id: u64, raw: str) -> Output fails { irc.Error } {
+    let msg = irc.read(raw)?
+    if msg.prefix.is_some() { fail irc.Error.InvalidLine }
+    let who = user(state, id)?
+    let out = Output { state: state.clone() }
+    match msg.command {
+        "JOIN" => {
+            if msg.param(0) == "0" { for name in state.channels.keys_view() { if state.channels.lookup(name) is .Some(channel) { if channel.members.contains(id) { part(mut out, id, name, "Leaving")? } } } }
+            else {
+                let channels = msg.param(0).split(",")
+                let keys = msg.param(1).split(",")
+                for i in 0..channels.len() { join(mut out, id, channels[i], keys.get(i) ?? "")? }
+            }
+        },
+        "PART" => for channel in msg.param(0).split(",") { part(mut out, id, channel, msg.param(1))? },
+        "PRIVMSG" | "NOTICE" | "TAGMSG" => chat(mut out, id, msg)?,
+        "NAMES" => {
+            if msg.params.is_empty() { for name in state.channels.keys_view() { if state.channels.lookup(name) is .Some(channel) { names(mut out, id, channel)? } } }
+            else { for name in msg.param(0).split(",") { if state.channels.lookup(irc.key(name)) is .Some(channel) { names(mut out, id, channel)? } } }
+        },
+        "TOPIC" => {
+            if state.channels.lookup(irc.key(msg.param(0))) is .Some(existing) {
+                let channel = existing.clone()
+                if (channel.modes.flags.contains(115) || channel.modes.flags.contains(112)) && !channel.members.contains(id) { reply(mut out, id, "403", [channel.name.clone(), "No such channel"])? }
+                else if msg.params.len() == 1 { topic_reply(mut out, id, channel)? }
+                else if !channel.members.contains(id) { reply(mut out, id, "442", [channel.name.clone(), "You are not on that channel"])? }
+                else if channel.modes.flags.contains(116) && !operator(channel, id) { reply(mut out, id, "482", [channel.name.clone(), "You are not channel operator"])? }
+                else {
+                    channel.topic = msg.param(1); channel.topic_by = source(who); channel.topic_at = irc.history.timestamp(state.time)?.ns / 1000000000
+                    broadcast(mut out, channel, irc.sourced(source(who), "TOPIC", [channel.name.clone(), channel.topic.clone()])?, .None); out.state.channels.insert(irc.key(channel.name), move channel)
+                }
+            } else { reply(mut out, id, "403", [msg.param(0), "No such channel"])? }
+        },
+        "MODE" => mode(mut out, id, msg)?,
+        "NICK" => {
+            let nick = msg.param(0)
+            if !irc.valid_nick(nick) || nick.len() > 24 { reply(mut out, id, "432", [nick.clone(), "Erroneous nickname"])? }
+            else if find(state, nick).is_some() && find(state, nick) != .Some(id) { reply(mut out, id, "433", [nick.clone(), "Nickname in use"])? }
+            else {
+                let recipients = Set.new<u64>()
+                let _ = recipients.insert(id)
+                for name in state.channels.keys_view() { if state.channels.lookup(name) is .Some(channel) { if channel.members.contains(id) { for other in channel.members.keys_view() { let _ = recipients.insert(other) } } } }
+                for other in recipients.items_view() { emit(mut out, other, irc.sourced(source(who), "NICK", [nick.clone()])?) }
+                out.state.whowas.insert(irc.key(who.nick), who.clone())
+                while out.state.whowas.len() > 100 { let oldest = out.state.whowas.keys_view()[0].clone(); let _ = out.state.whowas.shift_remove(oldest) }
+                let renamed = who.clone()
+                renamed.nick = nick
+                out.state.users.insert(id, move renamed)
+                monitor_event(mut out, who, false)?
+                monitor_event(mut out, user(out.state, id)?, true)?
+            }
+        },
+        "AWAY" => {
+            let updated = who.clone(); updated.away = msg.param(0); out.state.users.insert(id, move updated)
+            reply(mut out, id, if msg.params.is_empty() { "305" } else { "306" }, [if msg.params.is_empty() { "You are no longer away" } else { "You have been marked as away" }])?
+            notify(mut out, id, "away-notify", "AWAY", msg.params)?
+        },
+        "INVITE" => {
+            if state.channels.lookup(irc.key(msg.param(1))) is .Some(existing) {
+                if !operator(existing, id) { reply(mut out, id, "482", [existing.name.clone(), "You are not channel operator"])? }
+                else if find(state, msg.param(0)) is .Some(other) {
+                    if existing.members.contains(other) { reply(mut out, id, "443", [msg.param(0), existing.name.clone(), "Already on channel"])? }
+                    else {
+                        let channel = existing.clone(); let _ = channel.invited.insert(other); out.state.channels.insert(irc.key(channel.name), channel.clone())
+                        let invite = irc.sourced(source(who), "INVITE", [user(state, other)?.nick.clone(), channel.name.clone()])?
+                        emit(mut out, other, invite)
+                        for member in channel.members.keys_view() { if member != id && member != other && user(state, member)?.capabilities.contains("invite-notify") { emit(mut out, member, invite) } }
+                        reply(mut out, id, "341", [msg.param(0), channel.name.clone()])?
+                    }
+                } else { reply(mut out, id, "401", [msg.param(0), "No such nick"])? }
+            } else { reply(mut out, id, "403", [msg.param(1), "No such channel"])? }
+        },
+        "KICK" => {
+            if state.channels.lookup(irc.key(msg.param(0))) is .Some(existing) {
+                if !operator(existing, id) { reply(mut out, id, "482", [existing.name.clone(), "You are not channel operator"])? }
+                else if find(state, msg.param(1)) is .Some(other) {
+                    if !existing.members.contains(other) { reply(mut out, id, "441", [msg.param(1), existing.name.clone(), "They are not on that channel"])? }
+                    else {
+                        let channel = existing.clone()
+                        broadcast(mut out, channel, irc.sourced(source(who), "KICK", [channel.name.clone(), user(state, other)?.nick.clone(), if msg.params.len() > 2 { msg.param(2) } else { who.nick.clone() }])?, .None)
+                        let _ = channel.members.remove(other)
+                        if channel.members.len() == 0 { purge_channel(mut out.state, channel.name) } else { out.state.channels.insert(irc.key(channel.name), move channel) }
+                    }
+                } else { reply(mut out, id, "401", [msg.param(1), "No such nick"])? }
+            } else { reply(mut out, id, "403", [msg.param(0), "No such channel"])? }
+        },
+        "LIST" => {
+            reply(mut out, id, "321", ["Channel", "Users Name"])?
+            for name in state.channels.keys_view() { if state.channels.lookup(name) is .Some(channel) { if !(channel.modes.flags.contains(115) || channel.modes.flags.contains(112)) || channel.members.contains(id) { reply(mut out, id, "322", [channel.name.clone(), "${channel.members.len()}", channel.topic.clone()])? } } }
+            reply(mut out, id, "323", ["End of /LIST"])?
+        },
+        "WHOIS" | "WHOWAS" => {
+            let target = msg.param(0)
+            let found: Option<User> = if msg.command == "WHOIS" { if find(state, target) is .Some(other) { .Some(user(state, other)?) } else { .None } } else { state.whowas.lookup(irc.key(target)) }
+            if found is .Some(person) {
+                reply(mut out, id, if msg.command == "WHOIS" { "311" } else { "314" }, [person.nick.clone(), person.user.clone(), person.host.clone(), "*", person.real_name.clone()])?
+                reply(mut out, id, "312", [person.nick.clone(), state.server.clone(), "Blood IRC"])?
+                if person.oper { reply(mut out, id, "313", [person.nick.clone(), "is an IRC operator"])? }
+                if !person.account.is_empty() { reply(mut out, id, "330", [person.nick.clone(), person.account.clone(), "is logged in as"])? }
+                if !person.away.is_empty() { reply(mut out, id, "301", [person.nick.clone(), person.away.clone()])? }
+                if msg.command == "WHOIS" { whois_details(mut out, id, person)? }
+            } else { reply(mut out, id, if msg.command == "WHOIS" { "401" } else { "406" }, [target.clone(), "No such nick"])? }
+            reply(mut out, id, if msg.command == "WHOIS" { "318" } else { "369" }, [target, "End of query"])?
+        },
+        "WHO" => {
+            let target = msg.param(0)
+            for other in state.users.keys_view() {
+                let person = user(state, other)?
+                let visible = if irc.valid_channel(target) { if state.channels.lookup(irc.key(target)) is .Some(channel) { channel.members.contains(other) && (!(channel.modes.flags.contains(115) || channel.modes.flags.contains(112)) || channel.members.contains(id)) && (!person.modes.flags.contains(105) || channel.members.contains(id) || other == id) } else { false } }
+                    else { (target.is_empty() || target == "0" || matches(target, person.nick)) && (!person.modes.flags.contains(105) || other == id) }
+                if visible {
+                    let roles = if irc.valid_channel(target) { match state.channels.lookup(irc.key(target)) { .Some(channel) => role_prefix(channel.members.get(other) ?? Set.new<u8>()), .None => "" } } else { "" }
+                    reply(mut out, id, "352", [if irc.valid_channel(target) { target.clone() } else { "*" }, person.user.clone(), person.host.clone(), state.server.clone(), person.nick.clone(), "${if person.away.is_empty() { "H" } else { "G" }}${if person.oper { "*" } else { "" }}${roles}", "0 ${person.real_name}"])?
+                }
+            }
+            reply(mut out, id, "315", [target, "End of /WHO list"])?
+        },
+        "OPER" if msg.params.len() == 2 => out.oper = .Some(OperRequest { id, name: msg.param(0), password: msg.param(1) }),
+        "KILL" if who.oper => {
+            if find(state, msg.param(0)) is .Some(other) {
+                out = remove(state, other, "Killed: ${msg.param(1)}")?
+                emit(mut out, other, irc.sourced(source(who), "KILL", [user(state, other)?.nick.clone(), msg.param(1)])?)
+                out.close.push(other)
+            }
+            else { reply(mut out, id, "401", [msg.param(0), "No such nick"])? }
+        },
+        "WALLOPS" if who.oper => for other in state.users.keys_view() { if user(state, other)?.modes.flags.contains(119) || user(state, other)?.oper { emit(mut out, other, irc.sourced(source(who), "WALLOPS", [msg.param(0)])?) } },
+        "KILL" | "WALLOPS" => reply(mut out, id, "481", ["Permission denied"] )?,
+        "PING" => emit(mut out, id, irc.line("PONG", msg.params)?),
+        "PONG" => {},
+        "CHATHISTORY" => chathistory(mut out, id, msg)?,
+        "MONITOR" => monitor(mut out, id, msg)?,
+        "SETNAME" => setname(mut out, id, msg)?,
+        "USERHOST" | "ISON" | "MOTD" | "LUSERS" | "VERSION" | "TIME" | "ADMIN" | "INFO" | "STATS" => administrative(mut out, id, msg)?,
+        "QUIT" => { out = remove(state, id, msg.param(0))?; out.close.push(id) },
+        _ => reply(mut out, id, "421", [msg.command.clone(), "Unknown command"] )?,
+    }
+    if msg.command != "PING" && msg.command != "PONG" {
+        if out.state.users.lookup(id) is .Some(stored) { let active = stored.clone(); active.active = irc.history.timestamp(state.time)?.ns / 1000000000; out.state.users.insert(id, move active) }
+    }
+    finish_response(mut out, id, msg.tags.get("label") ?? "")?
+    out
+}

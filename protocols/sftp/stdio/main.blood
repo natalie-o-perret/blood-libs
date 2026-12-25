@@ -1,0 +1,52 @@
+namespace sftp_stdio.server
+
+/// Local stdio subsystem, with a required pinned filesystem root. No transport setup.
+pub fn main() -> u8 fails { sftp.Error, sftp.StatusError, std.sys.IoError, std.os.Errno } {
+    provide { std.sys.Host, std.os.Libc, sftp.NativeFs } {
+        let args = std.os.args_bytes()
+        if args.len() != 1 { std.sys.Stdio.eprintln("usage: sftp-server ROOT"); return 2 }
+        let root = std.path.OsPath.from_bytes(args[0])
+        let input = std.os.from_raw(0)
+        defer std.sys.Fs.close_quiet(move input)
+        let output = std.os.from_raw(1)
+        defer std.sys.Fs.close_quiet(move output)
+        provide { sftp.RootBackend(root), sftp.FdChannel(input, output) } { sftp.serve()? }
+        0
+    }
+}
+
+/// Local stdio client exercising an actual peer through inherited pipe descriptors.
+namespace sftp_stdio.client
+
+pub fn main() -> () fails { sftp.Error, sftp.StatusError, std.sys.IoError } {
+    provide { std.sys.Host } {
+        let input = std.os.from_raw(0)
+        defer std.sys.Fs.close_quiet(move input)
+        let output = std.os.from_raw(1)
+        defer std.sys.Fs.close_quiet(move output)
+        provide { sftp.FdChannel(input, output) } {
+            let client = sftp.Client.connect()?
+            let file = client.create(b"/client\xff")?
+            if file.write(mut client, b"binary\x00\xff")? != 8 { fail sftp.Error.UnexpectedReply }
+            let original = client.fstat(file.handle)?
+            client.fsetstat(file.handle, sftp.Attributes { owner: original.owner, permissions: .Some(384), times: .Some(sftp.Times { atime: 10, mtime: 20 }) })?
+            file.close(mut client)?
+            if client.stat(b"/client\xff")?.times != .Some(sftp.Times { atime: 10, mtime: 20 }) { fail sftp.Error.UnexpectedReply }
+            client.rename(b"/client\xff", b"/renamed")?
+            client.mkdir(b"/dir\xff", sftp.Attributes {})?
+            client.symlink(b"/dir\xff/link", b"/renamed")?
+            if client.realpath(b"/dir\xff/link")?[0].filename != b"/renamed" { fail sftp.Error.UnexpectedReply }
+            let file = client.open(b"/dir\xff/link")?
+            if file.read(mut client, 64)? != .Some(b"binary\x00\xff".to_vec()) { fail sftp.Error.UnexpectedReply }
+            if file.read(mut client, 1)?.is_some() { fail sftp.Error.UnexpectedReply }
+            file.close(mut client)?
+            let entries = client.read_dir(b"/dir\xff")?
+            if entries.len() != 1 || entries[0].filename != b"link" { fail sftp.Error.UnexpectedReply }
+            client.remove(b"/dir\xff/link")?
+            client.rmdir(b"/dir\xff")?
+            client.remove(b"/renamed")?
+            sftp.Client.close(mut client)
+        }
+        std.sys.Stdio.eprintln("sftp native client/server pipes: ok")
+    }
+}

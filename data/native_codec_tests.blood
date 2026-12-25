@@ -1,0 +1,223 @@
+namespace data.codec
+
+@derive(std.Json, Eq)
+priv struct Config { name: str, enabled: bool, ports: Vec<u64> }
+
+@derive(std.Json, Eq)
+priv struct Name { name: str }
+
+test "Go JSON typed codecs and streams use native std.Json Pull Writer and Framer" {
+    assert std.json.encode(Map.new<str, str>()) == "{}"
+    let fields = Map.new<str, str>()
+    fields.insert("text", "<café & tea>")
+    assert std.json.encode(fields) == "{\"text\":\"<café & tea>\"}"
+    assert std.json.decode<Name>("{\"name\":\"Ada\"}")? == Name { name: "Ada" }
+    assert (try std.json.decode<Name>("{")).is_err()
+    assert (try std.json.decode<Name>("{\"name\":1}")).is_err()
+    assert (try std.json.decode<Name>("{\"name\":\"Ada\"} false")).is_err()
+    let pull = std.json.Pull.new("1 2")
+    assert pull.next_doc()?.is_some()
+    assert pull.decode<u64>()? == 1
+    assert pull.next_doc()?.is_some()
+    assert pull.decode<u64>()? == 2
+    assert pull.next_doc()?.is_none()
+    let writer = std.json.Writer.new()
+    let fields = Map.new<str, str>()
+    fields.insert("text", "<>&")
+    writer.value(fields)
+    writer.newline()
+    assert writer.finish() == "{\"text\":\"<>&\"}\n"
+    let framer = std.json.Framer.with_options(std.json.FramerOptions { max_value_bytes: .Some(64) })
+    assert framer.feed("{\"name\":") == .NeedMore
+    let result = framer.feed_eof("\"Ada\"}", true)
+    let .Value { span, .. } = result else {
+        assert false
+        return
+    }
+    assert std.json.decode_bytes<Name>(framer.value("\"Ada\"}", span))? == Name { name: "Ada" }
+    assert framer.finish() == .Eof
+}
+
+test "Go TOML and YAML record codec cases bind through std.Json without runtime reflection" {
+    let value = Config { name: "api", enabled: true, ports: [80, 443] }
+    assert data.toml.decode_as<Config>(data.toml.encode_as(value)?)? == value
+    assert data.yaml.decode_as<Config>(data.yaml.encode_as(value)?)? == value
+    let nested = data.json.decode("{\"outer\":{\"value\":1}}")?
+    let block = yaml.emit_with(yaml.Doc.parse(data.yaml.encode(nested)?)?, yaml.EmitOptions { indent: 2 })
+    assert block == "outer:\n  value: 1\n"
+    assert try {
+        let _ = data.toml.decode_as<Config>("name=[")?
+        false
+    } catch { data.codec.Error.InvalidToml { .. } => true, _ => ? }
+    assert try {
+        let _ = data.yaml.decode_as<Config>("[")?
+        false
+    } catch { data.codec.Error.InvalidYaml { .. } => true, _ => ? }
+    assert try {
+        let _ = data.toml.decode_as<Config>("name=42\nenabled=true\nports=[]")?
+        false
+    } catch { std.json.Bad { .. } => true, _ => ? }
+    assert data.yaml.decode_as_version<bool>("yes", .V1_1)?
+    assert try {
+        let _ = data.yaml.decode_as_version<bool>("yes", .V1_2)?
+        false
+    } catch { std.json.Bad { .. } => true, _ => ? }
+    let token = std.json.Number { text: "1.23000000000000000001e+400" }
+    let number = Map.new<str, std.json.Number>()
+    number.insert("x", token)
+    let decoded = data.toml.decode_as<Map<str, std.json.Number>>(data.toml.encode_as(number)?)?
+    assert decoded.get("x")?.text == "1.23000000000000000001e+400"
+}
+
+test "Go full TOML cases use native date multiline array-table check format and edit APIs" {
+    let input = "offset=1979-05-27T07:32:00Z\nlocal-date=1979-05-27\nlocal-time=07:32:00\nlocal-date-time=1979-05-27T07:32:00\ntext='''multi\nline'''\n[[products]]\nname='hammer'\n[[products]]\nname='nail'\n"
+    toml.check_with(input, .V1_0)?
+    let parsed = toml.parse_with(input, .V1_0)?
+    let .Some(date) = parsed.get_datetime("offset") else {
+        assert false
+        return
+    }
+    assert date.0 == "1979-05-27T07:32:00Z"
+    assert date.1 == .OffsetDateTime
+    assert parsed.get_str("text") == .Some("multi\nline")
+    let .Some(products) = parsed.get_array("products") else {
+        assert false
+        return
+    }
+    assert products.len() == 2
+    assert products[1].get_str("name") == .Some("nail")
+    let formatted = toml.format_with(input, toml.FmtOptions { spec: .V1_0, sort_keys: true })?
+    toml.check_with(formatted, .V1_0)?
+    assert formatted.ends_with("\n")
+    assert formatted.contains("[[products]]")
+    assert toml.format_with(formatted, toml.FmtOptions { spec: .V1_0, sort_keys: true })? == formatted
+    let edited = toml.set_string_with(formatted, "products[1].name", "bolt", .V1_0)?
+    let .Some(products) = toml.parse_with(edited, .V1_0)?.get_array("products") else {
+        assert false
+        return
+    }
+    assert products[1].get_str("name") == .Some("bolt")
+    toml.check("")?
+    toml.check("# comment-only")?
+    assert (try toml.check("a=1\na=2")).is_err()
+    assert (try toml.check("value=[")).is_err()
+    assert (try data.toml.decode(input)).is_err()
+}
+
+test "Go YAML whole-stream validation and aliases use native Doc parse_all resolve and emit" {
+    let input = "# first\nz: &item \"quoted\"\na: *item\n---\nlist:\n    - value\n"
+    let doc = yaml.Doc.parse_all(input)?
+    assert doc.doc_count() == 2
+    let .Some(first) = doc.doc_root(0) else {
+        assert false
+        return
+    }
+    let .Some(alias) = doc.get(first, "a") else {
+        assert false
+        return
+    }
+    let .Some(target) = doc.resolve(alias) else {
+        assert false
+        return
+    }
+    assert doc.as_str(target) == .Some("quoted")
+    let output = yaml.emit_with(doc, yaml.EmitOptions { indent: 2 })
+    assert yaml.Doc.parse_all(output)?.doc_count() == 2
+    assert output.contains("&item")
+    assert output.contains("*item")
+    assert output.contains("\n---\n")
+    assert !output.contains("# first")
+    assert !output.contains("\"quoted\"")
+    assert (try yaml.Doc.parse_all("one: 1\n---\n[")).is_err()
+    assert yaml.Doc.parse_all("")?.doc_count() == 0
+    let _ = yaml.Doc.parse_all("value: 1\nvalue: 2\n")?
+    let _ = yaml.Doc.parse_all("&self [*self]\n")?
+    let empty = yaml.Doc.parse_all("---\n---\n")?
+    assert empty.doc_count() == 2
+    assert yaml.Doc.parse_all(yaml.emit(empty))?.doc_count() == 2
+    assert (try data.yaml.decode(input)).is_err()
+    let wide = yaml.Doc.parse("text: |\n  first\n  second\nvalue: !custom tagged\n")?
+    let .Some(wide_root) = wide.root_id() else {
+        assert false
+        return
+    }
+    let .Some(text) = wide.get(wide_root, "text") else {
+        assert false
+        return
+    }
+    assert wide.as_str(text) == .Some("first\nsecond\n")
+    let .Some(tagged) = wide.get(wide_root, "value") else {
+        assert false
+        return
+    }
+    assert wide.tag(tagged).is_some()
+    let _ = yaml.Doc.parse(yaml.emit(wide))?
+}
+
+test "Go XML fragment streams and qualified selection use native Scanner tokens" {
+    let scanner = xml.Scanner.new()
+    let values: Vec<str> = []
+    for chunk in ["<item>a</it", "em><item>b</item>"] {
+        scanner.try_push(chunk)?
+        loop {
+            let step = scanner.next()?
+            let .Token(token) = step else { break }
+            if token.kind == .Text { values.push(std.text.from_utf8_lossy(token.content(scanner.buffer()))) }
+        }
+    }
+    scanner.finish()
+    assert scanner.next()? == .Eof
+    assert values == ["a", "b"]
+    let scanner = xml.Scanner.new()
+    scanner.try_push("<!DOCTYPE root><root xmlns:p='urn:p' p:id='7'><p:item>x &amp; y</p:item></root>")?
+    scanner.finish()
+    let declaration = false
+    let namespaced = false
+    loop {
+        let .Token(token) = scanner.next()? else { break }
+        if token.kind == .Declaration { declaration = true }
+        if token.kind == .StartTag && token.named(scanner.buffer(), "item") {
+            assert std.text.from_utf8_lossy(token.prefix(scanner.buffer())) == "p"
+            assert std.text.from_utf8_lossy(token.qualified(scanner.buffer())) == "p:item"
+            namespaced = true
+        }
+        if token.kind == .StartTag && token.named(scanner.buffer(), "root") {
+            let .Some(attribute) = token.attr_qualified(scanner.buffer(), "p:id") else {
+                assert false
+                return
+            }
+            assert attribute.value(scanner.buffer()) == "7"
+        }
+    }
+    assert declaration && namespaced
+    assert xml.decode("x &amp; y") == "x & y"
+}
+
+priv fn native_yaml_valid(text: str) -> bool {
+    try { yaml.Doc.parse_all_with(text, yaml.Options { validate_aliases: true })?.doc_count() > 0 } catch {
+        yaml.Error { .. } => false,
+    }
+}
+
+test "Go YAML Valid source cases use native whole-stream parsing not the Roc subset" {
+    for text in ["value: true\n", "one: 1\n---\ntwo: 2\n", "value: 1\nvalue: 2\n", "&self [*self]\n"] { assert native_yaml_valid(text) }
+    for text in ["", "  \n", "[", "one: 1\n---\n[", "*missing"] { assert !native_yaml_valid(text) }
+}
+
+test "native codec semantic differences are explicit rather than claimed as exact Go parity" {
+    assert std.json.encode(1.0f64 / 0.0f64) == "null"
+    let formatted = toml.format("# keep\nz='last'\na=1\n")?
+    assert formatted.contains("# keep")
+    assert (try yaml.Doc.parse("one: 1\n---\n[")).is_err()
+    let source = "x=1.00000000000000000001"
+    assert toml.parse(source)?.get_float("x") == .Some(1.0)
+    assert data.toml.decode_as<Map<str, std.json.Number>>(source)?.get("x")?.text == "1.00000000000000000001"
+    let scanner = xml.Scanner.new()
+    scanner.push("<a></b>")
+    scanner.finish()
+    assert scanner.next()? is .Token(_)
+    assert scanner.next()? is .Token(_)
+    assert scanner.next()? == .Eof
+    assert (try data.xml.validate("<a></b>", .V1_0)).is_err()
+    assert xml.decode("&unknown;") == "&unknown;"
+}

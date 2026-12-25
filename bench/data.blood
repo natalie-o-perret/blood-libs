@@ -1,0 +1,76 @@
+namespace benchmarks
+
+@inline(never)
+priv fn bench_bytes_equal(actual: [u8], expected: [u8]) -> bool {
+    std.bytes.eq(actual, expected).black_box()
+}
+
+@inline(never)
+priv fn bench_values_equal(actual: std.json.Value, expected: std.json.Value) -> bool {
+    (actual == expected).black_box()
+}
+
+priv fn json_input() -> str {
+    let count = 4096u64.black_box()
+    let item = r#"{"id":12345,"name":"item \"quoted\"","tags":["a","b"],"nested":{"x":1.5,"ok":true,"empty":{}}}"#
+    let text = "["
+    for at in 0..count {
+        if at > 0 { text.push(",") }
+        text.push(item)
+    }
+    text.push("]")
+    text
+}
+
+pub fn bench_native_json_decode(mut b: std.perf.Bencher) -> u64 {
+    let text = json_input()
+    let parsed: Option<std.json.Value> = try std.json.decode<std.json.Value>(text)
+    assert parsed.is_some()
+    let expected = parsed.unwrap_or(std.json.Value.Null)
+    b.set_bytes_per_iter(text.len())
+    let checksum = 0u64
+    while b.step() {
+        let length = text.len().black_box()
+        let value: Option<std.json.Value> = try std.json.decode<std.json.Value>(text[0..length])
+        assert value.is_some()
+        let decoded = value.unwrap_or(std.json.Value.Null)
+        assert bench_values_equal(decoded, expected)
+        checksum = checksum.wrapping_add(decoded.len().black_box())
+    }
+    checksum
+}
+
+pub fn bench_native_json_encode(mut b: std.perf.Bencher) -> u64 {
+    let text = json_input()
+    let parsed: Option<std.json.Value> = try std.json.decode<std.json.Value>(text)
+    assert parsed.is_some()
+    let value = parsed.unwrap_or(std.json.Value.Null)
+    b.set_bytes_per_iter(text.len())
+    let checksum = 0u64
+    while b.step() {
+        let _ = value.len().black_box()
+        let encoded = std.json.encode(value)
+        assert bench_bytes_equal(encoded, text)
+        checksum = checksum.wrapping_add(encoded.len().black_box())
+    }
+    checksum
+}
+
+pub fn bench_native_pointer_lookup(mut b: std.perf.Bencher) -> u64 {
+    let number = 9007199254740993u64.black_box()
+    let text = "{\"a/b\":[{\"id\":$number}]}"
+    let parsed: Option<std.json.Value> = try std.json.decode<std.json.Value>(text)
+    assert parsed.is_some()
+    let value = parsed.unwrap_or(std.json.Value.Null)
+    let expected = "$number"
+    let checksum = 0u64
+    while b.step() {
+        let _ = value.len().black_box()
+        let found: Option<std.json.Value> = try data.path.get(value, "/a~1b/0/id")
+        assert found.is_some()
+        let encoded = std.json.encode(found.unwrap_or(std.json.Value.Null))
+        assert bench_bytes_equal(encoded, expected)
+        checksum = checksum.wrapping_add(encoded.len().black_box())
+    }
+    checksum
+}

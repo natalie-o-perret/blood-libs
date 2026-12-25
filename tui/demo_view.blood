@@ -1,0 +1,47 @@
+namespace tui.demo;
+
+pub fn frame(state: State) -> tui.screen.Frame fails { tui.screen.Error, tui.table.Error } {
+    let input = tui.editor.view(state.input, 58)
+    let recent = window(state)
+    let rows: Vec<Vec<tui.style.Span>> = []
+    for i in 0u64..4 {
+        let number = if i < recent.rows.len() { "${recent.start + i + 1}" } else { "" }
+        let selected = state.selected == .Some(recent.start + i)
+        let number_style = if selected { tui.style.Config { fg: .Ansi(7), bg: .Ansi(4) } } else { tui.style.Config { fg: .Palette(244) } }
+        let message_style = if selected { number_style } else { tui.style.Config { fg: .Ansi(2) } }
+        let message = if i < recent.rows.len() { recent.rows[i].clone() } else { "" }
+        rows.push([tui.style.span(number, number_style), tui.style.span(message, message_style)])
+    }
+    let table = tui.table.solid([
+        tui.table.Column { title: "#", width: 4, align: .Right },
+        tui.table.Column { title: "Message", width: 49 },
+    ], rows)?
+    let banner = tui.style.gradient(" blood-libs | colours + tables ", (80, 180, 255), (255, 80, 180))
+    banner.push(tui.style.span(" mouse ${std.text.repeat(" ", 24)}", tui.style.Config { fg: .Ansi(7), bg: .Ansi(4), bold: true }))
+    let lines: Vec<Vec<tui.style.Span>> = [move banner, [
+        tui.style.span("ANSI ", tui.style.Config { fg: .Ansi(1) }),
+        tui.style.span("256 ", tui.style.Config { fg: .Palette(208) }),
+        tui.style.span("RGB ", tui.style.Config { fg: .Rgb { r: 80, g: 180, b: 255 } }),
+        tui.style.span("| up/down rows | tab actions | ctrl-c quits", tui.style.Config {}),
+    ]]
+    for row in move table { lines.push(move row) }
+    let pointer = match state.pointer { .None => "-", .Some(p) => "${p.0},${p.1}" }
+    let selection = match state.selected { .None => "-", .Some(i) => "${i + 1}" }
+    let footer: Vec<tui.style.Span> = match state.menu {
+        .None => [tui.style.span("Rows: ${state.history.len()}/100 | mouse: $pointer | selected: $selection", tui.style.Config { fg: .Ansi(3) })],
+        .Some(menu) => [
+            tui.style.span("[ Edit ]", action_style(menu.choice == .Edit)),
+            tui.style.span(" ", tui.style.Config {}),
+            tui.style.span("[ Cancel ]", action_style(menu.choice == .Cancel)),
+            tui.style.span(" row ${menu.row + 1} | Enter activates", tui.style.Config { fg: .Ansi(3) }),
+        ],
+    }
+    lines.push(move footer)
+    lines.push([tui.style.span("> ${input.text}", tui.style.Config { fg: .Ansi(2) })])
+    let cursor: tui.screen.Cursor = if state.menu.is_some() { .Hidden } else { .At { x: input.cursor + 2, y: 11 } }
+    tui.screen.styled_frame(tui.screen.Size { width: 60, height: 12 }, lines, cursor)?
+}
+
+priv fn action_style(selected: bool) -> tui.style.Config {
+    if selected { tui.style.Config { fg: .Ansi(7), bg: .Ansi(4), bold: true } } else { tui.style.Config { fg: .Ansi(7) } }
+}

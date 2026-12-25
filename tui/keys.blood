@@ -1,0 +1,91 @@
+namespace tui.keys;
+
+@derive(Eq, std.Show)
+pub enum Key {
+    Text { text: str }, Enter, Backspace, Delete, Left, Right, Up, Down, Home, End, Tab, Escape, Interrupt,
+    Mouse { event: tui.mouse.Event }, Unknown,
+}
+@derive(Eq, std.Show)
+pub enum State { Ready, Esc, Sequence { bytes: Vec<u8> }, Discard, Utf8 { bytes: Vec<u8>, size: u8 } }
+@derive(Eq, std.Show)
+pub struct Feed { pub state: State, pub keys: Vec<Key> }
+
+pub fn empty() -> State { .Ready }
+
+pub fn feed(state: State, bytes: [u8]) -> Feed {
+    let out = Feed { state: state.clone(), keys: [] }
+    for b in bytes { step(mut out.state, b, mut out.keys) }
+    out
+}
+
+pub fn finish(state: State) -> Vec<Key> {
+    match state { .Ready => [], .Esc => [.Escape], _ => [.Unknown] }
+}
+
+priv fn step(mut state: State, b: u8, mut keys: Vec<Key>) {
+    if b == 3 {
+        state = .Ready
+        keys.push(.Interrupt)
+        return
+    }
+    match std.mem.replace(mut state, State.Ready) {
+        .Ready => {
+            if b == 27 { state = .Esc }
+            else if b == 10 || b == 13 { keys.push(.Enter) }
+            else if b == 8 || b == 127 { keys.push(.Backspace) }
+            else if b == 9 { keys.push(.Tab) }
+            else if b >= 32 && b <= 126 { keys.push(.Text(std.text.from_scalar(b.to_u32()))) }
+            else if b >= 194 && b < 224 { state = .Utf8 { bytes: [b], size: 2 } }
+            else if b >= 224 && b < 240 { state = .Utf8 { bytes: [b], size: 3 } }
+            else if b >= 240 && b <= 244 { state = .Utf8 { bytes: [b], size: 4 } }
+            else { keys.push(.Unknown) }
+        },
+        .Esc => {
+            if b == '[' || b == 'O' { state = .Sequence([b]) }
+            else {
+                keys.push(.Escape)
+                step(mut state, b, mut keys)
+            }
+        },
+        .Sequence { bytes } => {
+            if b >= 64 && b <= 126 {
+                bytes.push(b)
+                keys.push(sequence(bytes))
+            } else if b < 32 || b > 63 { keys.push(.Unknown) }
+            else if bytes.len() >= 32 {
+                state = .Discard
+                keys.push(.Unknown)
+            } else {
+                bytes.push(b)
+                state = .Sequence(move bytes)
+            }
+        },
+        .Discard => { if !((b >= 64 && b <= 126) || b < 32) { state = .Discard } },
+        .Utf8 { bytes, size } => {
+            if b >= 128 && b <= 191 {
+                bytes.push(b)
+                if bytes.len() == size.to_u64() {
+                    let key = try { Key.Text(std.text.from_utf8(bytes)?) } catch { std.Malformed { .. } => Key.Unknown }
+                    keys.push(move key)
+                } else { state = .Utf8 { bytes: move bytes, size } }
+            } else {
+                keys.push(.Unknown)
+                step(mut state, b, mut keys)
+            }
+        },
+    }
+}
+
+priv fn sequence(bytes: Vec<u8>) -> Key {
+    if bytes.len() >= 2 && bytes[0] == '[' && bytes[1] == '<' {
+        return try { Key.Mouse(tui.mouse.read(bytes[2..bytes.len()])?) } catch { tui.mouse.InvalidMouse {} => Key.Unknown }
+    }
+    let text = std.text.from_utf8(bytes) ?? ""
+    match text {
+        "[A" | "OA" => .Up, "[B" | "OB" => .Down, "[C" | "OC" => .Right, "[D" | "OD" => .Left,
+        "[H" | "OH" | "[1~" | "[7~" => .Home,
+        "[F" | "OF" | "[4~" | "[8~" => .End,
+        "[3~" => .Delete,
+        _ => .Unknown,
+    }
+}

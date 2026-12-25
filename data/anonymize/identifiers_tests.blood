@@ -1,0 +1,115 @@
+namespace anonymize
+
+priv layer Fixed: std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> {
+        let out: Vec<u8> = []
+        for at in 0..n { out.push(66) }
+        out
+    }
+}
+
+priv layer Broken: std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } { fail std.os.Errno { code: 5 } }
+}
+
+priv layer Stalled: std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> {
+        let out: Vec<u8> = []
+        for at in 0..n { out.push(255) }
+        out
+    }
+}
+
+priv fn without_os_errors(value: std.json.Value) -> std.json.Value needs { std.sys.Random } fails { Error } {
+    try { identifiers(value)? } catch {
+        std.os.Errno { .. } => fail Error.MalformedValue,
+        _ => ?,
+    }
+}
+
+test "masks repeated identifier keys and values without changing the source" {
+    provide { Fixed } {
+        let input = std.json.decode<std.json.Value>(r#"{"id":"11111111-2222-4333-8444-555555555555","owner":{"id":"11111111-2222-4333-8444-555555555555"},"items":[{"instanceId":"instance-7","numeric_id":42},{"instanceId":"instance-7","numeric_id":42}],"by_id":{"11111111-2222-4333-8444-555555555555":"present"},"name":"example-volume"}"#)?
+        let before = std.json.encode(input)
+        let output = identifiers(input)?
+        assert std.json.encode(input) == before
+        assert std.json.encode(output) == r#"{"id":"42424242-4242-4242-8242-424242424242","owner":{"id":"42424242-4242-4242-8242-424242424242"},"items":[{"instanceId":"oooooooo-6","numeric_id":46},{"instanceId":"oooooooo-6","numeric_id":46}],"by_id":{"42424242-4242-4242-8242-424242424242":"present"},"name":"example-volume"}"#
+    }
+}
+
+test "preserves shapes, uppercase UUIDs, fractions, and non-identifiers" {
+    provide { Fixed } {
+        let input = std.json.decode<std.json.Value>(r#"{"uuid":"AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE","checksum":"ABCDEF0123456789","ids":["alpha-1","alpha-1"],"fractional_id":1.5,"boolean_id":true,"empty_id":"","valid":"unchanged","grid":12,"number_id":-1.20e2}"#)?
+        assert std.json.encode(identifiers(input)?) == r#"{"uuid":"42424242-4242-4242-8242-424242424242","checksum":"2222222222222222","ids":["ooooo-6","ooooo-6"],"fractional_id":1.5,"boolean_id":true,"empty_id":"","valid":"unchanged","grid":12,"number_id":-466}"#
+    }
+}
+
+test "recognises identifier field boundaries" {
+    for name in ["id", "IDs", "organization_id", "instance-id", "request.id", "instanceId", "resourceUUID", "membreId"] {
+        assert identifier_name(name)
+    }
+    for name in ["valid", "grid", "openid", "identity", "name", "solidaire"] { assert !identifier_name(name) }
+}
+
+test "masks uncased lowercase letters without treating other numbers as digits" {
+    provide { Fixed } {
+        let input = std.json.decode<std.json.Value>(r#"{"id":"ßᴁⅠǅ¹١","Ⅰid":"secret"}"#)?
+        assert std.json.encode(identifiers(input)?) == r#"{"id":"ooⅠǅ¹6","Ⅰid":"oooooo"}"#
+    }
+}
+
+test "normalises exact integral numbers without rounding" {
+    for example in [("9007199254740993", "9007199254740993"), ("-1.20e2", "-120"), ("1e+3", "1000"), ("0.000", "0"), ("-0", "0"), ("12.00", "12")] {
+        assert integer_text(example.0)? == Option.Some(example.1.clone())
+    }
+    assert integer_text("1.001")? == Option.None
+    assert integer_text("1e-3")? == Option.None
+    assert (try integer_text("01")) == Result.Err(Error.MalformedValue)
+    assert (try integer_text("true")) == Result.Err(Error.MalformedValue)
+    assert (try integer_text("1e10001")) == Result.Err(Error.NumberTooLarge)
+}
+
+test "leaves oversized numbers alone outside identifier fields" {
+    provide { Fixed } {
+        let value = std.json.decode<std.json.Value>(r#"{"measure":1e10001}"#)?
+        assert identifiers(value)? == value
+    }
+}
+
+test "propagates random source failures and bounds rejection sampling" {
+    let value = std.json.decode<std.json.Value>(r#"{"id":"hello"}"#)?
+    provide { Broken } {
+        let failed = try {
+            identifiers(value)?
+            false
+        } catch {
+            std.os.Errno { code } => code == 5,
+            _ => ?,
+        }
+        assert failed
+    }
+    provide { Stalled } { assert (try without_os_errors(value)) == Result.Err(Error.EntropyStalled) }
+}
+
+test "reports collisions and mismatched JSON object buffers" {
+    provide { Fixed } {
+        let colliding = std.json.decode<std.json.Value>(r#"{"aaaaaaaaaaaaaaaa":1,"bbbbbbbbbbbbbbbb":2}"#)?
+        assert (try without_os_errors(colliding)) == Result.Err(Error.KeyCollision)
+        let keys = std.buf.new<str>()
+        keys.push("id")
+        let broken = std.json.Value.Object { keys: move keys, values: std.buf.new<std.json.Value>() }
+        assert (try without_os_errors(broken)) == Result.Err(Error.MalformedValue)
+    }
+}
+
+test "bounds recursion before traversing a deeply constructed value" {
+    provide { Fixed } {
+        let value = std.json.Value.Null
+        for depth in 0..129 {
+            let items = std.buf.new<std.json.Value>()
+            items.push(move value)
+            value = .List { items: move items }
+        }
+        assert (try without_os_errors(value)) == Result.Err(Error.TooDeep)
+    }
+}

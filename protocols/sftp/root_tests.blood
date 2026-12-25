@@ -1,0 +1,99 @@
+namespace sftp
+
+test "confined paths retain opaque bytes and reject traversal and NUL" {
+    assert confined_path(b"//a/./\xff//b/")? == b"a/\xff/b"
+    assert confined_path(b"")? == b"."
+    assert confined_path(b"/")? == b"."
+    for path in [b"../x".to_vec(), b"a/../x".to_vec(), b"/../../x".to_vec()] {
+        assert (try { let _ = confined_path(path)?; false } catch { StatusError { status } => status.code == 3 })
+    }
+    assert (try { let _ = confined_path(b"a\x00b")?; false } catch { StatusError { status } => status.code == 5 })
+}
+
+test "rooted native backend implements metadata strict rename and binary directories" {
+    provide { std.sys.Host, std.os.Libc, NativeFs } {
+        let temp = std.r#test.TempDir.with_prefix("blood-sftp-root")?
+        defer temp.close()?
+        let root = std.path.OsPath.from_str(temp.path())
+        provide { RootBackend(root), LoopChannel } {
+            let client = Client.connect()?
+            let file = client.create(b"/a\xff")?
+            let _ = file.write(mut client, b"abc")?
+            let attrs = client.fstat(file.handle)?
+            assert attrs.owner.is_some()
+            assert attrs.times.is_some()
+            client.fsetstat(file.handle, Attributes { permissions: .Some(384), owner: attrs.owner, times: .Some(Times { atime: 10, mtime: 20 }) })?
+            let attrs = client.fstat(file.handle)?
+            assert attrs.permissions.unwrap_or(0) & 511 == 384
+            assert attrs.times == .Some(Times { atime: 10, mtime: 20 })
+            file.close(mut client)?
+            client.setstat(b"/a\xff", Attributes { permissions: .Some(0) })?
+            client.setstat(b"/a\xff", Attributes { permissions: .Some(384), size: .None })?
+            client.setstat(b"/a\xff", Attributes { size: .Some(1) })?
+            assert client.stat(b"/a\xff")?.size == .Some(1)
+            assert (try { client.setstat(b"/a\xff", Attributes { size: .Some(0), extended: .Some([]) })?; false } catch { StatusError { status } => status.code == 8, _ => ? })
+            assert client.stat(b"/a\xff")?.size == .Some(1)
+            let file = client.create(b"/existing")?
+            let _ = file.write(mut client, b"keep")?
+            file.close(mut client)?
+            assert (try { client.rename(b"/a\xff", b"/existing")?; false } catch { StatusError { status } => status.code == 4, _ => ? })
+            assert client.stat(b"/existing")?.size == .Some(4)
+            client.rename(b"/a\xff", b"/renamed")?
+            client.mkdir(b"/dir\xff", Attributes { permissions: .Some(448) })?
+            client.symlink(b"/dir\xff/link\xff", b"/renamed")?
+            assert client.readlink(b"/dir\xff/link\xff")?[0].filename == b"/renamed"
+            assert client.realpath(b"/dir\xff/link\xff")?[0].filename == b"/renamed"
+            assert client.stat(b"/dir\xff/link\xff")?.size == .Some(1)
+            assert client.lstat(b"/dir\xff/link\xff")?.permissions.unwrap_or(0) & 61440 == 40960
+            let entries = client.read_dir(b"/dir\xff")?
+            assert entries.len() == 1
+            assert entries[0].filename == b"link\xff"
+            client.remove(b"/dir\xff/link\xff")?
+            client.rmdir(b"/dir\xff")?
+            client.posix_rename(b"/renamed", b"/existing")?
+            assert client.stat(b"/existing")?.size == .Some(1)
+            let existing = client.open_file(b"/existing", OPEN_WRITE | OPEN_CREATE, Attributes { size: .Some(0) })?
+            existing.close(mut client)?
+            assert client.stat(b"/existing")?.size == .Some(1)
+            client.symlink(b"/dangling", b"/later")?
+            assert (try { let _ = client.open_file(b"/dangling", OPEN_WRITE | OPEN_CREATE, Attributes { size: .Some(3) })?; false } catch { StatusError { status } => status.code == 8, _ => ? })
+            assert (try { let _ = client.stat(b"/later")?; false } catch { StatusError { status } => status.code == 2, _ => ? })
+            let later = client.create(b"/dangling")?
+            later.close(mut client)?
+            assert client.stat(b"/later")?.size == .Some(0)
+        }
+    }
+}
+
+test "rooted native backend cannot escape via paths absolute symlinks or swapped parents" {
+    provide { std.sys.Host, std.os.Libc, NativeFs } {
+        let temp = std.r#test.TempDir.with_prefix("blood-sftp-jail")?
+        defer temp.close()?
+        let root_path = temp.join("root")?
+        std.sys.Fs.make_dir_all(root_path)?
+        let outside = temp.join("outside")?
+        std.sys.Fs.make_dir_all(outside)?
+        std.sys.write_text(std.path.join(outside, "canary"), "keep")?
+        std.sys.Fs.symlink(outside, std.path.join(root_path, "escape"))?
+        let root = std.path.OsPath.from_str(root_path)
+        provide { RootBackend(root), LoopChannel } {
+            let client = Client.connect()?
+            assert (try { let _ = client.open(b"../outside/canary")?; false } catch { StatusError { status } => status.code == 3, _ => ? })
+            assert (try { let _ = client.open(b"/escape/canary")?; false } catch { StatusError { .. } => true, _ => ? })
+            assert (try { let _ = client.create(b"/escape/new")?; false } catch { StatusError { .. } => true, _ => ? })
+            assert (try { client.remove(b"/escape/canary")?; false } catch { StatusError { .. } => true, _ => ? })
+            assert (try { client.rename(b"/escape/canary", b"/stolen")?; false } catch { StatusError { .. } => true, _ => ? })
+            assert (try { client.mkdir(b"/escape/newdir", Attributes {})?; false } catch { StatusError { .. } => true, _ => ? })
+            client.symlink(b"/relative-escape", b"../outside")?
+            assert (try { let _ = client.open(b"/relative-escape/canary")?; false } catch { StatusError { .. } => true, _ => ? })
+            assert (try { client.rmdir(b"/")?; false } catch { StatusError { status } => status.code == 3, _ => ? })
+            client.mkdir(b"/real", Attributes {})?
+            std.sys.Fs.rename(std.path.join(root_path, "real"), std.path.join(root_path, "old"))?
+            std.sys.Fs.symlink(outside, std.path.join(root_path, "real"))?
+            assert (try { let _ = client.create(b"/real/canary")?; false } catch { StatusError { .. } => true, _ => ? })
+        }
+        assert std.sys.Fs.read_text(std.path.join(outside, "canary"))? == "keep"
+        assert !std.sys.Fs.exists(std.path.join(outside, "new"))?
+        assert !std.sys.Fs.exists(std.path.join(outside, "newdir"))?
+    }
+}

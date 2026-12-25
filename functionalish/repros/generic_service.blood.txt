@@ -1,0 +1,5 @@
+namespace repro;
+
+service Source<T, E> {
+    fn pull() -> Result<Option<T>, E> from {};
+}

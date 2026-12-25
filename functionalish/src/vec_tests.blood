@@ -1,0 +1,127 @@
+namespace functionalish.tests;
+
+test "vec transforms preserve order and original storage" {
+    let xs: Vec<i64> = [1, 2, 3, 2]
+    assert functionalish.vec.mapi(xs) { i, x => i.to_i64() + x } == [1i64, 3, 5, 5]
+    assert functionalish.vec.collect(xs) { x => let ys: Vec<i64> = [x, -x]; ys } == [1i64, -1, 2, -2, 3, -3, 2, -2]
+    assert functionalish.vec.choose(xs) { x => if x % 2 == 0 { Option.Some("$x") } else { .None } } == ["2", "2"]
+    assert functionalish.vec.exclude(xs) { x => x == 2 } == [1i64, 3]
+    assert functionalish.vec.append(xs, [4i64]) == [1i64, 2, 3, 2, 4]
+    let groups: Vec<Vec<i64>> = [xs.clone(), [4i64], []]
+    assert functionalish.vec.concat(groups) == [1i64, 2, 3, 2, 4]
+    assert functionalish.vec.rev(xs) == [2i64, 3, 2, 1]
+    assert functionalish.vec.sort_with(xs) { a, b => a.cmp(b) } == [1i64, 2, 2, 3]
+    assert functionalish.vec.sort_by(xs) { x => -x } == [3i64, 2, 2, 1]
+    assert functionalish.vec.sort_by_descending(xs) { x => -x } == [1i64, 2, 2, 3]
+    assert xs == [1i64, 2, 3, 2]
+}
+
+test "vec bounds empty inputs and short circuit queries" {
+    let xs: Vec<i64> = [1, 2, 3]
+    let empty: Vec<i64> = []
+    assert functionalish.vec.truncate(xs, 0).is_empty()
+    assert functionalish.vec.truncate(xs, 99) == xs
+    assert functionalish.vec.skip(xs, 99).is_empty()
+    assert functionalish.vec.skip(xs, 0) == xs
+    assert functionalish.vec.take_while(xs) { x => x < 3 } == [1i64, 2]
+    assert functionalish.vec.skip_while(xs) { x => x < 2 } == [2i64, 3]
+    assert functionalish.vec.last(empty).is_none()
+    assert functionalish.vec.last(xs) == .Some(3)
+    assert functionalish.vec.count_by(xs) { x => x % 2 == 1 } == 2
+    assert functionalish.vec.find(xs) { x => x > 1 } == .Some(2)
+    assert functionalish.vec.find_back(xs) { x => x < 3 } == .Some(2)
+    assert functionalish.vec.find_index_back(xs) { x => x < 3 } == .Some(1)
+    assert functionalish.vec.find_index_back(empty) { _ => true }.is_none()
+    let seen: u64 = 0
+    assert functionalish.vec.try_pick(xs) { x => seen += 1; if x == 2 { Option.Some("two") } else { .None } } == .Some("two")
+    assert seen == 2
+    assert functionalish.vec.exactly_one(xs).is_none()
+    assert functionalish.vec.exactly_one(empty).is_none()
+    let one: Vec<i64> = [7]
+    assert functionalish.vec.exactly_one(one) == .Some(7)
+    assert functionalish.vec.insert_at(xs, 3, 4)? == [1i64, 2, 3, 4]
+    assert functionalish.vec.remove_at(xs, 1)? == [1i64, 3]
+    assert functionalish.vec.update_at(xs, 0, 7)? == [7i64, 2, 3]
+    assert try { let _ = functionalish.vec.insert_at(xs, 4, 9)?; false } catch { std.NotFound {} => true }
+    assert try { let _ = functionalish.vec.remove_at(empty, 0)?; false } catch { std.NotFound {} => true }
+    assert try { let _ = functionalish.vec.update_at(xs, 3, 9)?; false } catch { std.NotFound {} => true }
+}
+
+test "vec folds scans and stateful mapping" {
+    let xs: Vec<i64> = [1, 2, 3]
+    let empty: Vec<i64> = []
+    assert functionalish.vec.reduce(xs) { a, b => a - b } == .Some(-4)
+    assert functionalish.vec.reduce_back(xs) { a, b => a - b } == .Some(2)
+    assert functionalish.vec.reduce(empty) { a, b => a + b }.is_none()
+    assert functionalish.vec.reduce_back(empty) { a, b => a + b }.is_none()
+    assert functionalish.vec.fold_back(xs, "") { x, acc => "$x$acc" } == "123"
+    assert functionalish.vec.scan(xs, 0i64) { sum, x => sum + x } == [0i64, 1, 3, 6]
+    assert functionalish.vec.scan_back(xs, 0i64) { x, sum => x + sum } == [6i64, 5, 3, 0]
+    assert functionalish.vec.scan(empty, 7i64) { sum, x => sum + x } == [7i64]
+    let (mapped, state) = functionalish.vec.map_fold(xs, 0i64) { sum, x => ("$x", sum + x) }
+    assert mapped == ["1", "2", "3"] && state == 6
+    let indexed: Vec<(u64, i64)> = [(0, 1), (1, 2), (2, 3)]
+    assert functionalish.vec.indexed(xs) == indexed
+    let calls: Vec<(u64, i64)> = []
+    functionalish.vec.iteri(xs) { i, x => calls.push((i, x)) }
+    assert calls == indexed
+}
+
+test "vec grouping deduplication and zip shortest semantics" {
+    let xs: Vec<i64> = [1, 2, 1, 3, 2]
+    let groups = functionalish.vec.group_by(xs) { x => x % 2 }
+    assert groups.get(1)? == [1i64, 1, 3]
+    let counts = functionalish.vec.count_by_key(xs) { x => x % 2 }
+    assert counts.get(1)? == 3 && counts.get(0)? == 2
+    assert functionalish.vec.distinct(xs) == [1i64, 2, 3]
+    assert functionalish.vec.distinct_by(xs) { x => x % 2 } == [1i64, 2]
+    assert functionalish.vec.except(xs, [2i64]) == [1i64, 1, 3]
+    let ys: Vec<str> = ["a", "b"]
+    let zipped: Vec<(i64, str)> = [(1, "a"), (2, "b")]
+    assert functionalish.vec.zip(xs, ys) == zipped
+    assert functionalish.vec.zip_with(xs, ys) { x, y => "$x$y" } == ["1a", "2b"]
+    let zs: Vec<bool> = [true]
+    let three: Vec<(i64, str, bool)> = [(1, "a", true)]
+    assert functionalish.vec.zip3(xs, ys, zs) == three
+    assert functionalish.vec.zip_with3(xs, ys, zs) { x, y, z => "$x$y$z" } == ["1atrue"]
+    let (left, right) = functionalish.vec.unzip(zipped)
+    assert left == [1i64, 2] && right == ys
+    let (yes, no) = functionalish.vec.partition(xs) { x => x % 2 == 0 }
+    assert yes == [2i64, 2] && no == [1i64, 1, 3]
+}
+
+test "vec windows chunks transpose and permutation" {
+    let xs: Vec<i64> = [1, 2, 3, 4, 5]
+    let windows: Vec<Vec<i64>> = [[1i64, 2, 3], [2i64, 3, 4], [3i64, 4, 5]]
+    assert functionalish.vec.windowed(xs, 3) == windows
+    assert functionalish.vec.windowed(xs, 0).is_empty()
+    assert functionalish.vec.windowed(xs, 6).is_empty()
+    let chunks: Vec<Vec<i64>> = [[1i64, 2], [3i64, 4], [5i64]]
+    assert functionalish.vec.chunk_by_size(xs, 2) == chunks
+    assert functionalish.vec.split_into(xs, 3) == chunks
+    assert functionalish.vec.chunk_by_size(xs, 0).is_empty()
+    assert functionalish.vec.split_into(xs, 0).is_empty()
+    assert functionalish.vec.split_into(xs, 99).len() == 5
+    let ragged: Vec<Vec<i64>> = [[1i64, 2, 3], [], [4i64, 5]]
+    let transposed: Vec<Vec<i64>> = [[1i64, 4], [2i64, 5], [3i64]]
+    assert functionalish.vec.transpose(ragged) == transposed
+    assert functionalish.vec.permute(xs) { i => 4 - i }? == [5i64, 4, 3, 2, 1]
+    assert try { let _ = functionalish.vec.permute(xs) { _ => 0u64 }?; false } catch { std.NotFound {} => true }
+    assert try { let _ = functionalish.vec.permute(xs) { _ => 5u64 }?; false } catch { std.NotFound {} => true }
+}
+
+test "vec additional combinations match Go edge behaviour" {
+    let xs: Vec<i64> = [1, 2, 3]
+    let ys: Vec<i64> = [9]
+    assert functionalish.vec.interleave(xs, ys) == [1i64, 9, 2]
+    assert functionalish.vec.intersperse(xs, 0) == [1i64, 0, 2, 0, 3]
+    assert functionalish.vec.step_by(xs, 2) == [1i64, 3]
+    assert functionalish.vec.step_by(xs, std.u64.MAX) == [1i64]
+    let pairs: Vec<(i64, i64)> = [(1, 2), (2, 3)]
+    assert functionalish.vec.pairwise(xs) == pairs
+    assert functionalish.vec.all_pairs(xs, ys).len() == 3
+    assert functionalish.vec.compare_with(xs, ys) { a, b => a.cmp(b) } == .Less
+    assert functionalish.vec.compare_with(xs, xs) { a, b => a.cmp(b) } == .Equal
+    assert functionalish.vec.min_by(xs) { x => -x } == .Some(3)
+    assert functionalish.vec.max_by(xs) { x => -x } == .Some(1)
+}

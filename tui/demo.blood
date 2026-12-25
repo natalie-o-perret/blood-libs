@@ -1,0 +1,121 @@
+/// Pure model of the Roc demo: four visible rows, 100 retained entries and a 60x12 hit area.
+namespace tui.demo;
+
+@derive(Copy, Eq, std.Show)
+pub enum Choice { Edit, Cancel }
+@derive(Copy, Eq, std.Show)
+pub struct Menu { pub row: u64, pub choice: Choice = .Edit }
+@derive(Eq, std.Show)
+pub struct State {
+    pub input: tui.editor.State = tui.editor.State {},
+    pub history: Vec<str> = [],
+    pub done: bool = false,
+    pub scroll: u64 = 0,
+    pub selected: Option<u64> = .None,
+    pub pointer: Option<(u64, u64)> = .None,
+    pub clicks: tui.clicks.State = .Empty,
+    pub menu: Option<Menu> = .None,
+}
+@derive(Eq, std.Show)
+pub struct Window { pub start: u64, pub rows: Vec<str> }
+
+pub fn window(state: State) -> Window {
+    let end = state.history.len() - std.num.min(state.scroll, limit(state))
+    let start = end - std.num.min(end, 4)
+    Window { start, rows: state.history.slice(start, end) }
+}
+
+pub fn update(mut state: State, key: tui.keys.Key, now_ms: u64) {
+    if state.done { return }
+    if key is .Mouse { event } { receive(mut state, event, now_ms); return }
+    state.clicks = .Empty
+    if state.menu is .Some(menu) {
+        match key {
+            .Escape | .Tab => { state.menu = .None; return },
+            .Up | .Left => { state.menu = .Some(Menu { choice: .Edit, ..menu }); return },
+            .Down | .Right => { state.menu = .Some(Menu { choice: .Cancel, ..menu }); return },
+            .Enter => {
+                if menu.choice == .Edit { edit(mut state, menu.row) } else { state.menu = .None }
+                return
+            },
+            _ => {},
+        }
+    }
+    match key {
+        .Interrupt => state.done = true,
+        .Up => navigate(mut state, true),
+        .Down => navigate(mut state, false),
+        .Enter => {
+            if !state.input.text.is_empty() {
+                state.history.push(state.input.text.clone())
+                if state.history.len() > 100 { state.history = state.history.slice(state.history.len() - 100, state.history.len()) }
+            }
+            state.input = tui.editor.empty()
+            state.scroll = 0
+            state.selected = .None
+        },
+        .Tab => { if state.selected is .Some(row) { state.menu = .Some(Menu { row }) } },
+        _ => { state.input = tui.editor.update(state.input, key); state.menu = .None },
+    }
+}
+
+priv fn limit(state: State) -> u64 { state.history.len() - std.num.min(state.history.len(), 4) }
+
+priv fn navigate(mut state: State, up: bool) {
+    let count = state.history.len()
+    if count == 0 { return }
+    let view = window(state)
+    let index = match state.selected {
+        .None => if up { view.start + view.rows.len() - 1 } else { view.start },
+        .Some(at) => {
+            let current = std.num.min(at, count - 1)
+            if up { if current > 0 { current - 1 } else { 0 } } else { std.num.min(current + 1, count - 1) }
+        },
+    }
+    let start = if index < view.start { index } else if index >= view.start + 4 { index - 3 } else { view.start }
+    state.selected = .Some(index)
+    state.scroll = limit(state) - std.num.min(start, limit(state))
+}
+
+priv fn edit(mut state: State, row: u64) {
+    if row < state.history.len() {
+        state.input = tui.editor.update(tui.editor.empty(), tui.keys.Key.Text(state.history[row].clone()))
+        state.menu = .None
+        state.clicks = .Empty
+    }
+}
+
+priv fn hit_row(event: tui.mouse.Event) -> bool { event.y >= 5 && event.y < 9 && event.x > 0 && event.x < 59 }
+
+priv fn receive(mut state: State, event: tui.mouse.Event, now: u64) {
+    let click = tui.clicks.update(state.clicks, event, now, 400)
+    state.pointer = .Some((event.x, event.y))
+    state.clicks = click.state
+    if event.x >= 60 || event.y >= 12 { return }
+    if event.action == .Press && event.button == .Primary {
+        if state.menu is .Some(menu) {
+            if event.y == 10 && event.x < 8 { edit(mut state, menu.row); return }
+            if event.y == 10 && event.x >= 9 && event.x < 19 { state.menu = .None; return }
+        }
+        state.menu = .None
+        if event.y == 11 && event.x >= 2 { place(mut state, event) }
+        else if hit_row(event) {
+            let index = window(state).start + event.y - 5
+            state.selected = if index < state.history.len() { .Some(index) } else { .None }
+            if index < state.history.len() && click.click == .Double { edit(mut state, index) }
+        }
+    } else if event.action == .Press && event.button == .Secondary {
+        let index = window(state).start + if event.y >= 5 { event.y - 5 } else { 0 }
+        if hit_row(event) && index < state.history.len() {
+            state.selected = .Some(index)
+            state.menu = .Some(Menu { row: index })
+        } else { state.menu = .None }
+    } else if event.action == .Press && event.button is .WheelUp | .WheelDown {
+        if event.y >= 2 && event.y < 10 {
+            if event.button == .WheelUp { state.scroll = std.num.min(std.num.min(state.scroll, limit(state)) + 1, limit(state)) }
+            else { state.scroll = if state.scroll > 0 { state.scroll - 1 } else { 0 } }
+        }
+    } else if event.action == .Move && event.button == .Primary && event.y == 11 && event.x >= 2 { place(mut state, event) }
+}
+
+priv fn place(mut state: State, event: tui.mouse.Event) { state.input = tui.editor.click(state.input, 58, event.x - 2) }

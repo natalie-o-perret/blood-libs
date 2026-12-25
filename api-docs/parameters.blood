@@ -1,0 +1,134 @@
+namespace api_docs
+
+priv fn validate_binding(binding: Binding) fails { Error } {
+    if binding.deep_object && (!(binding.location is .Query) || !(binding.shape is .Object { .. } | .Map)) {
+        fail invalid("deepObject requires a query object or map")
+    }
+    if binding.shape is .Map && binding.explode && binding.location is .Query && !binding.deep_object {
+        fail invalid("exploded query maps need deepObject namespacing")
+    }
+    if binding.shape is .Object { fields } {
+        let names = Set.new<str>()
+        for field in fields {
+            if field.name.is_empty() || !names.insert(field.name.clone()) { fail invalid("invalid or duplicate parameter object field") }
+        }
+    }
+}
+
+priv fn decode_wire(raw: str, location: Location) -> str from {} fails { HttpError } {
+    if location is .Header { return raw.clone() }
+    let decoded = ""
+    try {
+        if location is .Path { std.url.decode_segment(raw, mut decoded)? }
+        else { std.url.decode_component(raw, mut decoded)? }
+    } catch { std.Malformed { .. } => fail bad_request("invalid parameter encoding") }
+    decoded
+}
+
+/// Keep values encoded until after delimiter splitting, so `%2C` is data, not a separator.
+priv fn query_raw(query: str) -> Vec<(str, str)> fails { HttpError } {
+    let out: Vec<(str, str)> = []
+    for pair in query.split("&") {
+        if pair.is_empty() { continue }
+        let equal = pair.find("=") ?? pair.len()
+        let key = decode_wire(pair[0..equal].clone(), .Query)?
+        let value = if equal < pair.len() { pair[equal + 1..pair.len()].clone() } else { "" }
+        out.push((move key, move value))
+    }
+    out
+}
+
+priv fn raw_parameter(binding: Binding, req: http.WireRequest, rx: [u8], hit: http.Hit) -> Option<str> fails { HttpError } {
+    match binding.location {
+        .Header => http.request_header(req, rx, binding.name),
+        .Path => {
+            for param in hit.params { if param.name == binding.name { return .Some(param.value.clone()) } }
+            .None
+        },
+        .Query => {
+            for (key, value) in query_raw(hit.query)? { if key == binding.name { return .Some(value.clone()) } }
+            .None
+        },
+    }
+}
+
+priv fn object_entry(binding: Binding, mut fields: Map<str, std.json.Value>, name: str, raw: str) fails { HttpError } {
+    if fields.contains(name) { fail bad_request("duplicate object parameter field") }
+    let kind = binding.kind
+    if binding.shape is .Object { fields: declared } {
+        let found = for field in declared { if field.name == name { kind = field.kind; break true } } else { false }
+        if !found { fail bad_request("unknown object parameter field") }
+    }
+    fields.insert(name.clone(), scalar_value(decode_wire(raw, binding.location)?, kind)?)
+}
+
+priv fn object_parameter(binding: Binding, req: http.WireRequest, rx: [u8], hit: http.Hit) -> Option<std.json.Value> fails { HttpError } {
+    let fields = Map.new<str, std.json.Value>()
+    let present = false
+    if binding.location is .Query && (binding.explode || binding.deep_object) {
+        for (key, raw) in query_raw(hit.query)? {
+            if binding.deep_object {
+                let prefix = "${binding.name}["
+                if key.starts_with(prefix) && key.ends_with("]") {
+                    object_entry(binding, mut fields, key[prefix.len()..key.len() - 1].clone(), raw)?
+                    present = true
+                }
+            } else if binding.shape is .Object { fields: declared } {
+                for field in declared {
+                    if key == field.name { object_entry(binding, mut fields, key, raw)?; present = true; break }
+                }
+            }
+        }
+    } else if raw_parameter(binding, req, rx, hit)? is .Some(raw) {
+        present = true
+        if !raw.is_empty() {
+            let parts = raw.split(",")
+            if binding.explode {
+                for part in parts {
+                    let equal = part.find("=") ?? part.len()
+                    if equal == part.len() { fail bad_request("object parameter needs key=value pairs") }
+                    object_entry(binding, mut fields, decode_wire(part[0..equal].clone(), binding.location)?, part[equal + 1..part.len()].clone())?
+                }
+            } else {
+                if parts.len() % 2 != 0 { fail bad_request("object parameter needs alternating keys and values") }
+                let at: u64 = 0
+                while at < parts.len() {
+                    object_entry(binding, mut fields, decode_wire(parts[at], binding.location)?, parts[at + 1])?
+                    at = at + 2
+                }
+            }
+        }
+    }
+    if !present { return .None }
+    if binding.shape is .Object { fields: declared } {
+        for field in declared { if field.required && !fields.contains(field.name) { fail bad_request("required object parameter field is absent") } }
+    }
+    .Some(json.map(fields))
+}
+
+priv fn parameter_value(binding: Binding, req: http.WireRequest, rx: [u8], hit: http.Hit) -> Option<std.json.Value> fails { HttpError } {
+    if binding.shape is .Object { .. } | .Map { return object_parameter(binding, req, rx, hit)? }
+    if binding.shape is .Array && binding.location is .Query && binding.explode {
+        let items: Vec<std.json.Value> = []
+        let present = false
+        for (key, raw) in query_raw(hit.query)? {
+            if key == binding.name { items.push(scalar_value(decode_wire(raw, .Query)?, binding.kind)?); present = true }
+        }
+        return if present { .Some(json.array(items)) } else { .None }
+    }
+    let .Some(raw) = raw_parameter(binding, req, rx, hit)? else { return .None }
+    match binding.shape {
+        .Array => {
+            let items: Vec<std.json.Value> = []
+            if !raw.is_empty() { for part in raw.split(",") { items.push(scalar_value(decode_wire(part, binding.location)?, binding.kind)?) } }
+            .Some(json.array(items))
+        },
+        .Json => {
+            let decoded = decode_wire(raw, binding.location)?
+            let value = try { std.json.Value.parse(decoded)? } catch { std.json.Bad { .. } => fail bad_request("invalid JSON parameter") }
+            .Some(move value)
+        },
+        .Scalar => .Some(scalar_value(decode_wire(raw, binding.location)?, binding.kind)?),
+        .Object { .. } | .Map => .None,
+    }
+}

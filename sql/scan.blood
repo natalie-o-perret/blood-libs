@@ -1,0 +1,25 @@
+namespace typed_sql.scan
+
+/// Explicit column bindings for a result type, without reflection or generated code.
+pub trait Mapper {
+    /// Initial values for fields not returned by the query.
+    fn empty() -> Self from {}
+
+    /// Bind one named column. Ignore unknown names and decode fields with sql.FromVal.
+    fn bind(mut dest: Self, name: str, value: sql.Val) fails { sql.Error }
+}
+
+/// Scan in result-column order. Missing columns leave existing fields unchanged.
+pub fn scan<T: Mapper>(columns: [str], record: sql.Record, mut dest: T) fails { sql.Error } {
+    if columns.len() != record.vals.len() { fail sql.Error.Decode }
+    for i in 0u64..columns.len() {
+        T.bind(mut dest, columns[i], record.vals[i])?
+    }
+}
+
+/// Construct a fresh mapped value and scan a record into it.
+pub fn decode<T: Mapper>(columns: [str], record: sql.Record) -> T fails { sql.Error } {
+    let dest = T.empty()
+    scan(columns, record, mut dest)?
+    dest
+}

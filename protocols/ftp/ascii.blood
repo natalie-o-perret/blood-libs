@@ -1,0 +1,40 @@
+namespace ftp.ascii
+
+/// Local text uses LF. NVT ASCII uses CRLF for a newline and CR NUL for a literal CR.
+pub fn encode(bytes: [u8], limit: u64) -> Vec<u8> fails { ftp.Error } {
+    let out = std.bytes.Bytes.new()
+    for b in bytes {
+        if b > 127 { fail .Malformed }
+        let count: u64 = if b == 13 || b == 10 { 2 } else { 1 }
+        if out.len() > limit || count > limit - out.len() { fail .Limit }
+        if b == 10 { out.push_str("\r\n") }
+        else if b == 13 { out.push_byte(13); out.push_byte(0) }
+        else { out.push_byte(b) }
+    }
+    out.into_vec()
+}
+
+pub fn decode(bytes: [u8]) -> Vec<u8> fails { ftp.Error } {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < bytes.len() {
+        let b = bytes[at]
+        if b > 127 || b == 10 { fail .Malformed }
+        if b == 13 {
+            if at + 1 == bytes.len() { fail .Malformed }
+            let next = bytes[at + 1]
+            if next != 10 && next != 0 { fail .Malformed }
+            out.push_byte(if next == 10 { 10 } else { 13 })
+            at = at + 2
+        } else { out.push_byte(b); at = at + 1 }
+    }
+    out.into_vec()
+}
+
+test "NVT ASCII preserves literal CR, newlines and bounded output" {
+    assert std.bytes.eq(decode(encode(b"a\nb\rc", 10)?)?, b"a\nb\rc")
+    assert std.bytes.eq(encode(b"a\nb\rc", 10)?, b"a\r\nb\r\x00c")
+    assert (try encode(b"\n", 1)).is_err()
+    assert (try decode(b"a\rb")).is_err()
+    assert (try decode(b"a\n")).is_err()
+}

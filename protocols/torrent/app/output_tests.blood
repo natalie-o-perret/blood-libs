@@ -1,0 +1,151 @@
+namespace torrent.cli
+
+test "torrent output maps ranges across zero length files without replacing existing output" {
+    provide { std.sys.MemFs } {
+        let meta = output_fixture("abcdef", 4)
+        meta.info.files = .Multi([
+            torrent.metainfo.File { path: ["empty"], length: 0 },
+            torrent.metainfo.File { path: ["sub", "a"], length: 2 },
+            torrent.metainfo.File { path: ["b"], length: 4 },
+        ])
+        let output = Output.create(meta, "out")?
+        output.write(1, "bcde")?
+        output.write(0, "a")?
+        output.write(5, "f")?
+        assert !std.sys.Fs.exists("out")?
+        assert std.sys.Fs.read("out.part/sub/a")? == std.bytes.of_str("ab")
+        assert std.sys.Fs.read("out.part/b")? == std.bytes.of_str("cdef")
+        assert std.sys.Fs.read("out.part/empty")?.is_empty()
+        let too_far: Option<()> = try output.write(6, "x")
+        assert too_far.is_none()
+        let exists: Option<Output> = try Output.create(meta, "out")
+        assert exists.is_none()
+        assert std.sys.Fs.read("out.part/b")? == std.bytes.of_str("cdef")
+        output.abort()
+        assert !std.sys.Fs.exists("out.part")?
+        std.sys.Fs.write("out.part", std.bytes.of_str("replacement"))?
+        output.abort()
+        assert std.sys.Fs.read("out.part")? == std.bytes.of_str("replacement")
+        let closed: Option<()> = try output.write(0, "x")
+        assert closed.is_none()
+        let single = output_fixture("x", 1)
+        std.sys.Fs.write("existing", std.bytes.of_str("keep"))?
+        let collision: Option<Output> = try Output.create(single, "existing")
+        assert collision.is_none()
+        assert std.sys.Fs.read("existing")? == std.bytes.of_str("keep")
+    }
+}
+
+test "torrent output rejects traversal and file directory collisions before creating anything" {
+    let bad: Vec<str> = ["", ".", "..", "a/b", "a\\b", "C:drive", "nul", "COM1.txt", "trail.", "trail ", "\u{0}"]
+    for part in bad { assert (try validate_part(part)).is_err() }
+    provide { std.sys.MemFs } {
+        let meta = output_fixture("ab", 2)
+        meta.info.files = .Multi([torrent.metainfo.File { path: ["a"], length: 1 }, torrent.metainfo.File { path: ["a", "b"], length: 1 }])
+        let collision: Option<Output> = try Output.create(meta, "out")
+        assert collision.is_none()
+        assert !std.sys.Fs.exists("out")?
+        meta.info.files = .Multi([torrent.metainfo.File { path: ["..", "escape"], length: 2 }])
+        let traversal: Option<Output> = try Output.create(meta, "out")
+        assert traversal.is_none()
+        assert !std.sys.Fs.exists("out")?
+    }
+}
+
+priv fn output_fixture(data: [u8], piece_length: u64) -> torrent.metainfo.MetaInfo {
+    let pieces = Vec.new<[u8; 20]>()
+    let at = 0u64
+    while at < data.len() {
+        let end = std.num.min(at + piece_length, data.len())
+        pieces.push(std.crypto.sha1(data[at..end]))
+        at = end
+    }
+    torrent.metainfo.MetaInfo {
+        info: torrent.metainfo.Info { name: "fixture", piece_length, pieces: move pieces, files: .Single(data.len()) },
+        info_hash: std.crypto.sha1("local fixture"),
+    }
+}
+
+test "torrent staged publication exposes only complete output and abort never removes it" {
+    provide { std.sys.Host, PublishSys } {
+        let directory = std.r#test.TempDir.with_prefix("torrent-publish-")?
+        defer std.r#test.TempDir.close(move directory)?
+        for multi in [false, true] {
+            let destination = directory.join(if multi { "multi" } else { "single" })?
+            let meta = output_fixture("abcdef", 4)
+            if multi { meta.info.files = .Multi([torrent.metainfo.File { path: ["sub", "a"], length: 2 }, torrent.metainfo.File { path: ["b"], length: 4 }]) }
+            let output = Output.create(meta, destination)?
+            output.write(0, "abcdef")?
+            assert !std.sys.Fs.exists(destination)?
+            assert std.sys.Fs.exists("$destination.part")?
+            output.publish()?
+            output.abort()
+            assert !std.sys.Fs.exists("$destination.part")?
+            if multi {
+                assert std.sys.Fs.read("$destination/sub/a")? == std.bytes.of_str("ab")
+                assert std.sys.Fs.read("$destination/b")? == std.bytes.of_str("cdef")
+            } else { assert std.sys.Fs.read(destination)? == std.bytes.of_str("abcdef") }
+            let closed: Option<()> = try output.write(0, "x")
+            assert closed.is_none()
+        }
+    }
+}
+
+test "torrent publication refuses destinations created after preflight" {
+    provide { std.sys.Host, PublishSys } {
+        let directory = std.r#test.TempDir.with_prefix("torrent-race-")?
+        defer std.r#test.TempDir.close(move directory)?
+        for multi in [false, true] {
+            let destination = directory.join(if multi { "multi" } else { "single" })?
+            let meta = output_fixture("abcdef", 4)
+            if multi { meta.info.files = .Multi([torrent.metainfo.File { path: ["a"], length: 6 }]) }
+            let output = Output.create(meta, destination)?
+            output.write(0, "abcdef")?
+            if multi { std.sys.Fs.create_dir_mode(destination, 448)? }
+            let protected = if multi { "$destination/keep" } else { destination.clone() }
+            std.sys.Fs.write(protected, std.bytes.of_str("keep"))?
+            let refused: Option<()> = try output.publish()
+            assert refused.is_none()
+            output.abort()
+            assert std.sys.Fs.read(protected)? == std.bytes.of_str("keep")
+            assert !std.sys.Fs.exists("$destination.part")?
+        }
+    }
+}
+
+test "torrent staging refuses existing dangling symlinks and never follows staging symlinks" {
+    provide { std.sys.Host } {
+        let directory = std.r#test.TempDir.with_prefix("torrent-links-")?
+        defer std.r#test.TempDir.close(move directory)?
+        let destination = directory.join("out")?
+        let protected = directory.join("keep")?
+        let meta = output_fixture("x", 1)
+        std.sys.Fs.write(protected, std.bytes.of_str("keep"))?
+        std.sys.Fs.symlink("missing", destination)?
+        let final_link: Option<Output> = try Output.create(meta, destination)
+        assert final_link.is_none()
+        assert std.sys.Fs.read_link(destination)? == "missing"
+        std.sys.Fs.remove(destination)?
+        std.sys.Fs.symlink(protected, "$destination.part")?
+        let stage_link: Option<Output> = try Output.create(meta, destination)
+        assert stage_link.is_none()
+        assert std.sys.Fs.read_link("$destination.part")? == protected
+        assert std.sys.Fs.read(protected)? == std.bytes.of_str("keep")
+        assert !std.sys.Fs.exists(destination)?
+    }
+}
+
+test "torrent native publication cannot escape an in memory filesystem provider" {
+    provide { std.sys.MemFs, PublishSys } {
+        let output = Output.create(output_fixture("x", 1), "virtual")?
+        output.write(0, "x")?
+        let refused = try { output.publish()?; false } catch {
+            std.sys.IoError { kind: .Other { code }, .. } => code == std.os.ENOTSUP,
+            error => fail error,
+        }
+        assert refused
+        assert !std.sys.Fs.exists("virtual")?
+        assert std.sys.Fs.read("virtual.part")? == std.bytes.of_str("x")
+        output.abort()
+    }
+}

@@ -1,0 +1,231 @@
+namespace ftp.client
+
+pub struct Client {
+    pub disable_epsv: bool = false,
+    priv stream: ftp.io.Stream,
+    priv buffer: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv address: std.sys.SocketAddr,
+    priv timeout_ms: u64,
+    priv tls_config: Option<tls.ClientConfig> = .None,
+    priv protect_data: bool = false,
+    priv failed: bool = false,
+    priv features: Vec<str> = [],
+}
+
+pub fn connect(address: std.sys.SocketAddr, timeout_ms: u64 = 30000) -> Client
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ftp.Error, std.sys.IoError, tls.Error } {
+    let stream = ftp.io.connect(address, timeout_ms)?
+    let client = Client { stream: move stream, address, timeout_ms }
+    errdefer client.close()
+    let greeting = client.read_reply()?
+    expect(greeting, 220)?
+    client
+}
+
+/// Implicit FTPS. ClientConfig must contain the expected server name and trusted anchors.
+pub fn connect_tls(address: std.sys.SocketAddr, config: tls.ClientConfig, timeout_ms: u64 = 30000) -> Client
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ftp.Error, std.sys.IoError, tls.Error, std.os.Errno } {
+    let stream = ftp.io.connect(address, timeout_ms)?
+    let client = Client { stream: move stream, address, timeout_ms, tls_config: .Some(config.clone()) }
+    errdefer client.close()
+    client.stream.upgrade_client(config, timeout_ms)?
+    expect(client.read_reply()?, 220)?
+    client
+}
+
+pub fn Client.close(move client: Client) needs { std.sys.Net } { client.stream.close() }
+
+pub fn Client.send_command(mut client: Client, name: str, arg: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ftp.Error, std.sys.IoError, tls.Error } {
+    if client.failed { fail .State }
+    let encoded = ftp.Command { name: name.clone(), arg: arg.clone() }.format()?
+    let until = ftp.io.deadline(client.timeout_ms)?
+    errdefer poison(mut client)
+    client.stream.send(std.bytes.of_str(encoded), until)?
+}
+
+pub fn Client.read_reply(mut client: Client) -> ftp.Reply
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ftp.Error, std.sys.IoError, tls.Error } {
+    if client.failed { fail .State }
+    let until = ftp.io.deadline(client.timeout_ms)?
+    errdefer poison(mut client)
+    loop {
+        let parsed: Option<ftp.Read> = try { .Some(ftp.read(client.buffer)?) } catch { ftp.Error.Incomplete => .None, _ => ? }
+        if parsed is .Some(result) {
+            client.buffer.consume(result.consumed)
+            return result.reply.clone()
+        }
+        if client.buffer.len() >= 65536 { fail .TooLarge }
+        let room = 65536 - client.buffer.len()
+        if client.stream.read_some(mut client.buffer, room, until)? == 0 { fail .Closed }
+    }
+}
+
+pub fn Client.execute(mut client: Client, name: str, arg: str) -> ftp.Reply
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ftp.Error, std.sys.IoError, tls.Error } {
+    client.send_command(name, arg)?
+    client.read_reply()?
+}
+
+pub fn Client.login(mut client: Client, user: str, password: str, account: str = "")
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ftp.Error, std.sys.IoError, tls.Error } {
+    let name = if user.is_empty() { "anonymous" } else { user.clone() }
+    let secret = if password.is_empty() { "anonymous@" } else { password.clone() }
+    let first = client.execute("USER", name)?
+    if first.code == 230 { return }
+    if first.code != 331 && first.code != 332 { fail .WrongCode { code: first.code } }
+    let second = client.execute("PASS", secret)?
+    if second.code == 230 { return }
+    if second.code == 332 && !account.is_empty() { expect(client.execute("ACCT", account)?, 230)? }
+    else { fail .WrongCode { code: second.code } }
+}
+
+pub fn Client.feat(mut client: Client) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ftp.Error, std.sys.IoError, tls.Error } {
+    let reply = client.execute("FEAT", "")?
+    if reply.code == 502 { client.features.clear(); return [] }
+    expect(reply, 211)?
+    client.features = reply.lines.clone()
+    reply.lines.clone()
+}
+
+pub fn Client.supports(client: Client, feature: str) -> bool {
+    for line in client.features { if std.text.eq_ignore_ascii_case(line.trim(), feature) { return true } }
+    false
+}
+
+pub fn Client.pwd(mut client: Client) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ftp.Error, std.sys.IoError, tls.Error } {
+    let reply = client.execute("PWD", "")?
+    expect(reply, 257)?
+    quoted_path(reply.text())?
+}
+
+pub fn Client.mkd(mut client: Client, path: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ftp.Error, std.sys.IoError, tls.Error } {
+    let reply = client.execute("MKD", path)?
+    expect(reply, 257)?
+    quoted_path(reply.text())?
+}
+
+pub fn Client.cwd(mut client: Client, path: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ftp.Error, std.sys.IoError, tls.Error } { positive(client.execute("CWD", path)?)? }
+pub fn Client.cdup(mut client: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ftp.Error, std.sys.IoError, tls.Error } { client.cwd("..")? }
+pub fn Client.rmd(mut client: Client, path: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ftp.Error, std.sys.IoError, tls.Error } { positive(client.execute("RMD", path)?)? }
+pub fn Client.dele(mut client: Client, path: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ftp.Error, std.sys.IoError, tls.Error } { positive(client.execute("DELE", path)?)? }
+pub fn Client.noop(mut client: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ftp.Error, std.sys.IoError, tls.Error } { positive(client.execute("NOOP", "")?)? }
+pub fn Client.representation(mut client: Client, value: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ftp.Error, std.sys.IoError, tls.Error } { positive(client.execute("TYPE", value)?)? }
+pub fn Client.rest(mut client: Client, offset: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ftp.Error, std.sys.IoError, tls.Error } { expect(client.execute("REST", "${offset}")?, 350)? }
+pub fn Client.opts(mut client: Client, feature: str, value: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ftp.Error, std.sys.IoError, tls.Error } { positive(client.execute("OPTS", "${feature} ${value}")?)? }
+
+pub fn Client.rename(mut client: Client, from: str, to: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ftp.Error, std.sys.IoError, tls.Error } {
+    let _checked = ftp.Command { name: "RNTO", arg: to.clone() }.format()?
+    expect(client.execute("RNFR", from)?, 350)?
+    positive(client.execute("RNTO", to)?)?
+}
+
+pub fn Client.size(mut client: Client, path: str) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ftp.Error, std.sys.IoError, tls.Error } {
+    let reply = client.execute("SIZE", path)?
+    expect(reply, 213)?
+    try { std.num.parse_u64(reply.text().trim())? } catch { std.Malformed { .. } | std.Overflow { .. } => fail .Malformed }
+}
+pub fn Client.mdtm(mut client: Client, path: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ftp.Error, std.sys.IoError, tls.Error } {
+    let reply = client.execute("MDTM", path)?
+    expect(reply, 213)?
+    reply.text().trim()
+}
+
+pub fn Client.pasv(mut client: Client) -> ftp.passive.Address needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ftp.Error, std.sys.IoError, tls.Error } { ftp.passive.parse_pasv(client.execute("PASV", "")?)? }
+pub fn Client.epsv(mut client: Client) -> u16 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ftp.Error, std.sys.IoError, tls.Error } {
+    if client.disable_epsv { return client.pasv()?.port }
+    let reply = client.execute("EPSV", "")?
+    if reply.code == 500 || reply.code == 502 { return client.pasv()?.port }
+    ftp.passive.parse_epsv(reply)?
+}
+pub fn Client.port(mut client: Client, host: str, port: u16) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ftp.Error, std.sys.IoError, tls.Error } { positive(client.execute("PORT", ftp.passive.format_port(host, port)?)?)? }
+pub fn Client.eprt(mut client: Client, host: str, port: u16) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ftp.Error, std.sys.IoError, tls.Error } { positive(client.execute("EPRT", ftp.passive.format_eprt(host, port)?)?)? }
+
+pub fn Client.auth_tls(mut client: Client, config: tls.ClientConfig)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ftp.Error, std.sys.IoError, tls.Error, std.os.Errno } {
+    if client.stream.is_secure() || !client.buffer.is_empty() { fail .State }
+    expect(client.execute("AUTH", "TLS")?, 234)?
+    errdefer poison(mut client)
+    if !client.buffer.is_empty() { fail .State }
+    client.stream.upgrade_client(config, client.timeout_ms)?
+    client.tls_config = .Some(config.clone())
+}
+
+pub fn Client.protect(mut client: Client, private: bool = true)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ftp.Error, std.sys.IoError, tls.Error } {
+    if !client.stream.is_secure() { fail .State }
+    expect(client.execute("PBSZ", "0")?, 200)?
+    expect(client.execute("PROT", if private { "P" } else { "C" })?, 200)?
+    client.protect_data = private
+}
+
+pub fn Client.retr(mut client: Client, path: str, max_bytes: u64) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ftp.Error, std.sys.IoError, tls.Error, std.os.Errno } { client.download("RETR", path, max_bytes)? }
+pub fn Client.list(mut client: Client, path: str, max_bytes: u64) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ftp.Error, std.sys.IoError, tls.Error, std.os.Errno } { client.download("LIST", path, max_bytes)? }
+
+pub fn Client.stor(mut client: Client, path: str, body: [u8])
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ftp.Error, std.sys.IoError, tls.Error, std.os.Errno } {
+    let data = client.open_data("STOR", path)?
+    defer data.close()
+    errdefer poison(mut client)
+    let until = ftp.io.deadline(client.timeout_ms)?
+    data.send(body, until)?
+    data.finish(until)?
+    completion(client.read_reply()?)?
+}
+
+priv fn Client.download(mut client: Client, name: str, path: str, max_bytes: u64) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ftp.Error, std.sys.IoError, tls.Error, std.os.Errno } {
+    let data = client.open_data(name, path)?
+    defer data.close()
+    errdefer poison(mut client)
+    let until = ftp.io.deadline(client.timeout_ms)?
+    let out = std.bytes.Bytes.new()
+    loop {
+        let n = data.read_some(mut out, 16384, until)?
+        if out.len() > max_bytes { fail .Limit }
+        if n == 0 { break }
+    }
+    data.finish(until)?
+    completion(client.read_reply()?)?
+    out.into_vec()
+}
+
+priv fn Client.open_data(mut client: Client, name: str, path: str) -> ftp.io.Stream
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ftp.Error, std.sys.IoError, tls.Error, std.os.Errno } {
+    let _checked = ftp.Command { name: name.clone(), arg: path.clone() }.format()?
+    let port = client.epsv()?
+    // PASV's advertised host is not trusted. Both modes use the control peer to prevent FTP bounce.
+    let data = ftp.io.connect(client.address.with_port(port), client.timeout_ms)?
+    errdefer data.close()
+    let reply = client.execute(name, path)?
+    if reply.code != 125 && reply.code != 150 { fail .WrongCode { code: reply.code } }
+    errdefer poison(mut client)
+    if client.protect_data {
+        if client.tls_config is .Some(config) { data.upgrade_client(config, client.timeout_ms)? }
+        else { fail .State }
+    }
+    data
+}
+
+pub fn quoted_path(text: str) -> str fails { ftp.Error } {
+    let raw = text.trim()
+    if !raw.starts_with("\"") { fail .Malformed }
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 1
+    while at < raw.len() {
+        let b = raw.byte(at)
+        if b == 34 {
+            if at + 1 < raw.len() && raw.byte(at + 1) == 34 { out.push_byte(34); at = at + 2 }
+            else { return out.to_str() ?? "" }
+        } else { out.push_byte(b); at = at + 1 }
+    }
+    fail .Malformed
+}
+
+priv fn poison(mut client: Client) { client.failed = true }
+priv fn expect(reply: ftp.Reply, code: u16) fails { ftp.Error } { if reply.code != code { fail .WrongCode { code: reply.code } } }
+priv fn positive(reply: ftp.Reply) fails { ftp.Error } { if reply.code < 200 || reply.code >= 300 { fail .WrongCode { code: reply.code } } }
+priv fn completion(reply: ftp.Reply) fails { ftp.Error } { if reply.code != 226 && reply.code != 250 { fail .WrongCode { code: reply.code } } }

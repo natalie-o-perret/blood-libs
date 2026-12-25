@@ -1,0 +1,66 @@
+namespace torrent
+
+test "torrent tracker percent encoding and query replacement preserve raw identity bytes" {
+    let hash = [0u8; 20]
+    hash[0] = 0x12
+    hash[1] = 0xAB
+    hash[2] = 32
+    hash[3] = 126
+    assert torrent.tracker.percent([0x12u8, 0xAB, 32, 126, 122]) == "%12%AB%20~z"
+    let request = torrent.tracker.AnnounceRequest { info_hash: hash, peer_id: [97u8; 20], port: 6881, left: 100, event: .Started, numwant: 30 }
+    let url = torrent.tracker.announce_url("http://127.0.0.1/a?passkey=x&%69nfo_hash=old&left=9#fragment", request)?
+    assert url.starts_with("http://127.0.0.1/a?passkey=x&info_hash=%12%AB%20~")
+    assert !url.contains("old") && !url.contains("fragment")
+    assert url.ends_with("&compact=1&event=started&numwant=30")
+    assert (try torrent.tracker.announce_url("udp://127.0.0.1/a", request)).is_err()
+}
+
+test "torrent tracker compact dictionary failures bounds and peer cap" {
+    let compact: torrent.bencode.Value = .Bytes([10, 0, 0, 1, 0x1A, 0xE1, 192, 168, 1, 2, 0, 80])
+    let reply = torrent.tracker.read(torrent.bencode.encode(torrent.fixture.dict(["interval", "peers", "tracker id"], [.Integer(1800), move compact, torrent.bencode.text("t1")]))?)?
+    assert reply.interval == 1800 && reply.tracker_id == "t1"
+    assert reply.peers == [torrent.tracker.Peer { host: "10.0.0.1", port: 6881 }, torrent.tracker.Peer { host: "192.168.1.2", port: 80 }]
+    let peers: torrent.bencode.Value = .List([
+        torrent.fixture.dict(["ip", "port"], [torrent.bencode.text("::1"), .Integer(6881)]),
+        torrent.fixture.dict(["ip", "port"], [torrent.bencode.text("x"), .Integer(70000)]),
+    ])
+    let parsed = torrent.tracker.read(torrent.bencode.encode(torrent.fixture.dict(["peers"], [move peers]))?)?
+    assert parsed.peers.len() == 1 && parsed.peers[0].address() == "[::1]:6881"
+    assert (try torrent.tracker.read("d14:failure reason7:deniede")).is_err()
+    assert (try torrent.tracker.read("d5:peers3:abce")).is_err()
+    assert (try torrent.tracker.read("le")).is_err()
+    let capped = torrent.tracker.read(torrent.bencode.encode(torrent.fixture.dict(["peers"], [.Bytes(Vec.zeroed_u8(360))]))?)?
+    assert capped.peers.is_empty()
+    let bytes = Vec.zeroed_u8(360)
+    for i in 0..60 { bytes[i * 6 + 5] = 1 }
+    assert torrent.tracker.read(torrent.bencode.encode(torrent.fixture.dict(["peers"], [.Bytes(move bytes)]))?)?.peers.len() == 50
+}
+
+test "torrent tracker client checks status before decoding" {
+    let config = http.ClientStubConfig { default_reply: .Some(.Ok { status: 503, body: std.bytes.of_str("<html>busy</html>") }) }
+    provide { http.Client.Stub(move config), std.sys.Clock.Fixed } {
+        let result = try { torrent.tracker.announce("http://127.0.0.1/announce", torrent.tracker.AnnounceRequest { info_hash: [0u8; 20], peer_id: [0u8; 20], port: 6881, left: 0 })?; false } catch {
+            torrent.Error.HttpStatus { status: 503 } => true,
+            error => fail error,
+        }
+        assert result
+        assert http.ClientStubCtrl.request_count() == 1
+        assert http.ClientStubCtrl.requests()[0].max_response_bytes == torrent.tracker.MAX_RESPONSE_SIZE
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "torrent tracker follows HTTP redirects with a shared deadline" {
+    let headers = http.ClientHeaders.new()
+    headers.set("Location", "/final")?
+    let config = http.ClientStubConfig { routes: [
+        http.StubRoute { matcher: .Exact("/announce"), reply: .Ok { status: 302, headers: move headers } },
+        http.StubRoute { matcher: .Exact("/final"), reply: .Ok { status: 200, body: std.bytes.of_str("de") } },
+    ] }
+    provide { http.Client.Stub(move config), std.sys.Clock.Fixed } {
+        let reply = torrent.tracker.announce("http://127.0.0.1/announce", torrent.tracker.AnnounceRequest { info_hash: [0u8; 20], peer_id: [0u8; 20], port: 6881, left: 0 })?
+        assert reply.peers.is_empty()
+        assert http.ClientStubCtrl.request_count() == 2
+        assert http.ClientStubCtrl.requests()[1].url == "http://127.0.0.1/final"
+    }
+}

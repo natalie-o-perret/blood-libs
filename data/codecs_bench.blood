@@ -1,0 +1,110 @@
+namespace data.bench
+
+// Observe every output byte behind a non-inlined, opaque sink.
+@inline(never)
+priv fn bench_bytes_equal(actual: [u8], expected: [u8]) -> bool {
+    std.bytes.eq(actual, expected).black_box()
+}
+
+priv fn bench_json_input(count: u64) -> Vec<u8> {
+    let item = r#"{"id":12345,"name":"item \"quoted\"","tags":["a","b"],"nested":{"x":1.5,"ok":true,"empty":{}}}"#
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_byte('[')
+    for at in 0..count {
+        if at > 0 { bytes.push_byte(',') }
+        bytes.push_str(item)
+    }
+    bytes.push_byte(']')
+    bytes.into_vec()
+}
+
+priv fn bench_binary_input(count: u64) -> Vec<u8> {
+    let bytes = Vec.zeroed_u8(count)
+    for at in 0..count { bytes[at] = ((at * 31 + 7) % 256).to_u8() }
+    bytes
+}
+
+pub fn bench_base64_encode(mut b: std.perf.Bencher) -> u64 {
+    let fixture = bench_binary_input(8000000u64.black_box())
+    let expected = data.base64.encode(fixture)
+    assert expected.len() == 10666668
+    b.set_bytes_per_iter(fixture.len())
+    let checksum = 0u64
+    while b.step() {
+        let length = fixture.len().black_box()
+        let encoded = data.base64.encode(fixture.view_range(0, length))
+        assert bench_bytes_equal(encoded, expected)
+        checksum = checksum.wrapping_add(encoded.len().black_box())
+    }
+    checksum
+}
+
+pub fn bench_base64_decode(mut b: std.perf.Bencher) -> u64 {
+    let fixture = bench_binary_input(8000000u64.black_box())
+    let encoded = data.base64.encode(fixture)
+    assert encoded.len() == 10666668
+    assert (try data.base64.decode(encoded)).is_ok()
+    b.set_bytes_per_iter(fixture.len())
+    let checksum = 0u64
+    while b.step() {
+        let length = encoded.len().black_box()
+        let decoded: Vec<u8> = try { data.base64.decode(encoded[0..length])? } catch { _ => {
+            assert false
+            []
+        } }
+        assert bench_bytes_equal(decoded, fixture)
+        checksum = checksum.wrapping_add(decoded.len().black_box())
+    }
+    checksum
+}
+
+pub fn bench_json_reindent(mut b: std.perf.Bencher) -> u64 {
+    let input = bench_json_input(140000u64.black_box())
+    assert input.len() == 13300001
+    assert (try data.json.check(input)).is_ok()
+    let expected = data.json_prettifier.reindent(input, .Spaces(2))
+    assert expected.len() == 24220002
+    b.set_bytes_per_iter(input.len())
+    let checksum = 0u64
+    while b.step() {
+        let length = input.len().black_box()
+        let formatted = data.json_prettifier.reindent(input.view_range(0, length), .Spaces(2))
+        assert bench_bytes_equal(formatted, expected)
+        checksum = checksum.wrapping_add(formatted.len().black_box())
+    }
+    checksum
+}
+
+pub fn bench_json_check(mut b: std.perf.Bencher) -> u64 {
+    let input = bench_json_input(140000u64.black_box())
+    assert input.len() == 13300001
+    assert (try data.json.check(input)).is_ok()
+    b.set_bytes_per_iter(input.len())
+    let checksum = 0u64
+    while b.step() {
+        let length = input.len().black_box()
+        assert (try data.json.check(input.view_range(0, length))).is_ok().black_box()
+        checksum = checksum.wrapping_add(input.len().black_box())
+    }
+    checksum
+}
+
+test "codec benchmark fixtures and content sink keep exact bytes" {
+    let fixture = bench_binary_input(8000000u64.black_box())
+    assert fixture.len() == 8000000
+    assert fixture[0] == 7 && fixture[1] == 38 && fixture[255] == 232 && fixture[256] == 7
+    let encoded = data.base64.encode(fixture)
+    assert encoded.len() == 10666668 && encoded.ends_with("=") && !encoded.ends_with("==")
+    assert bench_bytes_equal(data.base64.decode(encoded)?, fixture)
+    assert bench_bytes_equal("abc", "abc")
+    assert !bench_bytes_equal("abc", "abd")
+    let input = bench_json_input(140000u64.black_box())
+    assert input.len() == 13300001
+    data.json.check(input)?
+    let formatted = data.json_prettifier.reindent(input, .Spaces(2))
+    assert formatted.len() == 24220002
+    data.json.check(formatted)?
+    let small = bench_json_input(1)
+    assert bench_bytes_equal(small, r#"[{"id":12345,"name":"item \"quoted\"","tags":["a","b"],"nested":{"x":1.5,"ok":true,"empty":{}}}]"#)
+    assert bench_bytes_equal(data.json_prettifier.reindent(small, .Spaces(2)), "[\n  {\n    \"id\": 12345,\n    \"name\": \"item \\\"quoted\\\"\",\n    \"tags\": [\n      \"a\",\n      \"b\"\n    ],\n    \"nested\": {\n      \"x\": 1.5,\n      \"ok\": true,\n      \"empty\": {}\n    }\n  }\n]")
+}

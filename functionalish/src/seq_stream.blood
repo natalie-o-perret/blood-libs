@@ -1,0 +1,225 @@
+namespace functionalish.seq;
+
+pub trait Projection<T, K> { fn project(mut s: Self, x: T) -> K from {}; }
+pub trait Folder<S, T> { fn step(mut s: Self, state: S, x: T) -> S from {}; }
+
+pub struct DistinctBy<I, F, K> { priv source: I, priv projection: F, priv seen: Set<K> }
+pub fn distinct_by<T, K: std.Eq + std.Hash, I: std.Iter<T>, F: Projection<T, K>>(move source: I, move projection: F) -> DistinctBy<I, F, K> {
+    DistinctBy { source: move source, projection: move projection, seen: Set.new() }
+}
+impl<T, K: std.Eq + std.Hash, I: std.Iter<T>, F: Projection<T, K>> std.Iter<T> for DistinctBy<I, F, K> {
+    fn next(mut s: Self) -> Option<T> {
+        loop {
+            match std.Iter.next(mut s.source) {
+                .None => return .None,
+                .Some(x) => if s.seen.insert(Projection.project(mut s.projection, x)) { return .Some(move x) },
+            }
+        }
+    }
+}
+pub struct Distinct<I, T> { priv source: I, priv seen: Set<T> }
+pub fn distinct<T: std.Clone + std.Storable + std.Eq + std.Hash, I: std.Iter<T>>(move source: I) -> Distinct<I, T> {
+    Distinct { source: move source, seen: Set.new() }
+}
+impl<T: std.Clone + std.Storable + std.Eq + std.Hash, I: std.Iter<T>> std.Iter<T> for Distinct<I, T> {
+    fn next(mut s: Self) -> Option<T> {
+        loop {
+            match std.Iter.next(mut s.source) {
+                .None => return .None,
+                .Some(x) => if s.seen.insert(x.clone()) { return .Some(move x) },
+            }
+        }
+    }
+}
+
+pub struct Excepted<I, J, T> { priv source: I, priv exclusion: J, priv seen: Set<T>, priv ready: bool = false }
+pub fn except<T: std.Eq + std.Hash, I: std.Iter<T>, J: std.Iter<T>>(move source: I, move exclusion: J) -> Excepted<I, J, T> {
+    Excepted { source: move source, exclusion: move exclusion, seen: Set.new() }
+}
+impl<T: std.Eq + std.Hash, I: std.Iter<T>, J: std.Iter<T>> std.Iter<T> for Excepted<I, J, T> {
+    fn next(mut s: Self) -> Option<T> {
+        if !s.ready {
+            loop { match std.Iter.next(mut s.exclusion) { .Some(x) => { let _ = s.seen.insert(move x) }, .None => break } }
+            s.ready = true
+        }
+        loop {
+            match std.Iter.next(mut s.source) { .None => return .None, .Some(x) => if !s.seen.contains(x) { return .Some(move x) } }
+        }
+    }
+}
+
+pub struct Pairwise<I, T> { priv source: I, priv previous: Option<T> = .None, priv started: bool = false, priv done: bool = false }
+pub fn pairwise<T, I: std.Iter<T>>(move source: I) -> Pairwise<I, T> { Pairwise { source: move source } }
+impl<T: std.Clone + std.Storable, I: std.Iter<T>> std.Iter<(T, T)> for Pairwise<I, T> {
+    fn next(mut s: Self) -> Option<(T, T)> {
+        if s.done { return .None }
+        if !s.started { s.previous = std.Iter.next(mut s.source); s.started = true }
+        if s.previous.is_none() { s.done = true; return .None }
+        match std.Iter.next(mut s.source) {
+            .None => { s.done = true; .None },
+            .Some(current) => match Option.take(mut s.previous) {
+                .None => { assert false; .None },
+                .Some(previous) => { s.previous = .Some(current.clone()); .Some((move previous, move current)) },
+            },
+        }
+    }
+}
+
+pub struct Windowed<I, T> { priv source: I, priv items: Vec<T> = [], priv size: u64, priv started: bool = false, priv done: bool = false }
+pub fn windowed<T, I: std.Iter<T>>(move source: I, size: u64) -> Windowed<I, T> { Windowed { source: move source, size } }
+impl<T: std.Clone + std.Storable, I: std.Iter<T>> std.Iter<Vec<T>> for Windowed<I, T> {
+    fn next(mut s: Self) -> Option<Vec<T>> {
+        if s.done || s.size == 0 { return .None }
+        if s.started { s.items.drop_front(1) }
+        while s.items.len() < s.size {
+            match std.Iter.next(mut s.source) { .Some(x) => s.items.push(move x), .None => { s.done = true; return .None } }
+        }
+        s.started = true
+        let output: Option<Vec<T>> = .Some(s.items.clone())
+        Option.take(mut output)
+    }
+}
+
+pub struct Chunked<I> { priv source: I, priv size: u64, priv done: bool = false }
+pub fn chunk_by_size<T, I: std.Iter<T>>(move source: I, size: u64) -> Chunked<I> { Chunked { source: move source, size } }
+impl<T, I: std.Iter<T>> std.Iter<Vec<T>> for Chunked<I> {
+    fn next(mut s: Self) -> Option<Vec<T>> {
+        if s.done || s.size == 0 { return .None }
+        let chunk: Vec<T> = []
+        while chunk.len() < s.size {
+            match std.Iter.next(mut s.source) { .Some(x) => chunk.push(move x), .None => { s.done = true; break } }
+        }
+        if chunk.is_empty() { .None } else { .Some(move chunk) }
+    }
+}
+
+pub struct Interleaved<I, J> { priv left: I, priv right: J, priv left_turn: bool = true, priv done: bool = false }
+pub fn interleave<T, I: std.Iter<T>, J: std.Iter<T>>(move left: I, move right: J) -> Interleaved<I, J> {
+    Interleaved { left: move left, right: move right }
+}
+impl<T, I: std.Iter<T>, J: std.Iter<T>> std.Iter<T> for Interleaved<I, J> {
+    fn next(mut s: Self) -> Option<T> {
+        if s.done { return .None }
+        let value = if s.left_turn { std.Iter.next(mut s.left) } else { std.Iter.next(mut s.right) }
+        s.left_turn = !s.left_turn
+        if value.is_none() { s.done = true }
+        value
+    }
+}
+
+pub struct Interspersed<I, T> { priv source: I, priv separator: T, priv pending: Option<T> = .None, priv started: bool = false, priv done: bool = false }
+pub fn intersperse<T, I: std.Iter<T>>(move source: I, move separator: T) -> Interspersed<I, T> {
+    Interspersed { source: move source, separator: move separator }
+}
+impl<T: std.Clone + std.Storable, I: std.Iter<T>> std.Iter<T> for Interspersed<I, T> {
+    fn next(mut s: Self) -> Option<T> {
+        if s.done { return .None }
+        if s.pending.is_some() { return Option.take(mut s.pending) }
+        match std.Iter.next(mut s.source) {
+            .None => { s.done = true; .None },
+            .Some(x) => {
+                if !s.started { s.started = true; return .Some(move x) }
+                s.pending = .Some(move x)
+                let separator: Option<T> = .Some(s.separator.clone())
+                Option.take(mut separator)
+            },
+        }
+    }
+}
+
+@derive(Copy)
+enum Edit { Insert, Remove, Update }
+pub struct Edited<I, T> { priv source: I, priv value: Option<T>, priv at: u64, priv index: u64 = 0, priv edit: Edit, priv done: bool = false }
+pub fn insert_at<T, I: std.Iter<T>>(move source: I, at: u64, move value: T) -> Edited<I, T> {
+    Edited { source: move source, value: .Some(move value), at, edit: .Insert }
+}
+pub fn remove_at<T, I: std.Iter<T>>(move source: I, at: u64) -> Edited<I, T> {
+    Edited { source: move source, value: .None, at, edit: .Remove }
+}
+pub fn update_at<T, I: std.Iter<T>>(move source: I, at: u64, move value: T) -> Edited<I, T> {
+    Edited { source: move source, value: .Some(move value), at, edit: .Update }
+}
+impl<T: std.Storable, I: std.Iter<T>> std.Iter<T> for Edited<I, T> {
+    fn next(mut s: Self) -> Option<T> {
+        if s.done { return .None }
+        if s.edit is .Insert && s.index == s.at && s.value.is_some() { return Option.take(mut s.value) }
+        loop {
+            match std.Iter.next(mut s.source) {
+                .None => { s.done = true; return .None },
+                .Some(x) => {
+                    let at = s.index
+                    s.index += 1
+                    if at == s.at {
+                        if s.edit is .Remove { continue }
+                        if s.edit is .Update { return Option.take(mut s.value) }
+                    }
+                    return .Some(move x)
+                },
+            }
+        }
+    }
+}
+
+pub struct Scanned<I, F, S, T> { priv source: I, priv folder: F, priv state: Option<S>, priv first: bool = true, priv marker: Option<T> = .None }
+pub fn scan<T, S, I: std.Iter<T>, F: Folder<S, T>>(move source: I, move initial: S, move folder: F) -> Scanned<I, F, S, T> {
+    Scanned { source: move source, folder: move folder, state: .Some(move initial) }
+}
+impl<T, S: std.Clone + std.Storable, I: std.Iter<T>, F: Folder<S, T>> std.Iter<S> for Scanned<I, F, S, T> {
+    fn next(mut s: Self) -> Option<S> {
+        if s.first {
+            s.first = false
+            match Option.take(mut s.state) {
+                .Some(state) => { s.state = .Some(state.clone()); return .Some(move state) },
+                .None => { assert false; return .None },
+            }
+        }
+        match std.Iter.next(mut s.source) {
+            .None => .None,
+            .Some(x) => match Option.take(mut s.state) {
+                .None => { assert false; .None },
+                .Some(state) => {
+                    let next = Folder.step(mut s.folder, state, x)
+                    s.state = .Some(next.clone())
+                    .Some(move next)
+                },
+            },
+        }
+    }
+}
+
+pub struct Concatenated<I, J> { priv source: I, priv active: Option<J> = .None }
+pub fn concat<T, J: std.Iter<T>, I: std.Iter<J>>(move source: I) -> Concatenated<I, J> { Concatenated { source: move source } }
+impl<T, J: std.Iter<T> + std.Storable, I: std.Iter<J>> std.Iter<T> for Concatenated<I, J> {
+    fn next(mut s: Self) -> Option<T> {
+        loop {
+            if Option.take(mut s.active) is .Some(active) {
+                if std.Iter.next(mut active) is .Some(x) { s.active = .Some(move active); return .Some(move x) }
+            }
+            match std.Iter.next(mut s.source) { .None => return .None, .Some(inner) => s.active = .Some(move inner) }
+        }
+    }
+}
+
+pub struct Repeated<T> { priv value: T, priv remaining: u64 }
+pub fn replicate<T>(move value: T, count: u64) -> Repeated<T> { Repeated { value: move value, remaining: count } }
+impl<T: std.Clone + std.Storable> std.Iter<T> for Repeated<T> {
+    fn next(mut s: Self) -> Option<T> {
+        if s.remaining == 0 { return .None }
+        s.remaining -= 1
+        let value: Option<T> = .Some(s.value.clone())
+        Option.take(mut value)
+    }
+}
+
+pub struct Cycled<I> { priv seed: I, priv active: I, priv done: bool = false }
+pub fn cycle_iter<T, I: std.Iter<T> + std.Clone>(move source: I) -> Cycled<I> { Cycled { active: source.clone(), seed: move source } }
+impl<T, I: std.Iter<T> + std.Clone> std.Iter<T> for Cycled<I> {
+    fn next(mut s: Self) -> Option<T> {
+        if s.done { return .None }
+        if std.Iter.next(mut s.active) is .Some(x) { return .Some(move x) }
+        s.active = s.seed.clone()
+        let result = std.Iter.next(mut s.active)
+        if result.is_none() { s.done = true }
+        result
+    }
+}

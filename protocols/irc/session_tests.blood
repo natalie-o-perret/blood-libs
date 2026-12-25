@@ -1,0 +1,134 @@
+namespace irc.tests
+
+test "client registration ping nickname tracking and error closure" {
+    provide { std.sys.Host } {
+        let out = irc.client.start(irc.client.Config { nick: "nick", user: "user", real_name: "Real Name" })?
+        assert out.send.len() == 2
+        assert out.send[0] == "NICK nick" && out.send[1] == "USER user 0 * :Real Name"
+        assert irc.client.receive(out.state, "PING :hello world")?.send[0] == "PONG :hello world"
+        let state = irc.client.receive(out.state, ":server 001 accepted :Welcome")?.state
+        assert state.phase == .Ready && state.nick == "accepted"
+        assert irc.client.receive(state, ":ACCEPTED!u@h NICK next")?.state.nick == "next"
+        assert irc.client.receive(state, ":other!u@h NICK next")?.state.nick == "accepted"
+        assert irc.client.receive(state, "ERROR :Closing")?.state.phase == .Closed
+        assert (try irc.client.send(out.state, "JOIN", ["#roc"])).is_err()
+        let invalid: Option<irc.client.Output> = try irc.client.receive(out.state, "PING")
+        assert invalid.is_none()
+    }
+}
+
+test "client CAP multiline PLAIN authentication and dynamic caps" {
+    provide { std.sys.Host } {
+        let started = irc.client.start(irc.client.Config { nick: "nick", user: "user", real_name: "Name", secure: true,
+            capabilities: ["multi-prefix"], sasl: .Some(.Plain { user: "user", password: "pencil" }) })?
+        assert started.send[0] == "CAP LS 302"
+        let more = irc.client.receive(started.state, ":s CAP nick LS * :multi-prefix")?
+        assert more.send.is_empty()
+        let ls = irc.client.receive(more.state, ":s CAP nick LS :sasl=PLAIN,SCRAM-SHA-256")?
+        assert ls.send[0] == "CAP REQ :multi-prefix sasl"
+        let ack = irc.client.receive(ls.state, ":s CAP nick ACK :multi-prefix sasl")?
+        assert ack.send[0] == "AUTHENTICATE PLAIN"
+        let auth = irc.client.receive(ack.state, "AUTHENTICATE +")?
+        assert auth.send[0] == "AUTHENTICATE AHVzZXIAcGVuY2ls"
+        let end = irc.client.receive(auth.state, ":s 903 nick :SASL successful")?
+        assert end.send[0] == "CAP END"
+        assert irc.client.receive(end.state, ":s 001 nick :Welcome")?.state.phase == .Ready
+        let denied: Option<irc.client.Output> = try irc.client.receive(auth.state, ":s 904 nick :bad password")
+        assert denied.is_none()
+        assert (try irc.client.start(irc.client.Config { nick: "n", user: "u", real_name: "N", sasl: .Some(.Plain { user: "u", password: "p" }) })).is_err()
+    }
+}
+
+priv fn registered() -> irc.server.State fails { irc.Error } {
+    let state = irc.server.start("bouncer.local")?
+    state = irc.server.receive(state, "PASS secret")?.state
+    state = irc.server.authorise(state, true)?.state
+    state = irc.server.receive(state, "NICK nick")?.state
+    irc.server.receive(state, "USER user 0 * :Real Name")?.state
+}
+
+test "server requires auth NICK USER CAP END and never retains password" {
+    let state = irc.server.start("bouncer.local")?
+    assert irc.server.receive(state, "PRIVMSG #roc :secret")?.forward.is_empty()
+    let pending = irc.server.receive(state, "PASS secret")?
+    assert pending.auth == .Verify("secret") && pending.state.auth == .Pending
+    assert irc.server.authorise(pending.state, false)?.send[0] == "ERROR :Access denied"
+    assert (try irc.server.receive(pending.state, "PASS again")).is_err()
+    let ready = registered()?
+    assert ready.phase == .Ready && ready.auth == .Verified
+    assert irc.server.receive(ready, "@time=spoof;+tag=x PRIVMSG #c :hello")?.forward[0] == "PRIVMSG #c hello"
+    assert (try irc.server.receive(ready, ":admin PRIVMSG #c :spoof")).is_err()
+    assert irc.server.receive(ready, "QUIT :gone")?.state.phase == .Closed
+    assert irc.server.receive(ready, "CAP LS 302")?.send[0] == ":bouncer.local CAP nick LS :"
+    let cap = irc.server.receive(state, "CAP LS 302")?.state
+    cap = irc.server.receive(cap, "PASS secret")?.state
+    cap = irc.server.authorise(cap, true)?.state
+    cap = irc.server.receive(cap, "NICK nick")?.state
+    cap = irc.server.receive(cap, "USER user 0 * :Name")?.state
+    assert cap.phase == .Registering
+    assert irc.server.receive(cap, "CAP END")?.state.phase == .Ready
+}
+
+test "bouncer authenticated replay eviction self membership and local QUIT" {
+    provide { std.sys.Host } {
+        let out = irc.bouncer.start(irc.client.Config { nick: "nick", user: "user", real_name: "Name" }, "bouncer.local", 2)?
+        let state = irc.bouncer.upstream(out.state, ":s 001 nick :Welcome")?.state
+        state = irc.bouncer.upstream(state, ":nick!u@h JOIN #Roc")?.state
+        for i in 0..3 { state = irc.bouncer.upstream(state, ":other!u@h PRIVMSG #Roc message${i}")?.state }
+        assert state.history.len() == 2 && state.history[0].ends_with("message1")
+        assert irc.bouncer.upstream(state, "PING token")?.upstream[0] == "PONG token"
+        state = irc.bouncer.attach(state)?.state
+        state = irc.bouncer.downstream(state, "NICK frontend")?.state
+        state = irc.bouncer.downstream(state, "USER user 0 * Name")?.state
+        state = irc.bouncer.downstream(state, "PASS secret")?.state
+        let attached = irc.bouncer.authorise(state, true)?
+        assert attached.downstream.len() == 5
+        assert attached.downstream[0] == ":bouncer.local 001 nick :Welcome to the bouncer"
+        assert attached.upstream[0] == "NAMES #Roc" && attached.upstream[1] == "TOPIC #Roc"
+        let live = irc.bouncer.upstream(attached.state, "@time=x :other!u@h PRIVMSG #Roc hello")?
+        assert live.downstream[0] == ":other!u@h PRIVMSG #Roc hello"
+        let quit = irc.bouncer.downstream(live.state, "QUIT :gone")?
+        assert quit.close && quit.upstream.is_empty() && quit.state.upstream.phase == .Ready
+        assert quit.state.downstream.is_none()
+        state = irc.bouncer.upstream(quit.state, ":op!u@h KICK #roc nick")?.state
+        assert state.channels.len() == 0
+    }
+}
+
+test "room bounds casefold routing and nickname uniqueness" {
+    let state = irc.room.add(irc.room.State {}, 1, "alice")?
+    state = irc.room.add(state, 2, "bob")?
+    assert (try irc.room.add(state, 3, "ALICE")).is_err()
+    state = irc.room.receive(state, 1, "JOIN #ROC")?.state
+    let join = irc.room.receive(state, 2, "JOIN #roc")?
+    state = join.state.clone()
+    assert join.deliveries.len() == 4
+    let chat = irc.room.receive(state, 1, "PRIVMSG #ROC :hello")?
+    assert chat.deliveries.len() == 1
+    assert chat.deliveries[0].id == 2 && chat.deliveries[0].line == ":alice!roc@localhost PRIVMSG #roc hello"
+    assert irc.room.receive(state, 1, "NICK BOB")?.state == state
+    assert irc.room.remove(state, 1)?.deliveries[0].line == ":alice!roc@localhost QUIT Disconnected"
+}
+
+test "persistent accounts survive detach restore authoritative nick and bound offline history" {
+    let a = irc.sessions.attach(irc.sessions.State {}, 10, .Account("a"), "alice")?
+    let b = irc.sessions.attach(a.state, 20, .Account("b"), "bob")?
+    let state = irc.sessions.receive(b.state, 10, "JOIN #roc")?.state
+    state = irc.sessions.receive(state, 20, "JOIN #roc")?.state
+    assert (try irc.sessions.attach(state, 30, .Account("a"), "different")).is_err()
+    state = irc.sessions.detach(state, 10)?.state
+    assert (try irc.sessions.attach(state, 30, .Account("other"), "alice")).is_err()
+    for i in 0..105 {
+        let result = irc.sessions.receive(state, 20, "PRIVMSG #roc message${i}")?
+        assert result.deliveries.is_empty()
+        state = result.state.clone()
+    }
+    assert state.history.get(0)?.len() == 100
+    let resumed = irc.sessions.attach(state, 30, .Account("a"), "different")?
+    assert resumed.nick == "alice" && resumed.replay.len() == 104
+    assert resumed.replay[0] == ":alice!roc@localhost JOIN #roc"
+    assert resumed.replay[4].ends_with("message5")
+    let logged = irc.sessions.logout(resumed.state, 30)?
+    assert !logged.state.accounts.contains("a") && !logged.state.room.members.contains(0) && !logged.state.history.contains(0)
+    assert logged.deliveries[0].id == 20
+}

@@ -1,0 +1,28 @@
+namespace tui.demo;
+
+test "demo initial frame has source layout colours gradient and cursor" {
+    let initial = frame(State {})?
+    let rows = initial.rows()
+    assert rows.len() == 12
+    assert initial.cursor() == .At { x: 2, y: 11 }
+    assert rows[0].starts_with("\u{1b}[0;38;2;80;180;255;49m \u{1b}[0m")
+    assert rows[0].contains("\u{1b}[0;1;37;44m")
+    assert rows[1].contains("\u{1b}[0;38;5;208;49m256 ")
+    assert rows[1].contains("\u{1b}[0;38;2;80;180;255;49mRGB ")
+    assert rows[2] == "┌──────┬───────────────────────────────────────────────────┐"
+    assert rows[9] == "└──────┴───────────────────────────────────────────────────┘"
+    assert rows[10].contains("Rows: 0/100 | mouse: - | selected: -")
+    assert rows[11] == "\u{1b}[0;32;49m> \u{1b}[0m"
+}
+
+test "demo selected rows menus and scrolled editor render the model" {
+    let state = State { history: ["a", "b", "c", "d", "e"], selected: .Some(1), pointer: .Some((7, 3)), input: tui.editor.State { text: std.text.repeat("x", 60), cursor: 60 } }
+    let view = frame(state)?
+    assert view.rows()[5].contains("\u{1b}[0;37;44mb")
+    assert view.rows()[10].contains("Rows: 5/100 | mouse: 7,3 | selected: 2")
+    assert view.cursor() == .At { x: 59, y: 11 }
+    let menu = frame(State { menu: .Some(Menu { row: 1, choice: .Cancel }), ..state })?
+    assert menu.cursor() == .Hidden
+    assert menu.rows()[10].contains("\u{1b}[0;1;37;44m[ Cancel ]")
+    assert menu.rows()[10].contains(" row 2 | Enter activates")
+}

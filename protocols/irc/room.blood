@@ -1,0 +1,107 @@
+namespace irc.room
+
+@derive(Eq)
+pub struct Member { nick: str, joined: bool = false }
+@derive(Eq)
+pub struct State { members: Map<u64, Member> = Map.new<u64, Member>() }
+@derive(Eq)
+pub struct Delivery { id: u64, line: str }
+@derive(Eq)
+pub struct Output { state: State, deliveries: Vec<Delivery> = [] }
+
+pub fn source(nick: str) -> str { "${nick}!roc@localhost" }
+
+pub fn add(state: State, id: u64, nick: str) -> State fails { irc.Error } {
+    if !irc.valid_nick(nick) || nick.len() > 24 { fail irc.Error.InvalidNick }
+    if state.members.len() >= 12 { fail irc.Error.RoomFull }
+    if state.members.contains(id) { fail irc.Error.NickInUse }
+    for other in state.members.keys_view() {
+        if irc.key((state.members.get(other) ?? Member { nick: "" }).nick) == irc.key(nick) { fail irc.Error.NickInUse }
+    }
+    let out = state.clone()
+    out.members.insert(id, Member { nick: nick.clone() })
+    out
+}
+
+pub fn broadcast(state: State, text: str) -> Vec<Delivery> {
+    let out: Vec<Delivery> = []
+    for id in state.members.keys_view() {
+        if (state.members.get(id) ?? Member { nick: "" }).joined { out.push(Delivery { id, line: text.clone() }) }
+    }
+    out
+}
+
+pub fn reply(state: State, id: u64, code: str, params: Vec<str>) -> Vec<Delivery> fails { irc.Error } {
+    let member = try { state.members.get(id)? } catch { std.NotFound { .. } => fail irc.Error.UnknownMember }
+    let all: Vec<str> = [member.nick.clone()]
+    for param in params { all.push(param.clone()) }
+    [Delivery { id, line: irc.sourced("irc.local", code, all)? }]
+}
+
+pub fn names(state: State, id: u64) -> Vec<Delivery> fails { irc.Error } {
+    let list: Vec<str> = []
+    for other in state.members.keys_view() {
+        let member = state.members.get(other) ?? Member { nick: "" }
+        if member.joined { list.push(member.nick.clone()) }
+    }
+    let out = reply(state, id, "353", ["=", "#roc", std.text.join(list, " ")])?
+    for item in reply(state, id, "366", ["#roc", "End of /NAMES list"])? { out.push(item.clone()) }
+    out
+}
+
+pub fn receive(state: State, id: u64, raw: str) -> Output fails { irc.Error } {
+    let msg = irc.read(raw)?
+    if msg.prefix.is_some() || msg.tags.len() > 0 { fail irc.Error.InvalidLine }
+    let member = try { state.members.get(id)? } catch { std.NotFound { .. } => fail irc.Error.UnknownMember }
+    let out = Output { state: state.clone() }
+    let channel = irc.key(msg.param(0)) == "#roc"
+    match msg.command {
+        "JOIN" if channel && msg.params.len() == 1 => {
+            if !member.joined {
+                out.state.members.insert(id, Member { nick: member.nick.clone(), joined: true })
+                out.deliveries = broadcast(out.state, irc.sourced(source(member.nick), "JOIN", ["#roc"])?)
+                for item in names(out.state, id)? { out.deliveries.push(item.clone()) }
+            }
+        },
+        "PART" if channel && member.joined => {
+            let params: Vec<str> = ["#roc"]
+            for p in msg.params.slice(1, msg.params.len()) { params.push(p.clone()) }
+            out.deliveries = broadcast(state, irc.sourced(source(member.nick), "PART", params)?)
+            out.state.members.insert(id, Member { nick: member.nick.clone(), joined: false })
+        },
+        "PRIVMSG" | "NOTICE" if channel && member.joined && msg.params.len() == 2 && !msg.param(1).is_empty() => {
+            let text = irc.sourced(source(member.nick), msg.command, ["#roc", msg.param(1)])?
+            for item in broadcast(state, text) { if item.id != id { out.deliveries.push(item.clone()) } }
+        },
+        "NOTICE" => {},
+        "PRIVMSG" if channel && msg.params.len() == 2 && msg.param(1).is_empty() => out.deliveries = reply(state, id, "412", ["No text to send"])?,
+        "PRIVMSG" | "PART" if channel => out.deliveries = reply(state, id, "442", ["#roc", "You are not on that channel"])?,
+        "NAMES" if channel => out.deliveries = names(state, id)?,
+        "TOPIC" if channel && msg.params.len() == 1 => out.deliveries = reply(state, id, "332", ["#roc", "blood-libs local room"])?,
+        "NICK" if msg.params.len() == 1 => {
+            let nick = msg.param(0)
+            let valid = irc.valid_nick(nick) && nick.len() <= 24
+            let used = false
+            for other in state.members.keys_view() {
+                if other != id && irc.key((state.members.get(other) ?? Member { nick: "" }).nick) == irc.key(nick) { used = true }
+            }
+            if !valid || used { out.deliveries = reply(state, id, if valid { "433" } else { "432" }, [nick.clone(), "Nickname unavailable"])? }
+            else {
+                let text = irc.sourced(source(member.nick), "NICK", [nick.clone()])?
+                out.deliveries = if member.joined { broadcast(state, text) } else { [Delivery { id, line: text.clone() }] }
+                out.state.members.insert(id, Member { nick, joined: member.joined })
+            }
+        },
+        "JOIN" | "PART" | "NAMES" | "TOPIC" => out.deliveries = reply(state, id, "403", ["#roc", "Only #roc is supported"])?,
+        "PRIVMSG" => out.deliveries = reply(state, id, "401", ["*", "Use #roc and a message"])?,
+        _ => out.deliveries = reply(state, id, "421", [msg.command.clone(), "Unknown command"])?,
+    }
+    out
+}
+
+pub fn remove(state: State, id: u64) -> Output fails { irc.Error } {
+    let out = Output { state: state.clone() }
+    let member = out.state.members.remove(id)
+    if member is .Some(m) { if m.joined { out.deliveries = broadcast(out.state, irc.sourced(source(m.nick), "QUIT", ["Disconnected"])?) } }
+    out
+}

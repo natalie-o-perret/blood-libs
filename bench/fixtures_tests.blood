@@ -1,0 +1,17 @@
+namespace benchmarks
+
+test "data benchmark fixture has the expected records and exact values" {
+    let input = json_input()
+    let value = std.json.decode<std.json.Value>(input)?
+    assert input.len() == 389121
+    assert value.len() == 4096
+    assert data.path.get(value, "/4095/nested/x")? == std.json.decode<std.json.Value>("1.5")?
+    assert data.path.get(value, "/0/name")? == std.json.Value.Str { value: "item \"quoted\"" }
+    assert std.json.encode(value) == input
+    assert bench_values_equal(value, value)
+    let changed = data.path.set(value, "/4095/nested/x", std.json.Value.Number { value: std.json.Number { text: "1.6" } })?
+    assert changed.len() == value.len()
+    assert !bench_values_equal(value, changed)
+    assert bench_bytes_equal("abc", "abc")
+    assert !bench_bytes_equal("abc", "abd")
+}

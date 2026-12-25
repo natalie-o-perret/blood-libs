@@ -1,0 +1,105 @@
+namespace ftp.store
+
+pub struct Entry { path: str, directory: bool, data: Vec<u8> = [], size: u64 = 0, modified: std.time.Timestamp = std.time.Timestamp { ns: 0 } }
+pub struct Store { priv entries: Vec<Entry>, priv capacity: u64 }
+
+pub fn Store.new(capacity: u64 = 16777216) -> Store { Store { entries: [Entry { path: "/", directory: true }], capacity } }
+
+pub fn resolve(cwd: str, arg: str) -> str fails { ftp.Error } {
+    let raw = if arg.starts_with("/") { arg.clone() } else { "${cwd}/${arg}" }
+    if raw.len() > 4096 { fail .Limit }
+    let parts: Vec<str> = []
+    for part in raw.split("/") {
+        if part == ".." { if !parts.is_empty() { let _removed = parts.pop() ?? "" } }
+        else if part != "" && part != "." {
+            for i in 0..part.len() { if part.byte(i) < 32 || part.byte(i) == 127 || part.byte(i) == 92 { fail .Malformed } }
+            parts.push(part.clone())
+        }
+    }
+    "/${std.text.join(parts, "/")}"
+}
+
+pub fn Store.stat(store: Store, path: str) -> Entry fails { ftp.Error } { store.entries[index(store, path)?].clone() }
+
+pub fn Store.list(store: Store, path: str) -> Vec<Entry> fails { ftp.Error } {
+    let entry = store.stat(path)?
+    if !entry.directory { return [move entry] }
+    let out: Vec<Entry> = []
+    let prefix = if path == "/" { "/" } else { "${path}/" }
+    for item in store.entries {
+        if item.path != path && item.path.starts_with(prefix) && !item.path[prefix.len()..item.path.len()].contains("/") { out.push(item.clone()) }
+    }
+    out
+}
+
+pub fn Store.mkdir(mut store: Store, path: str, modified: std.time.Timestamp = std.time.Timestamp { ns: 0 }) fails { ftp.Error } {
+    valid_path(path)?
+    if (try store.stat(path)).is_ok() { fail .State }
+    let parent = store.stat(parent(path))?
+    if !parent.directory || store.entries.len() >= 1024 { fail .Limit }
+    store.entries.push(Entry { path: path.clone(), directory: true, modified })
+}
+
+/// Commit a complete file atomically. Failed or oversized network uploads never change the store.
+pub fn Store.put(mut store: Store, path: str, data: [u8], append: bool = false, modified: std.time.Timestamp = std.time.Timestamp { ns: 0 }) fails { ftp.Error } {
+    valid_path(path)?
+    let parent = store.stat(parent(path))?
+    if !parent.directory { fail .State }
+    let existing: Option<u64> = try { .Some(index(store, path)?) } catch { ftp.Error.State => .None, _ => ? }
+    let old_len: u64 = 0
+    if existing is .Some(at) {
+        if store.entries[at].directory { fail .State }
+        old_len = store.entries[at].data.len()
+    }
+    let used: u64 = 0
+    for entry in store.entries { used = used + entry.data.len() }
+    let retained = if append { used } else { used - old_len }
+    if retained > store.capacity || data.len() > store.capacity - retained { fail .Limit }
+    let body = std.bytes.Bytes.new()
+    if append && existing.is_some() { body.push_bytes(store.entries[existing ?? 0].data) }
+    body.push_bytes(data)
+    let size = body.len()
+    let entry = Entry { path: path.clone(), directory: false, data: body.into_vec(), size, modified }
+    if existing is .Some(at) { store.entries[at] = move entry }
+    else {
+        if store.entries.len() >= 1024 { fail .Limit }
+        store.entries.push(move entry)
+    }
+}
+
+pub fn Store.remove(mut store: Store, path: str, directory: bool) fails { ftp.Error } {
+    if path == "/" { fail .State }
+    let at = index(store, path)?
+    if store.entries[at].directory != directory { fail .State }
+    if directory && !store.list(path)?.is_empty() { fail .State }
+    let out: Vec<Entry> = []
+    for i in 0..store.entries.len() { if i != at { out.push(store.entries[i].clone()) } }
+    store.entries = move out
+}
+
+pub fn Store.rename(mut store: Store, from: str, to: str) fails { ftp.Error } {
+    valid_path(to)?
+    if from == "/" || to == "/" || to.starts_with("${from}/") { fail .State }
+    let _found = index(store, from)?
+    if (try store.stat(to)).is_ok() || !store.stat(parent(to))?.directory { fail .State }
+    let prefix = "${from}/"
+    for entry in store.entries {
+        if entry.path.starts_with(prefix) && to.len() + entry.path.len() - from.len() > 4096 { fail .Limit }
+    }
+    for entry in mut store.entries {
+        if entry.path == from { entry.path = to.clone() }
+        else if entry.path.starts_with(prefix) { entry.path = "${to}/${entry.path[prefix.len()..entry.path.len()]}" }
+    }
+}
+
+priv fn index(store: Store, path: str) -> u64 fails { ftp.Error } {
+    for i in 0..store.entries.len() { if store.entries[i].path == path { return i } }
+    fail .State
+}
+priv fn parent(path: str) -> str {
+    let at = path.rfind("/") ?? 0
+    if at == 0 { "/" } else { path[0..at].clone() }
+}
+priv fn valid_path(path: str) fails { ftp.Error } {
+    if path == "/" || resolve("/", path)? != path { fail .Malformed }
+}

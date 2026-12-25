@@ -1,0 +1,107 @@
+namespace irc.tests
+
+priv fn network() -> irc.network.State fails { irc.Error } {
+    let state = irc.network.add(irc.network.State {}, 1, "alice", "a", "Alice Name")?
+    state = irc.network.add(state, 2, "bob", "b", "Bob Name")?
+    irc.network.add(state, 3, "eve", "e", "Eve Name")?
+}
+priv fn has_code(output: irc.network.Output, code: str) -> bool {
+    for delivery in output.deliveries { if delivery.line.contains(" ${code} ") { return true } }
+    false
+}
+
+test "network channels private messages away nick and deduplicated QUIT" {
+    let state = network()?
+    state = irc.network.receive(state, 1, "JOIN #Blood,#other")?.state
+    state = irc.network.receive(state, 2, "JOIN #blood,#other")?.state
+    let chat = irc.network.receive(state, 1, "PRIVMSG #BLOOD :hello bob")?
+    assert chat.deliveries.len() == 1 && chat.deliveries[0].id == 2
+    assert chat.deliveries[0].line == ":alice!a@localhost PRIVMSG #Blood :hello bob"
+    state = irc.network.receive(state, 2, "AWAY :out for lunch")?.state
+    let private = irc.network.receive(state, 1, "PRIVMSG BOB hello")?
+    assert private.deliveries[0].line == ":alice!a@localhost PRIVMSG bob hello"
+    assert has_code(private, "301")
+    let renamed = irc.network.receive(state, 2, "NICK Bobby")?
+    assert renamed.deliveries.len() == 2 && irc.network.find(renamed.state, "bobby") == .Some(2)
+    assert has_code(irc.network.receive(renamed.state, 1, "WHOWAS bob")?, "314")
+    let quit = irc.network.remove(renamed.state, 2, "gone")?
+    assert quit.deliveries.len() == 1 && quit.deliveries[0].id == 1
+    assert quit.deliveries[0].line == ":Bobby!b@localhost QUIT gone"
+}
+
+test "network modes enforce moderation voice keys limits invitations and exact 324 bytes" {
+    let state = network()?
+    state = irc.network.receive(state, 1, "JOIN #room")?.state
+    state = irc.network.receive(state, 2, "JOIN #room")?.state
+    state = irc.network.receive(state, 1, "MODE #room +m")?.state
+    assert has_code(irc.network.receive(state, 2, "PRIVMSG #room quiet")?, "404")
+    state = irc.network.receive(state, 1, "MODE #room +v bob")?.state
+    assert irc.network.receive(state, 2, "PRIVMSG #room voiced")?.deliveries[0].id == 1
+    assert has_code(irc.network.receive(state, 2, "MODE #room -m")?, "482")
+    state = irc.network.receive(state, 1, "MODE #room +i")?.state
+    assert has_code(irc.network.receive(state, 3, "JOIN #room")?, "473")
+    let invitation = irc.network.receive(state, 1, "INVITE eve #room")?
+    assert has_code(invitation, "341")
+    state = irc.network.receive(invitation.state, 3, "JOIN #room")?.state
+    assert state.channels.get("#room")?.members.len() == 3
+    state = irc.network.receive(state, 1, "MODE #room -mi+k+l secret 3")?.state
+    assert irc.network.receive(state, 1, "MODE #room")?.deliveries[0].line == ":irc.local 324 alice #room +ntkl secret 3"
+    state = irc.network.receive(state, 3, "PART #room")?.state
+    assert has_code(irc.network.receive(state, 3, "JOIN #room wrong")?, "475")
+    state = irc.network.receive(state, 3, "JOIN #room secret")?.state
+    assert state.channels.get("#room")?.members.contains(3)
+}
+
+test "network bans exceptions topics kicks secret visibility and invisible WHO" {
+    let state = network()?
+    state = irc.network.receive(state, 1, "JOIN #room")?.state
+    state = irc.network.receive(state, 1, "MODE #room +b eve!*@*")?.state
+    assert has_code(irc.network.receive(state, 3, "JOIN #room")?, "474")
+    assert has_code(irc.network.receive(state, 1, "MODE #room +b")?, "367")
+    state = irc.network.receive(state, 1, "MODE #room +e eve!*@*")?.state
+    state = irc.network.receive(state, 3, "JOIN #room")?.state
+    assert has_code(irc.network.receive(state, 3, "TOPIC #room :not allowed")?, "482")
+    state = irc.network.receive(state, 1, "TOPIC #room :a topic")?.state
+    assert irc.network.receive(state, 3, "TOPIC #room")?.deliveries[0].line == ":irc.local 332 eve #room :a topic"
+    state = irc.network.receive(state, 1, "MODE #room +s")?.state
+    assert !has_code(irc.network.receive(state, 2, "LIST")?, "322")
+    assert has_code(irc.network.receive(state, 2, "TOPIC #room")?, "403")
+    assert !has_code(irc.network.receive(state, 2, "NAMES #room")?, "353")
+    state = irc.network.receive(state, 1, "MODE alice +i")?.state
+    assert !has_code(irc.network.receive(state, 2, "WHO alice")?, "352")
+    let kick = irc.network.receive(state, 1, "KICK #room eve :leave now")?
+    assert kick.deliveries.len() == 2
+    assert !kick.state.channels.get("#room")?.members.contains(3)
+    assert irc.network.matches("NiCK[*!u?@*.example", "nick{foo!u1@h.example")
+    assert !irc.network.matches("*!admin@*", "nick!user@host")
+}
+
+test "network operator boundary prevents self elevation and controls KILL WALLOPS" {
+    let state = network()?
+    state = irc.network.receive(state, 1, "MODE alice +orz")?.state
+    assert !state.users.get(1)?.oper && !state.users.get(1)?.modes.flags.contains(111)
+    assert has_code(irc.network.receive(state, 1, "KILL bob :not authorised")?, "481")
+    let request = irc.network.receive(state, 1, "OPER admin secret")?
+    assert request.oper.is_some() && !request.state.users.get(1)?.oper
+    assert has_code(irc.network.authorise_oper(state, 1, false)?, "464")
+    state = irc.network.authorise_oper(state, 1, true)?.state
+    state = irc.network.receive(state, 2, "MODE bob +w")?.state
+    let wallops = irc.network.receive(state, 1, "WALLOPS :maintenance")?
+    assert wallops.deliveries.len() == 2 && wallops.deliveries[0].id == 1 && wallops.deliveries[1].id == 2
+    let kill = irc.network.receive(state, 1, "KILL bob :maintenance")?
+    assert kill.close.len() == 1 && kill.close[0] == 2 && !kill.state.users.contains(2)
+    state = irc.network.receive(state, 1, "MODE alice -o")?.state
+    assert !state.users.get(1)?.oper
+}
+
+test "network NAMES splits bounded wire lines and rejects spoofed prefixes" {
+    let state = irc.network.State {}
+    for i in 0..50 {
+        state = irc.network.add(state, i, "nickname${i}", "user", "Name")?
+        state = irc.network.receive(state, i, "JOIN #room")?.state
+    }
+    let names = irc.network.receive(state, 0, "NAMES #room")?
+    assert names.deliveries.len() > 2
+    for item in names.deliveries { assert item.line.len() <= 510; let _ = irc.read(item.line)? }
+    assert (try irc.network.receive(state, 1, ":admin PRIVMSG #room spoof")).is_err()
+}

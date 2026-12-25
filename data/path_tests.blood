@@ -83,3 +83,92 @@ test "reads and replaces at the maximum pointer depth" {
     assert (try get(value, pointer)) == Result.Err(data.Error.TooDeep)
     assert (try set(value, pointer, std.json.Value.Null)) == Result.Err(data.Error.TooDeep)
 }
+
+priv fn nested_value(depth: u64, objects: bool) -> std.json.Value {
+    let value = std.json.Value.Null
+    for level in 0..depth {
+        let values = std.buf.new<std.json.Value>()
+        values.push(move value)
+        value = if objects {
+            let keys = std.buf.new<str>()
+            keys.push("x")
+            std.json.Value.Object { keys: move keys, values: move values }
+        } else { std.json.Value.List { items: move values } }
+    }
+    value
+}
+
+test "paths guard copied roots and replacements before cloning" {
+    reject_deep_inputs()
+}
+
+@budget(max_buffer_copies: 0)
+priv fn reject_deep_inputs() {
+    for objects in [false, true] {
+        let deep = nested_value(50000, objects)
+        let pointer = if objects { "/x" } else { "/0" }
+        assert (try get(deep, "")) == Result.Err(data.Error.TooDeep)
+        assert (try get(deep, pointer)) == Result.Err(data.Error.TooDeep)
+        assert (try set(deep, "", std.json.Value.Null)) == Result.Err(data.Error.TooDeep)
+        assert (try set(deep, pointer, std.json.Value.Null)) == Result.Err(data.Error.TooDeep)
+        assert (try set(std.json.Value.Null, "", deep)) == Result.Err(data.Error.TooDeep)
+        let root = nested_value(1, objects)
+        assert (try set(root, pointer, deep)) == Result.Err(data.Error.TooDeep)
+        assert (try get(deep, "invalid")) == Result.Err(data.Error.InvalidPointer)
+        assert (try set(root, "invalid", deep)) == Result.Err(data.Error.InvalidPointer)
+        data.core.discard(move deep)
+    }
+}
+
+test "scalar lookup ignores unrelated deep branches while copied subtrees remain bounded" {
+    selective_lookup()
+}
+
+@budget(max_buffer_copies: 0)
+priv fn selective_lookup() {
+    for objects in [false, true] {
+        let keys = std.buf.new<str>()
+        keys.push("nested")
+        keys.push("scalar")
+        let values = std.buf.new<std.json.Value>()
+        values.push(move nested_value(50000, objects))
+        values.push(data.core.number("1e400"))
+        let root = std.json.Value.Object { keys: move keys, values: move values }
+        assert (try get(root, "/scalar")) == Result.Ok(data.core.number("1e400"))
+        assert (try get(root, "/missing")) == Result.Err(data.Error.MissingKey { key: "missing" })
+        assert (try get(root, "/nested")) == Result.Err(data.Error.TooDeep)
+        assert (try get(root, "")) == Result.Err(data.Error.TooDeep)
+        assert (try set(root, "/scalar", std.json.Value.Null)) == Result.Err(data.Error.TooDeep)
+        data.core.discard(move root)
+    }
+}
+
+test "replacement growth accepts 128 containers and rejects the next level" {
+    for objects in [false, true] {
+        let root = nested_value(1, objects)
+        let pointer = if objects { "/x" } else { "/0" }
+        let replacement = nested_value(data.core.MAX_DEPTH - 1, objects)
+        let changed = set(root, pointer, replacement)?
+        data.core.check_depth(changed)?
+        assert get(changed, pointer)? == replacement
+        assert get(root, pointer)? == std.json.Value.Null
+
+        let too_deep = nested_value(data.core.MAX_DEPTH, objects)
+        assert (try set(root, pointer, too_deep)) == Result.Err(data.Error.TooDeep)
+        assert get(root, pointer)? == std.json.Value.Null
+        assert get(too_deep, "")? == too_deep
+        assert set(std.json.Value.Null, "", too_deep)? == too_deep
+        data.core.discard(move too_deep)
+    }
+}
+
+test "a maximum-depth graft is rejected without changing either input" {
+    let root = nested_value(data.core.MAX_DEPTH, false)
+    let replacement = nested_value(data.core.MAX_DEPTH, true)
+    let pointer = std.text.repeat("/0", data.core.MAX_DEPTH)
+    assert (try set(root, pointer, replacement)) == Result.Err(data.Error.TooDeep)
+    assert get(root, pointer)? == std.json.Value.Null
+    data.core.check_depth(replacement)?
+    data.core.discard(move root)
+    data.core.discard(move replacement)
+}

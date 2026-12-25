@@ -1,0 +1,5 @@
+Package {
+    name: "sftp_stdio"
+    ffi: Ffi {}
+    deps: [Dep { name: "sftp", source: .Path { path: ".." }, allow_ffi: true }]
+}

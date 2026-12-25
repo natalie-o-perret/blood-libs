@@ -1,0 +1,274 @@
+namespace api_docs
+
+pub struct Branding {
+    pub logo_url: str = "",
+    pub logo_alt: str = "",
+    pub title: str = "",
+    pub subtitle: str = "",
+    pub favicon_url: str = "",
+    pub favicon_type: str = "image/svg+xml",
+}
+
+priv fn brand_header(branding: Option<Branding>, badge: str) -> str fails { Error } {
+    let out = ""
+    if branding is .Some(brand) {
+        out.push("<header class=\"api-docs-brand\">")
+        if !brand.logo_url.is_empty() {
+            out.push("<img src=\"${escape.url(brand.logo_url)?}\" alt=\"${escape.html(brand.logo_alt)}\"/>")
+        }
+        out.push("<div><strong>${escape.html(brand.title)}</strong><p>${escape.html(brand.subtitle)}</p></div>")
+        if !badge.is_empty() { out.push("<span>${escape.html(badge)}</span>") }
+        out.push("</header>")
+    } else if !badge.is_empty() {
+        out.push("<header class=\"api-docs-brand\"><span>${escape.html(badge)}</span></header>")
+    }
+    out
+}
+
+priv fn page_head(title: str, branding: Option<Branding>, dark: bool, html_class: str) -> str fails { Error } {
+    let background = if dark { "#09090c" } else { "#ffffff" }
+    let colour = if dark { "#f3f3f4" } else { "#09090c" }
+    let out = "<!DOCTYPE html>\n<html lang=\"en\"${html_class}>\n<head>\n<meta charset=\"utf-8\"/>\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"/>\n<title>${escape.html(title)}</title>\n"
+    if branding is .Some(brand) {
+        if !brand.favicon_url.is_empty() {
+            out.push("<link rel=\"icon\" href=\"${escape.url(brand.favicon_url)?}\" type=\"${escape.html(brand.favicon_type)}\"/>\n")
+        }
+    }
+    out.push("<style>body { margin: 0; background: $background; color: $colour; } .api-docs-brand { display: flex; gap: 1rem; align-items: center; padding: 1rem; font-family: sans-serif; } .api-docs-brand img { max-height: 3rem; } .api-docs-brand p { margin: .25rem 0 0; } .swagger-ui .topbar { display: none; }</style>\n")
+    out
+}
+
+priv fn merge_options(mut config: Map<str, std.json.Value>, extra: Map<str, std.json.Value>) {
+    extra.for_each { key, value => config.insert(key.clone(), value.clone()) }
+}
+
+namespace api_docs.scalar
+
+@derive(Copy, Eq)
+pub enum Theme { Default, Alternate, Moon, Purple, Solarized, BluePlanet, DeepSpace, Saturn, Kepler, Mars, None }
+@derive(Copy, Eq)
+pub enum Layout { Modern, Classic }
+@derive(Copy, Eq)
+pub enum Visibility { Always, Localhost, Never }
+
+pub struct Source {
+    pub url: str = "",
+    pub title: str = "",
+    pub slug: str = "",
+    pub default: bool = false,
+}
+
+pub struct Options {
+    pub spec_url: str = "/openapi.json",
+    pub title: str = "API Reference",
+    pub theme: Theme = .Default,
+    pub layout: Layout = .Modern,
+    pub dark_mode: bool = false,
+    pub js_url: str = "https://cdn.jsdelivr.net/npm/@scalar/api-reference@1.52.6/dist/browser/standalone.js",
+    pub sources: Vec<Source> = [],
+    pub use_sources: bool = false,
+    pub custom_css: str = "",
+    pub show_toolbar: Visibility = .Never,
+    pub show_developer_tools: Visibility = .Never,
+    pub hide_client_button: bool = false,
+    pub disable_agent: bool = false,
+    pub disable_mcp: bool = false,
+    pub proxy: str = "",
+    pub base_server_url: str = "",
+    pub hide_models: bool = false,
+    pub hide_download_button: bool = false,
+    pub hide_search: bool = false,
+    pub show_operation_id: bool = false,
+    pub branding: Option<api_docs.Branding> = .None,
+    pub env_badge: str = "",
+    pub extra: Map<str, std.json.Value> = Map.new(),
+    pub trusted_options: Map<str, api_docs.TrustedJs> = Map.new(),
+    pub template: Option<api_docs.TrustedTemplate> = .None,
+}
+
+pub fn theme_name(theme: Theme) -> str {
+    match theme {
+        .Default => "default", .Alternate => "alternate", .Moon => "moon", .Purple => "purple",
+        .Solarized => "solarized", .BluePlanet => "bluePlanet", .DeepSpace => "deepSpace",
+        .Saturn => "saturn", .Kepler => "kepler", .Mars => "mars", .None => "none",
+    }
+}
+
+priv fn visibility_name(visibility: Visibility) -> str {
+    match visibility { .Always => "always", .Localhost => "localhost", .Never => "never" }
+}
+
+pub fn config(options: Options) -> std.json.Value {
+    let out = Map.new<str, std.json.Value>()
+    out.insert("theme", api_docs.json.text(theme_name(options.theme)))
+    out.insert("layout", api_docs.json.text(if options.layout is .Classic { "classic" } else { "modern" }))
+    out.insert("darkMode", .Bool { value: options.dark_mode })
+    out.insert("customCss", api_docs.json.text(options.custom_css))
+    out.insert("showToolbar", api_docs.json.text(visibility_name(options.show_toolbar)))
+    out.insert("showDeveloperTools", api_docs.json.text(visibility_name(options.show_developer_tools)))
+    out.insert("hideClientButton", .Bool { value: options.hide_client_button })
+    out.insert("agent", api_docs.json.object([("disabled", .Bool { value: options.disable_agent })]))
+    out.insert("mcp", api_docs.json.object([("disabled", .Bool { value: options.disable_mcp })]))
+    out.insert("hideModels", .Bool { value: options.hide_models })
+    out.insert("hideDownloadButton", .Bool { value: options.hide_download_button })
+    out.insert("hideSearch", .Bool { value: options.hide_search })
+    out.insert("showOperationId", .Bool { value: options.show_operation_id })
+    if !options.proxy.is_empty() { out.insert("proxy", api_docs.json.text(options.proxy)) }
+    if !options.base_server_url.is_empty() {
+        out.insert("servers", api_docs.json.array([api_docs.json.object([("url", api_docs.json.text(options.base_server_url))])]))
+    }
+    if options.sources.is_empty() && !options.use_sources {
+        out.insert("url", api_docs.json.text(options.spec_url))
+    } else if !options.sources.is_empty() {
+        let sources: Vec<std.json.Value> = []
+        for source in options.sources {
+            let value = api_docs.json.object([])
+            if !source.url.is_empty() { api_docs.json.set(mut value, "url", api_docs.json.text(source.url)) }
+            if !source.title.is_empty() { api_docs.json.set(mut value, "title", api_docs.json.text(source.title)) }
+            if !source.slug.is_empty() { api_docs.json.set(mut value, "slug", api_docs.json.text(source.slug)) }
+            if source.default { api_docs.json.set(mut value, "default", .Bool { value: true }) }
+            sources.push(move value)
+        }
+        out.insert("sources", api_docs.json.array(sources))
+    }
+    api_docs.merge_options(mut out, options.extra)
+    api_docs.json.map(out)
+}
+
+pub fn page(options: Options) -> str fails { api_docs.Error } {
+    let head = api_docs.page_head(options.title, options.branding, options.dark_mode, "")?
+    let body = "${api_docs.brand_header(options.branding, options.env_badge)?}\n<div id=\"scalar-mount\"></div>\n"
+    let scripts = "<script id=\"api-docs-config\" type=\"application/json\">${api_docs.escape.script(config(options))}</script>\n"
+    scripts.push(api_docs.trusted_config_block(options.trusted_options))
+    scripts.push("<script src=\"${api_docs.escape.url(options.js_url)?}\"></script>\n")
+    scripts.push("<script>{ const config = JSON.parse(document.getElementById('api-docs-config').textContent); ${api_docs.trusted_bootstrap()}window.Scalar.createApiReference(document.getElementById('scalar-mount'), config); }</script>\n")
+    api_docs.template_page(options.template, api_docs.TemplateParts {
+        head: move head, body: move body, scripts: move scripts, title: options.title.clone(),
+        config: config(options), js_url: options.js_url.clone(),
+    })?
+}
+
+namespace api_docs.swagger
+
+@derive(Copy, Eq)
+pub enum ColourScheme { System, Light, Dark }
+@derive(Copy, Eq)
+pub enum Expansion { List, Full, Collapsed }
+
+pub struct Options {
+    pub spec_url: str = "/openapi.json",
+    pub title: str = "API Reference",
+    pub colour_scheme: ColourScheme = .System,
+    pub dark_mode: Option<bool> = .None,
+    pub expansion: Expansion = .List,
+    pub deep_linking: bool = true,
+    pub try_it_out: bool = false,
+    pub dist_url: str = "https://cdn.jsdelivr.net/npm/swagger-ui-dist@5.36.0",
+    pub js_url: str = "",
+    pub preset_url: str = "",
+    pub css_url: str = "",
+    pub filter: Option<str> = .None,
+    pub persist_authorization: bool = false,
+    pub display_request_duration: bool = false,
+    pub default_models_expand_depth: i64 = 1,
+    pub default_model_expand_depth: i64 = 1,
+    pub display_operation_id: bool = false,
+    pub show_extensions: bool = false,
+    pub show_common_extensions: bool = false,
+    pub request_headers: Map<str, str> = Map.new(),
+    pub branding: Option<api_docs.Branding> = .None,
+    pub env_badge: str = "",
+    pub extra: Map<str, std.json.Value> = Map.new(),
+    pub trusted_options: Map<str, api_docs.TrustedJs> = Map.new(),
+    pub request_interceptor: Option<api_docs.TrustedJs> = .None,
+    pub template: Option<api_docs.TrustedTemplate> = .None,
+}
+
+pub fn config(options: Options) -> std.json.Value {
+    let out = Map.new<str, std.json.Value>()
+    out.insert("url", api_docs.json.text(options.spec_url))
+    out.insert("deepLinking", .Bool { value: options.deep_linking })
+    out.insert("docExpansion", api_docs.json.text(match options.expansion { .List => "list", .Full => "full", .Collapsed => "none" }))
+    out.insert("tryItOutEnabled", .Bool { value: options.try_it_out })
+    if options.filter is .Some(filter) {
+        out.insert("filter", if filter.is_empty() { .Bool { value: true } } else { api_docs.json.text(filter) })
+    }
+    out.insert("persistAuthorization", .Bool { value: options.persist_authorization })
+    out.insert("displayRequestDuration", .Bool { value: options.display_request_duration })
+    out.insert("defaultModelsExpandDepth", std.json.Value.from_i64(options.default_models_expand_depth))
+    out.insert("defaultModelExpandDepth", std.json.Value.from_i64(options.default_model_expand_depth))
+    out.insert("displayOperationId", .Bool { value: options.display_operation_id })
+    out.insert("showExtensions", .Bool { value: options.show_extensions })
+    out.insert("showCommonExtensions", .Bool { value: options.show_common_extensions })
+    api_docs.merge_options(mut out, options.extra)
+    out.insert("dom_id", api_docs.json.text("#swagger-ui"))
+    api_docs.json.map(out)
+}
+
+pub fn asset_url(dist: str, override_url: str, file: str) -> str {
+    if !override_url.is_empty() { return override_url.clone() }
+    let base = dist.clone()
+    while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    "$base/$file"
+}
+
+pub fn page(options: Options) -> str fails { api_docs.Error } {
+    let dark = options.dark_mode ?? (options.colour_scheme is .Dark)
+    let js_url = asset_url(options.dist_url, options.js_url, "swagger-ui-bundle.js")
+    let preset_url = asset_url(options.dist_url, options.preset_url, "swagger-ui-standalone-preset.js")
+    let css_url = asset_url(options.dist_url, options.css_url, "swagger-ui.css")
+    let head = api_docs.page_head(options.title, options.branding, dark, if options.colour_scheme is .Dark { " class=\"dark-mode\"" } else { "" })?
+    head.push("<link rel=\"stylesheet\" href=\"${api_docs.escape.url(css_url)?}\"/>\n")
+    let body = "${api_docs.brand_header(options.branding, options.env_badge)?}<div id=\"swagger-ui\"></div>\n"
+    let out = "<script id=\"api-docs-config\" type=\"application/json\">${api_docs.escape.script(config(options))}</script>\n"
+    out.push(api_docs.trusted_config_block(options.trusted_options, options.request_interceptor))
+    out.push("<script src=\"${api_docs.escape.url(js_url)?}\"></script>\n")
+    out.push("<script src=\"${api_docs.escape.url(preset_url)?}\"></script>\n<script>window.onload = () => { ")
+    if options.colour_scheme is .Light {
+        out.push("const root = document.documentElement; new MutationObserver(() => root.classList.contains('dark-mode') && root.classList.remove('dark-mode')).observe(root, { attributes: true }); ")
+    }
+    out.push("const config = JSON.parse(document.getElementById('api-docs-config').textContent); if (!Object.hasOwn(config, 'presets')) config.presets = [SwaggerUIBundle.presets.apis, SwaggerUIStandalonePreset]; if (!Object.hasOwn(config, 'plugins')) config.plugins = [SwaggerUIBundle.plugins.DownloadUrl]; if (!Object.hasOwn(config, 'layout')) config.layout = 'StandaloneLayout'; ")
+    let headers = api_docs.json.object([])
+    options.request_headers.for_each { name, value => api_docs.json.set(mut headers, name, api_docs.json.text(value)) }
+    out.push("const headers = JSON.parse(${api_docs.escape.json_string(std.json.encode(headers))}); config.requestInterceptor = (request) => { for (const [name, value] of Object.entries(headers)) { request.headers[name] = value; } return request; }; ${api_docs.trusted_bootstrap()}config.dom_id = '#swagger-ui'; window.ui = SwaggerUIBundle(config); };</script>\n")
+    api_docs.template_page(options.template, api_docs.TemplateParts {
+        head: move head, body: move body, scripts: move out, title: options.title.clone(), config: config(options),
+        js_url: move js_url, preset_url: move preset_url, css_url: move css_url,
+    })?
+}
+
+namespace api_docs
+
+pub fn scalar_page(options: scalar.Options) -> str fails { Error } { scalar.page(options)? }
+pub fn swagger_page(options: swagger.Options) -> str fails { Error } { swagger.page(options)? }
+
+namespace api_docs.scalar
+
+pub fn page_with(options: Options, render: api_docs.PageData -> http.SafeHtml from { render }) -> str fails { api_docs.Error } {
+    let defaults = options.clone()
+    defaults.template = .None
+    let data = api_docs.PageData {
+        page_title: options.title.clone(), branding: options.branding.clone(), env_badge: options.env_badge.clone(),
+        js_path: options.js_url.clone(), config: config(options), dark_mode: options.dark_mode,
+        default_html: http.SafeHtml.raw_trusted(page(defaults)?),
+    }
+    http.SafeHtml.into_str(render(data))
+}
+
+namespace api_docs.swagger
+
+pub fn page_with(options: Options, render: api_docs.PageData -> http.SafeHtml from { render }) -> str fails { api_docs.Error } {
+    let defaults = options.clone()
+    defaults.template = .None
+    let data = api_docs.PageData {
+        page_title: options.title.clone(), branding: options.branding.clone(), env_badge: options.env_badge.clone(),
+        js_path: asset_url(options.dist_url, options.js_url, "swagger-ui-bundle.js"),
+        preset_path: asset_url(options.dist_url, options.preset_url, "swagger-ui-standalone-preset.js"),
+        css_path: asset_url(options.dist_url, options.css_url, "swagger-ui.css"),
+        config: config(options), dark_mode: options.dark_mode ?? (options.colour_scheme is .Dark),
+        default_html: http.SafeHtml.raw_trusted(page(defaults)?),
+    }
+    http.SafeHtml.into_str(render(data))
+}
+
+pub fn Options.go_defaults() -> Options { Options { dark_mode: .Some(true), dist_url: "" } }

@@ -1,0 +1,50 @@
+namespace functionalish.kv;
+
+/// Eager pair pipelines preserve duplicate keys until to_map, where the last value wins.
+pub fn of_map<K: std.Clone, V: std.Clone>(m: Map<K, V>) -> Vec<(K, V)> {
+    let out: Vec<(K, V)> = []
+    m.for_each { k, v => out.push((k.clone(), v.clone())) }
+    out
+}
+pub fn filter<K: std.Clone, V: std.Clone>(xs: Vec<(K, V)>, keep: (K, V) -> bool) -> Vec<(K, V)> {
+    xs.filter { pair => keep(pair.0, pair.1) }
+}
+pub fn map<K, V, K2, V2>(xs: Vec<(K, V)>, f: (K, V) -> (K2, V2)) -> Vec<(K2, V2)> {
+    let out: Vec<(K2, V2)> = []
+    for pair in xs { out.push(f(pair.0, pair.1)) }
+    out
+}
+pub fn map_keys<K, V: std.Clone, K2>(xs: Vec<(K, V)>, f: K -> K2) -> Vec<(K2, V)> {
+    let out: Vec<(K2, V)> = []
+    for pair in xs { out.push((f(pair.0), pair.1.clone())) }
+    out
+}
+pub fn map_values<K: std.Clone, V, V2>(xs: Vec<(K, V)>, f: V -> V2) -> Vec<(K, V2)> {
+    let out: Vec<(K, V2)> = []
+    for pair in xs { out.push((pair.0.clone(), f(pair.1))) }
+    out
+}
+pub fn keys<K: std.Clone, V>(xs: Vec<(K, V)>) -> Vec<K> {
+    let out: Vec<K> = []
+    for pair in xs { out.push(pair.0.clone()) }
+    out
+}
+pub fn values<K, V: std.Clone>(xs: Vec<(K, V)>) -> Vec<V> {
+    let out: Vec<V> = []
+    for pair in xs { out.push(pair.1.clone()) }
+    out
+}
+pub fn fold<K, V, S>(xs: Vec<(K, V)>, move initial: S, f: (S, K, V) -> S) -> S {
+    let acc = move initial
+    for pair in xs { acc = f(acc, pair.0, pair.1) }
+    acc
+}
+pub fn contains_key<K: std.Eq, V>(xs: Vec<(K, V)>, k: K) -> bool {
+    for pair in xs { if pair.0 == k { return true } }
+    false
+}
+pub fn to_map<K: std.Eq + std.Hash, V>(move xs: Vec<(K, V)>) -> Map<K, V> {
+    let out: Map<K, V> = Map.new()
+    for pair in move xs { out.insert(move pair.0, move pair.1) }
+    out
+}

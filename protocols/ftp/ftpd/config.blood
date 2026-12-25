@@ -1,0 +1,94 @@
+namespace ftpd
+
+@derive(Copy, Eq)
+pub enum Error { BadConfig, Usage }
+
+pub struct File {
+    root: str = ".",
+    listen: str = ":21",
+    max_connections: u64 = 32,
+    certificate: str = "",
+    key: str = "",
+    server: ftp.server.Config,
+}
+
+pub fn File.defaults() -> File {
+    File { server: ftp.server.Config { banner: "Welcome to go-ftp", anonymous: true, allow_cleartext_password: true } }
+}
+pub fn File.close(move file: File) { file.server.close() }
+
+pub fn parse(text: str) -> File fails { Error } {
+    if text.len() > 65536 { fail .BadConfig }
+    let value = try { toml.parse(text)? } catch { toml.Error { .. } => fail .BadConfig }
+    let file = File.defaults()
+    errdefer file.close()
+    let server = value.get_table("server") ?? toml.Value.Table { entries: [] }
+    if value.get("server").is_some() && value.get_table("server").is_none() { fail .BadConfig }
+    check_keys(value, ["root", "server", "users"])?
+    check_keys(server, ["name", "listen", "banner", "welcome_message", "root", "max_connections", "timeout_ms", "max_transfer", "passive_port_start", "passive_port_end", "allow_cleartext_password", "certificate", "key", "implicit_tls"])?
+    let name = string(server, "name", "go-ftp")?
+    file.root = string(value, "root", string(server, "root", ".")?)?
+    file.listen = string(server, "listen", ":21")?
+    file.max_connections = number(server, "max_connections", 32, 256)?
+    file.server.banner = string(server, "banner", "Welcome to ${name}")?
+    file.server.welcome_message = string(server, "welcome_message", "Login successful")?
+    file.server.timeout_ms = number(server, "timeout_ms", 30000, 86400000)?
+    file.server.max_transfer = number(server, "max_transfer", 16777216, 67108864)?
+    file.server.allow_cleartext_password = boolean(server, "allow_cleartext_password", true)?
+    file.server.passive_port_start = number(server, "passive_port_start", 0, 65535)?.to_u16()
+    file.server.passive_port_end = number(server, "passive_port_end", 0, 65535)?.to_u16()
+    file.certificate = string(server, "certificate", "")?
+    file.key = string(server, "key", "")?
+    file.server.implicit_tls = boolean(server, "implicit_tls", false)?
+    if file.max_connections == 0 || file.server.timeout_ms == 0 || file.root.is_empty() || file.listen.is_empty() { fail .BadConfig }
+    if file.certificate.is_empty() != file.key.is_empty() || (file.server.implicit_tls && file.key.is_empty()) { fail .BadConfig }
+    let start = file.server.passive_port_start
+    let end = file.server.passive_port_end
+    if (start != 0 || end != 0) && (start < 1024 || end < start) { fail .BadConfig }
+    let users = value.get_array("users") ?? []
+    if value.get("users").is_some() && value.get_array("users").is_none() { fail .BadConfig }
+    if users.len() > 1024 { fail .BadConfig }
+    file.server.anonymous = users.is_empty()
+    for user in users {
+        check_keys(user, ["name", "password", "home"])?
+        let account = ftp.server.Account { name: string(user, "name", "")?, password: string(user, "password", "")?, home: string(user, "home", "")? }
+        if account.name.is_empty() || account.password.is_empty() { fail .BadConfig }
+        let identity = ftp.fs.User { name: account.name.clone(), home: account.home.clone() }
+        let _home = try { ftp.fs.scoped(identity, "/")? } catch { ftp.Error.Malformed | ftp.Error.Limit | ftp.Error.Incomplete | ftp.Error.TooLarge | ftp.Error.InvalidCommand | ftp.Error.WrongCode { .. } | ftp.Error.Closed | ftp.Error.State => fail .BadConfig }
+        let _user = try { ftp.Command { name: "USER", arg: account.name.clone() }.format()? } catch { _ => fail .BadConfig }
+        let _password = try { ftp.Command { name: "PASS", arg: account.password.clone() }.format()? } catch { _ => fail .BadConfig }
+        for previous in file.server.accounts { if std.text.eq_ignore_ascii_case(previous.name, account.name) { fail .BadConfig } }
+        file.server.accounts.push(move account)
+    }
+    let _banner = try { ftp.Reply.new(220, file.server.banner).format()? } catch { _ => fail .BadConfig }
+    let _welcome = try { ftp.Reply.new(230, file.server.welcome_message).format()? } catch { _ => fail .BadConfig }
+    file
+}
+
+priv fn check_keys(value: toml.Value, allowed: Vec<str>) fails { Error } {
+    let .Table { entries } = value else { fail .BadConfig }
+    for entry in entries { if !allowed.contains(entry.key) { fail .BadConfig } }
+}
+priv fn string(value: toml.Value, key: str, fallback: str) -> str fails { Error } {
+    match value.get(key) { .None => fallback.clone(), .Some(.Str { v }) => v.clone(), _ => fail .BadConfig }
+}
+priv fn number(value: toml.Value, key: str, fallback: u64, max: u64) -> u64 fails { Error } {
+    let out = match value.get(key) { .None => fallback, .Some(.Int { v }) if v >= 0 => v.to_u64(), _ => fail .BadConfig }
+    if out > max { fail .BadConfig }
+    out
+}
+priv fn boolean(value: toml.Value, key: str, fallback: bool) -> bool fails { Error } {
+    match value.get(key) { .None => fallback, .Some(.Bool { v }) => v, _ => fail .BadConfig }
+}
+
+test "TOML config preserves source fields and validates authentication and bounds" {
+    let file = parse("root='root'\n[server]\nname='test'\nlisten='127.0.0.1:0'\nwelcome_message='hello'\nmax_connections=2\n[[users]]\nname='alice'\npassword='secret'\nhome='alice'\n")?
+    defer file.close()
+    assert file.root == "root" && file.listen == "127.0.0.1:0"
+    assert file.server.banner == "Welcome to test" && file.server.welcome_message == "hello"
+    assert !file.server.anonymous && file.server.accounts[0].home == "alice"
+    for bad in ["[server]\nmax_connections=0", "[server]\nmax_transfer=-1", "[[users]]\nname='a'\npassword='x'\nhome='../escape'", "[server]\nunknown=true", "[server]\npassive_port_start=21\npassive_port_end=22", "users=3", "server=3"] {
+        let parsed: Option<File> = try parse(bad)
+        match move parsed { .Some(value) => { value.close(); assert false }, .None => () }
+    }
+}

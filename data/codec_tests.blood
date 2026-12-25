@@ -1,0 +1,82 @@
+namespace data.codec
+
+test "JSON exact numbers sorted keys duplicate keys and Unicode" {
+    assert data.json.encode(data.json.decode("{\"z\":9007199254740993123456789,\"a\":1.2300e+40,\"a\":-0}")?)? == "{\"a\":-0,\"z\":9007199254740993123456789}"
+    assert data.json.encode(data.json.decode("\"\\ud83d\\ude00\"")?)? == "\"😀\""
+    assert (try data.json.decode("\"\\ud800\"")).is_err()
+    assert (try data.json.decode("\"\\ud800\"")).err() == .Some(Error.InvalidJson(0))
+    assert (try data.json.decode("{\"a\":\"\\ud800\"}")).err() == .Some(Error.InvalidJson(5))
+    data.json.validate("\"\\ud800\"", .Rfc8259)?
+    assert (try data.json.validate(" true", .Rfc4627)).err() == .Some(Error.InvalidJson(1))
+    assert data.json.compact(" { \"b\" : 1.00, \"a\" : \" x \\\" y \" } ")? == "{\"b\":1.00,\"a\":\" x \\\" y \"}"
+    assert data.json.format("{\"z\":1.20e+4,\"a\":[]}")? == "{\n  \"a\": [],\n  \"z\": 1.20e+4\n}\n"
+    for bad in ["", "[1,]", "{a:1}", "01", "true false", "1e", "\"\\x\""] { assert (try data.json.decode(bad)).is_err() }
+    assert (try data.json.decode("[\"é\",]")).err() == .Some(Error.InvalidJson(6))
+    assert data.json.encode(data.json.decode("{\"z\":1e+400,\"a\":\"<>&\\n\"}")?)? == "{\"a\":\"<>&\\n\",\"z\":1e+400}"
+    for bad in ["", "NaN", "+1", "01", "0x10", "1_0", "1 "] { assert (try number(bad)).is_err() }
+}
+
+test "JSON depth validation is independent of decoding" {
+    let text = "0"
+    for _ in 0..128 { text = "[${text}]" }
+    let _ = data.json.decode(text)?
+    text = "[${text}]"
+    assert (try data.json.decode(text)).err() == .Some(Error.InvalidJson(128))
+    for _ in 129..10000 { text = "[${text}]" }
+    data.json.validate(text, .Rfc8259)?
+    assert data.json.compact(text)? == text
+    assert data.json_highlight.render(text, false)? == text
+    assert (try data.json.validate("[${text}]", .Rfc8259)).err() == .Some(Error.TooDeep)
+    assert (try data.json.check_version([34u8, 255u8, 34u8], .Rfc8259)).err() == .Some(Error.InvalidUtf8(1))
+}
+
+test "JSONC source offsets strings comments and invalid comma positions" {
+    assert data.jsonc.decode("// config\n{\"x\":1,/*note*/\"a\":[true,],}")? == data.json.decode("{\"x\":1,\"a\":[true]}")?
+    assert data.jsonc.strip("//a\r\n[1,/*b\n*/]")? == "   \r\n[1    \n  ]"
+    assert data.jsonc.strip("/*é*/[1,]")?.len() == "/*é*/[1,]".len()
+    for bad in ["[,]", "{,}", "[1,,]", "{\"x\":,}", "{\"x\",}", "true,", "[1/*split*/2]", "/*open"] { assert (try data.jsonc.decode(bad)).is_err() }
+    assert data.jsonc.decode("[\"escaped\\\"//still text\", /*ok*/ null,]")? == data.json.decode("[\"escaped\\\"//still text\",null]")?
+}
+
+test "best effort JSON indentation" {
+    assert data.json_prettifier.reindent_str("{\"a\":[1,2],\"b\":{}}", .Spaces(2)) == "{\n  \"a\": [\n    1,\n    2\n  ],\n  \"b\": {}\n}"
+    assert data.json_prettifier.reindent_str("{\"a\":[1]}", .Tab) == "{\n\t\"a\": [\n\t\t1\n\t]\n}"
+    assert data.json_prettifier.reindent_str("]]", .Spaces(2)) == "\n]\n]"
+}
+
+test "Base64 RFC vectors padding and binary" {
+    let plain = ["", "f", "fo", "foo", "foob", "fooba", "foobar"]
+    let encoded = ["", "Zg==", "Zm8=", "Zm9v", "Zm9vYg==", "Zm9vYmE=", "Zm9vYmFy"]
+    for i in 0..plain.len() {
+        assert data.base64.encode(plain[i]) == encoded[i]
+        assert data.base64.decode(encoded[i])? == std.bytes.of_str(plain[i])
+    }
+    assert data.base64.decode(data.base64.encode([0u8, 255u8, 16u8, 128u8, 127u8]))? == [0u8, 255u8, 16u8, 128u8, 127u8]
+    assert (try data.base64.decode("Zg=")).err() == .Some(Error.InvalidBase64(0))
+    assert (try data.base64.decode("Zg==Zg==")).err() == .Some(Error.InvalidBase64(0))
+    assert (try data.base64.decode("Zm9v!A==")).err() == .Some(Error.InvalidBase64(4))
+    assert data.base64.decode("Zh==")? == std.bytes.of_str("f")
+}
+
+test "TOML exact decimal numbers subset and version profiles" {
+    assert data.toml.format("z = 0b101\n[a]\nx = 'hello'")? == "\"a\" = {\"x\" = \"hello\"}\n\"z\" = 5\n"
+    assert data.json.encode(data.toml.decode("x=[true, #comment\n 'hello',1_000,+2.5000e+40,]")?)? == "{\"x\":[true,\"hello\",1000,2.5000e+40]}"
+    assert data.toml.decode("x={a.b=1,a.c=true}")? == data.toml.decode("x.a.b=1\nx.a.c=true")?
+    for bad in ["a=1\na=2", "a={b=1}\na.c=2", "[a]\n[a]", "x=01", "x=1__2", "x={a=1,}", "x=[1 2]", "x=\"\\/\"", "x=\"\\ud800\"", "a=1\ra=2"] { assert (try data.toml.decode(bad)).is_err() }
+    for unsupported in ["x=1979-05-27", "[[items]]", "x='''multi\nline'''", "x=nan"] { assert (try data.toml.decode(unsupported)).is_err() }
+    for newer in ["x=\"\\e\"", "x=\"\\xE9\"", "x={a=1,}", "x={\na=1\n}", "x={a=1,#comment\nb=2,}"] {
+        assert (try data.toml.validate(newer, .V1_0)).is_err()
+        data.toml.validate(newer, .V1_1)?
+    }
+    assert data.toml.format_version("x={\na=\"\\xE9\",\n}", .V1_1)? == "\"x\" = {\"a\" = \"é\"}\n"
+    assert data.toml.format("x=1.23000000000000000001e+400")? == "\"x\" = 1.23000000000000000001e+400\n"
+    assert (try data.toml.validate("x=9223372036854775808", .V1_0)).err() == .Some(Error.UnsupportedToml(2))
+    assert (try data.toml.validate("x='''unfinished support'''", .V1_1)).err() == .Some(Error.UnsupportedToml(2))
+    assert (try data.toml.encode(.Number(std.json.Number { text: "NaN" }))).err() == .Some(Error.InvalidTomlValue)
+    assert (try data.toml.decode("x=0x8000000000000000_")).err() == .Some(Error.InvalidToml(20))
+    assert (try data.toml.decode("x={a.b=1,}")).err() == .Some(Error.InvalidToml(9))
+    let nested = "0"
+    for _ in 0..127 { nested = "[${nested}]" }
+    let _ = data.toml.decode("x=${nested}")?
+    assert (try data.toml.decode("x=[${nested}]")).err() == .Some(Error.TooDeep)
+}

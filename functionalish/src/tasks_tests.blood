@@ -1,0 +1,183 @@
+namespace functionalish.tests;
+
+@derive(Copy)
+struct Add {}
+impl functionalish.pseq.Reducer<i64> for Add { fn combine(s: Self, a: i64, b: i64) -> i64 { a + b } }
+@derive(Copy)
+struct Positive {}
+impl functionalish.pseq.Predicate<i64> for Positive { fn check(s: Self, x: i64) -> bool { x > 0 } }
+@derive(Copy)
+struct JoinText {}
+impl functionalish.pseq.Reducer<str> for JoinText { fn combine(s: Self, a: str, b: str) -> str { "$a$b" } }
+
+fn parallel_examples() needs { std.tasks.Tasks } fails { std.NotFound } {
+    let xs: Vec<i64> = [1, 2, 3, 4, 5, 6]
+    assert std.tasks.par_map(xs) { x => x * 2 } == [2i64, 4, 6, 8, 10, 12]
+    assert functionalish.pseq.filter(xs) { x => x % 2 == 0 } == [2i64, 4, 6]
+    assert functionalish.pseq.choose(xs) { x => if x % 2 == 0 { Option.Some("$x") } else { .None } } == ["2", "4", "6"]
+    assert functionalish.pseq.collect(xs) { x => let part: Vec<i64> = [x, x]; part }.len() == 12
+    let (yes, no) = functionalish.pseq.partition(xs) { x => x <= 3 }
+    assert yes == [1i64, 2, 3] && no == [4i64, 5, 6]
+    assert functionalish.pseq.reduce(xs, Add {}) == .Some(21)
+    let words: Vec<str> = ["a", "b", "c", "d"]
+    assert functionalish.pseq.reduce(words, JoinText {}) == .Some("abcd")
+    assert functionalish.pseq.exists(xs, Positive {})
+    assert functionalish.pseq.for_all(xs, Positive {})
+    let empty: Vec<i64> = []
+    assert !functionalish.pseq.exists(empty, Positive {})
+    assert functionalish.pseq.for_all(empty, Positive {})
+    assert functionalish.pseq.reduce(empty, Add {}).is_none()
+    let groups = functionalish.pseq.group_by(xs) { x => x % 2 }
+    assert groups.get(0)? == [2i64, 4, 6]
+    let counts = functionalish.pseq.count_by_key(xs) { x => x % 2 }
+    assert counts.get(0)? == 3
+}
+test "parallel operations with real pool" { provide { std.tasks.PoolTasks } { parallel_examples()? } }
+@tag("vm_only")
+test "parallel operations with deterministic tasks" { provide { std.tasks.Tasks.Deterministic } { parallel_examples()? } }
+
+test "native scoped fallible bounded tasks preserve order and cancel siblings" {
+    provide { std.tasks.PoolTasks } {
+        scope(max_concurrency = 2) {
+            let a = fork { 2i64 }
+            let b = fork { 3i64 }
+            assert std.tasks.Task.join_ok(move a) + std.tasks.Task.join_ok(move b) == 5
+        }
+        let results = std.tasks.all_n(5, 2) { i => Result<u64, str>.Ok(i * 2) }
+        assert results == .Ok([0u64, 2, 4, 6, 8])
+        let failed = std.tasks.all_n(5, 1) { i => if i == 2 { Result<u64, str>.Err("bad") } else { .Ok(i) } }
+        assert failed == .Err("bad")
+    }
+}
+
+struct Rows { at: u64 = 0, cleanup_error: bool = false }
+impl functionalish.taskseq.Source<i64, str> for Rows {
+    fn pull(mut s: Self) -> Result<Option<i64>, functionalish.taskseq.Error<str>> {
+        if s.at == 5 { return .Ok(.None) }
+        s.at += 1
+        .Ok(.Some(s.at.to_i64()))
+    }
+    fn close(mut s: Self) -> Vec<functionalish.taskseq.Error<str>> {
+        let errors: Vec<functionalish.taskseq.Error<str>> = []
+        if s.cleanup_error { errors.push(.Failed { error: "cleanup:${s.at}" }) }
+        errors
+    }
+}
+@derive(Copy)
+struct FailThird {}
+impl functionalish.taskseq.Transform<i64, i64, str> for FailThird {
+    fn apply(mut s: Self, move x: i64) -> Result<i64, str> { if x == 3 { .Err("map") } else { .Ok(x * 2) } }
+}
+@derive(Copy)
+struct KeepEven {}
+impl functionalish.taskseq.Predicate<i64, str> for KeepEven {
+    fn accepts(mut s: Self, x: i64) -> Result<bool, str> { .Ok(x % 2 == 0) }
+}
+
+test "fallible lazy source preserves partial values and cleanup errors" {
+    let source = Rows { cleanup_error: true }
+    let mapped: functionalish.taskseq.Mapped<Rows, FailThird, i64> = functionalish.taskseq.map_fallible(move source, FailThird {})
+    assert mapped.source.at == 0
+    let report: (Vec<i64>, Vec<functionalish.taskseq.Error<str>>) = functionalish.taskseq.to_vec(move mapped)
+    let (values, errors) = move report
+    assert values == [2i64, 4]
+    assert errors.len() == 2
+    assert errors[0] == .Failed { error: "map" }
+    assert errors[1] == .Failed { error: "cleanup:3" }
+}
+
+test "fallible take stops upstream without an extra pull" {
+    let source = Rows { cleanup_error: true }
+    let filtered = functionalish.taskseq.filter_fallible(move source, KeepEven {})
+    let taken = functionalish.taskseq.take(move filtered, 2)
+    let (values, errors) = functionalish.taskseq.to_vec(move taken)
+    assert values == [2i64, 4] && errors.len() == 1
+    assert errors[0] == .Failed { error: "cleanup:4" }
+}
+
+test "fallible iterator lifts native iter and terminal callback fails fast" {
+    let source: functionalish.taskseq.From<std.Range, str> = functionalish.taskseq.from_iter(std.iter.range(0, 5))
+    let visited: Vec<u64> = []
+    let errors = functionalish.taskseq.for_each(move source) { (n: u64) -> Result<(), str> =>
+        visited.push(n)
+        if n == 2 { Result<(), str>.Err("stop") } else { .Ok(()) }
+    }
+    assert visited == [0u64, 1, 2]
+    assert errors.len() == 1 && errors[0] == .Failed { error: "stop" }
+}
+
+test "pre-cancelled fallible source does not pull and still closes" {
+    provide { std.tasks.Tasks.Deterministic } {
+        scope {
+            std.tasks.scope_token().cancel()
+            let source = Rows { cleanup_error: true }
+            let (values, errors) = functionalish.taskseq.to_vec(move source)
+            assert values.is_empty() && errors.len() == 2
+            assert errors[0] == .Cancelled
+            assert errors[1] == .Failed { error: "cleanup:0" }
+        }
+    }
+}
+
+test "zero fallible take closes without pulling" {
+    let source = functionalish.taskseq.take(Rows { cleanup_error: true }, 0)
+    let (values, errors) = functionalish.taskseq.to_vec(move source)
+    assert values.is_empty() && errors.len() == 1
+    assert errors[0] == .Failed { error: "cleanup:0" }
+}
+
+test "task terminal accepts inline effectful callbacks" {
+    provide { std.tasks.Tasks.Deterministic } {
+        scope {
+            let source: functionalish.taskseq.From<std.Range, std.tasks.Cancelled> = functionalish.taskseq.from_iter(std.iter.range(0, 3))
+            let calls: u64 = 0
+            let errors = functionalish.taskseq.for_each(move source) { (n: u64) -> Result<(), std.tasks.Cancelled> =>
+                calls += n
+                assert std.tasks.Tasks.width() > 0
+                .Ok(())
+            }
+            assert calls == 3 && errors.is_empty()
+        }
+    }
+}
+
+fn cancelled_sibling(i: u64, started: std.sync.Atomic<bool>, joined: std.sync.Atomic<bool>) -> Result<u64, str> needs { std.tasks.Tasks } {
+    if i == 0 {
+        started.store(true, .Release)
+        defer joined.store(true, .Release)
+        match try { std.tasks.sleep(std.time.seconds(60))? } {
+            .Err(_) => .Err("cancelled"),
+            .Ok(_) => .Ok(0),
+        }
+    } else {
+        while !started.load(.Acquire) {
+            let _ = try { std.tasks.sleep(std.time.nanos(1))? }
+        }
+        .Err("bad")
+    }
+}
+
+test "native all_n joins a cancelled sibling before returning" {
+    provide { std.tasks.PoolTasks } {
+        let started = std.sync.Atomic.new(false)
+        let joined = std.sync.Atomic.new(false)
+        let result = std.tasks.all_n(2, 2) { i => cancelled_sibling(i, started, joined) }
+        assert result == .Err("bad") && joined.load(.Acquire)
+    }
+}
+
+test "cancellation inside terminal callback stops the next item and keeps cleanup errors" {
+    provide { std.tasks.Tasks.Deterministic } {
+        scope {
+            let visited: Vec<i64> = []
+            let errors = functionalish.taskseq.for_each(Rows { cleanup_error: true }) { (n: i64) -> Result<(), str> =>
+                visited.push(n)
+                std.tasks.scope_token().cancel()
+                .Ok(())
+            }
+            assert visited == [1i64] && errors.len() == 2
+            assert errors[0] == .Cancelled
+            assert errors[1] == .Failed { error: "cleanup:1" }
+        }
+    }
+}

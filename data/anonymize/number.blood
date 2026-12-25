@@ -1,0 +1,50 @@
+namespace anonymize
+
+/// Normalises integral JSON numbers without a floating-point conversion.
+priv fn integer_text(text: str) -> Option<str> fails { Error } {
+    if text.len() > 10000 { fail Error.NumberTooLarge }
+    let parsed = try { std.json.decode<std.json.Value>(text)? } catch {
+        std.json.Bad { .. } => fail Error.MalformedValue,
+    }
+    if !(parsed is .Number { .. }) { fail Error.MalformedValue }
+    let digits = ""
+    let fractional = 0i64
+    let after_dot = false
+    let at = if text.starts_with("-") { 1u64 } else { 0u64 }
+    while at < text.len() && text.byte(at) != 'e' && text.byte(at) != 'E' {
+        let byte = text.byte(at)
+        if byte == '.' { after_dot = true }
+        else {
+            if byte < '0' || byte > '9' { fail Error.MalformedValue }
+            digits.push_byte(byte)
+            if after_dot { fractional = fractional + 1 }
+        }
+        at = at + 1
+    }
+    let exponent = 0i64
+    if at < text.len() {
+        let token = text[at + 1..text.len()]
+        let unsigned = if token.starts_with("+") { token[1..token.len()].clone() } else { token.clone() }
+        exponent = try { std.num.parse_i64(unsigned)? } catch {
+            std.Malformed { .. } | std.Overflow {} => fail Error.NumberTooLarge,
+        }
+        if exponent < -10000 || exponent > 10000 { fail Error.NumberTooLarge }
+    }
+    let scale = exponent - fractional
+    if scale < 0 {
+        let remove = (0 - scale).to_u64()
+        if remove >= digits.len() {
+            for byte_at in 0..digits.len() { if digits.byte(byte_at) != '0' { return .None } }
+            return .Some("0")
+        }
+        for byte_at in digits.len() - remove..digits.len() { if digits.byte(byte_at) != '0' { return .None } }
+        digits = digits[0..digits.len() - remove].clone()
+    } else {
+        if digits.len() + scale.to_u64() > 10000 { fail Error.NumberTooLarge }
+        digits.push(std.text.repeat("0", scale.to_u64()))
+    }
+    let first = 0u64
+    while first + 1 < digits.len() && digits.byte(first) == '0' { first = first + 1 }
+    let magnitude = digits[first..digits.len()]
+    if text.starts_with("-") && magnitude != "0" { .Some("-$magnitude") } else { .Some(magnitude.clone()) }
+}

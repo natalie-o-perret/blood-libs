@@ -1,0 +1,284 @@
+namespace irc.network
+
+pub fn capabilities() -> Map<str, str> {
+    let out = Map.new<str, str>()
+    for name in irc.words("server-time message-tags batch draft/chathistory echo-message multi-prefix userhost-in-names no-implicit-names away-notify extended-join setname cap-notify invite-notify account-tag account-notify chghost extended-monitor labeled-response standard-replies") { out.insert(name.clone(), "") }
+    out
+}
+
+pub fn configure(state: State, id: u64, caps: Set<str>, account: str) -> State fails { irc.Error } {
+    let out = state.clone()
+    let person = user(state, id)?
+    if !account.is_empty() && !irc.config.valid_account(account) { fail irc.Error.InvalidAccount }
+    person.capabilities = caps.clone()
+    person.account = account.clone()
+    out.users.insert(id, move person)
+    out
+}
+
+priv fn prefixes(roles: Set<u8>) -> str {
+    let out = ""
+    for mode in irc.words("q a o h v") {
+        if roles.contains(mode.byte(0)) { out.push(match mode { "q" => "~", "a" => "&", "o" => "@", "h" => "%", _ => "+" }) }
+    }
+    out
+}
+
+priv fn private_scope(state: State, id: u64) -> str fails { irc.Error } {
+    let person = user(state, id)?
+    if !person.account.is_empty() { return "${state.server}/account/${irc.key(person.account)}" }
+    if state.instance.is_empty() { return "" }
+    "${state.server}/session/${state.instance}/${id}"
+}
+
+pub fn render(state: State, id: u64, message: irc.Message) -> str fails { irc.Error } {
+    let recipient = user(state, id)?
+    let msg = message.clone()
+    if recipient.capabilities.contains("server-time") && !msg.tags.contains("time") { msg.tags.insert("time", state.time.clone()) }
+    if msg.prefix is .Some(prefix) {
+        if !prefix.user.is_empty() {
+            if find(state, prefix.nick) is .Some(sender) {
+                let person = user(state, sender)?
+                if recipient.capabilities.contains("account-tag") && !person.account.is_empty() && !msg.tags.contains("account") { msg.tags.insert("account", person.account.clone()) }
+                if msg.command == "JOIN" && msg.params.len() == 1 && recipient.capabilities.contains("extended-join") {
+                    msg.params.push(if person.account.is_empty() { "*" } else { person.account.clone() })
+                    msg.params.push(person.real_name.clone())
+                }
+            }
+        }
+    }
+    let keys = msg.tags.keys_view().to_vec()
+    for key in keys {
+        let cap = match key {
+            "time" => "server-time", "batch" => "batch", "account" => "account-tag",
+            "label" => "labeled-response", "draft/chathistory-end" => "draft/chathistory", _ => "message-tags",
+        }
+        if !recipient.capabilities.contains(cap) { let _ = msg.tags.remove(key) }
+    }
+    let line = irc.format(msg)
+    let _ = irc.read(line)?
+    line
+}
+
+priv fn render_all(mut out: Output) fails { irc.Error } {
+    let rendered: Vec<irc.room.Delivery> = []
+    for item in out.deliveries {
+        let msg = irc.read(item.line)?
+        if out.state.users.lookup(item.id) is .Some(recipient) {
+            if msg.command != "TAGMSG" || recipient.capabilities.contains("message-tags") {
+                rendered.push(irc.room.Delivery { id: item.id, line: render(out.state, item.id, msg)? })
+            }
+        } else { rendered.push(item.clone()) }
+    }
+    out.deliveries = move rendered
+}
+
+priv fn batch_id(mut state: State) -> str fails { irc.Error } {
+    if state.next_batch == 18446744073709551615 { fail irc.Error.SessionLimit }
+    let id = "blood-batch-${state.next_batch}"
+    state.next_batch = state.next_batch + 1
+    id
+}
+
+priv fn finish_response(mut out: Output, id: u64, label: str) fails { irc.Error } {
+    if out.state.users.lookup(id) is .Some(person) {
+        if !label.is_empty() && person.capabilities.contains("labeled-response") {
+            let responses: Vec<irc.Message> = []
+            let immediate: Vec<irc.room.Delivery> = []
+            let history_batch = false
+            for item in out.deliveries { if item.id == id { let msg = irc.read(item.line)?; if msg.command == "BATCH" && msg.param(0).starts_with("+") { history_batch = true } } }
+            for item in out.deliveries {
+                let msg = irc.read(item.line)?
+                let own_echo = !history_batch && (msg.command == "PRIVMSG" || msg.command == "NOTICE" || msg.command == "TAGMSG") && match msg.prefix { .Some(prefix) => irc.key(prefix.nick) == irc.key(person.nick), .None => false }
+                if item.id == id && !own_echo { responses.push(msg.clone()) }
+                else { immediate.push(item.clone()) }
+            }
+            out.deliveries = move immediate
+            if responses.is_empty() {
+                let msg = irc.Message { prefix: .Some(irc.Prefix { nick: out.state.server.clone() }), command: "ACK" }
+                msg.tags.insert("label", label.clone())
+                emit(mut out, id, irc.format(msg))
+            } else if responses.len() == 1 || responses[0].command == "BATCH" && responses[0].param(0).starts_with("+") {
+                responses[0].tags.insert("label", label.clone())
+                for msg in responses { emit(mut out, id, irc.format(msg)) }
+            } else {
+                let batch = batch_id(mut out.state)?
+                let first = irc.Message { prefix: .Some(irc.Prefix { nick: out.state.server.clone() }), command: "BATCH", params: ["+${batch}", "labeled-response"] }
+                first.tags.insert("label", label.clone())
+                emit(mut out, id, irc.format(first))
+                for response in responses { let msg = response.clone(); msg.tags.insert("batch", batch.clone()); emit(mut out, id, irc.format(msg)) }
+                emit(mut out, id, irc.sourced(out.state.server, "BATCH", ["-${batch}"])?)
+            }
+        }
+    }
+    render_all(mut out)?
+}
+
+priv fn event_peers(state: State, id: u64, capability: str) -> Set<u64> fails { irc.Error } {
+    let person = user(state, id)?
+    let out = Set.new<u64>()
+    for name in state.channels.keys_view() {
+        if state.channels.lookup(name) is .Some(channel) {
+            if channel.members.contains(id) { for other in channel.members.keys_view() { if user(state, other)?.capabilities.contains(capability) { let _ = out.insert(other) } } }
+        }
+    }
+    for other in state.users.keys_view() {
+        let watcher = user(state, other)?
+        if watcher.capabilities.contains("extended-monitor") && watcher.capabilities.contains(capability) && watcher.monitor.contains(irc.key(person.nick)) { let _ = out.insert(other) }
+    }
+    out
+}
+
+priv fn notify(mut out: Output, id: u64, capability: str, command: str, params: Vec<str>) fails { irc.Error } {
+    let line = irc.sourced(source(user(out.state, id)?), command, params)?
+    for other in event_peers(out.state, id, capability)?.items_view() { if other != id { emit(mut out, other, line) } }
+}
+
+pub fn account(state: State, id: u64, account_name: str) -> Output fails { irc.Error } {
+    if !account_name.is_empty() && !irc.config.valid_account(account_name) { fail irc.Error.InvalidAccount }
+    let out = Output { state: state.clone() }
+    let person = user(state, id)?
+    person.account = account_name.clone()
+    out.state.users.insert(id, move person)
+    notify(mut out, id, "account-notify", "ACCOUNT", [if account_name.is_empty() { "*" } else { account_name.clone() }])?
+    render_all(mut out)?
+    out
+}
+
+pub fn change_host(state: State, id: u64, username: str, host: str) -> Output fails { irc.Error } {
+    if username.is_empty() || username.len() > 32 || host.is_empty() || host.len() > 253 || !irc.safe(username) || !irc.safe(host)
+        || username.contains(" ") || username.contains("@") || username.contains("!") || host.contains(" ") || host.contains("@") || host.contains("!") || host.contains(":") { fail irc.Error.InvalidConfig }
+    let out = Output { state: state.clone() }
+    let person = user(state, id)?
+    let line = irc.sourced(source(person), "CHGHOST", [username.clone(), host.clone()])?
+    for other in event_peers(state, id, "chghost")?.items_view() { if other != id { emit(mut out, other, line) } }
+    person.user = username.clone(); person.host = host.clone()
+    out.state.users.insert(id, move person)
+    render_all(mut out)?
+    out
+}
+
+priv fn setname(mut out: Output, id: u64, msg: irc.Message) fails { irc.Error } {
+    if msg.params.len() != 1 || msg.param(0).is_empty() || msg.param(0).len() > 128 {
+        emit(mut out, id, irc.sourced(out.state.server, "FAIL", ["SETNAME", "INVALID_REALNAME", "Invalid real name"])?)
+        return
+    }
+    let person = user(out.state, id)?
+    person.real_name = msg.param(0)
+    out.state.users.insert(id, person.clone())
+    notify(mut out, id, "setname", "SETNAME", [person.real_name.clone()])?
+    if person.capabilities.contains("setname") { emit(mut out, id, irc.sourced(source(person), "SETNAME", [person.real_name.clone()])?) }
+}
+
+priv fn monitor_event(mut out: Output, person: User, online: bool) fails { irc.Error } {
+    let ids = out.state.users.keys_view().to_vec()
+    for other in ids {
+        if user(out.state, other)?.monitor.contains(irc.key(person.nick)) { reply(mut out, other, if online { "730" } else { "731" }, [if online { source(person) } else { person.nick.clone() }])? }
+    }
+}
+
+priv fn monitor(mut out: Output, id: u64, msg: irc.Message) fails { irc.Error } {
+    let person = user(out.state, id)?
+    match irc.upper(msg.param(0)) {
+        "+" => {
+            for nick in msg.param(1).split(",") {
+                if !irc.valid_nick(nick) || nick.len() > 24 { continue }
+                if !person.monitor.contains(irc.key(nick)) && person.monitor.len() >= 100 { reply(mut out, id, "734", ["100", nick.clone(), "Monitor list is full"])?; continue }
+                person.monitor.insert(irc.key(nick), nick.clone())
+                if find(out.state, nick) is .Some(other) { reply(mut out, id, "730", [source(user(out.state, other)?)])? }
+                else { reply(mut out, id, "731", [nick.clone()])? }
+            }
+        },
+        "-" => for nick in msg.param(1).split(",") { let _ = person.monitor.remove(irc.key(nick)) },
+        "C" => person.monitor.clear(),
+        "L" => {
+            for key in person.monitor.keys_view() { reply(mut out, id, "732", [person.monitor.get(key) ?? ""])? }
+            reply(mut out, id, "733", ["End of MONITOR list"])?
+        },
+        "S" => {
+            for key in person.monitor.keys_view() {
+                if find(out.state, key) is .Some(other) { reply(mut out, id, "730", [source(user(out.state, other)?)])? }
+                else { reply(mut out, id, "731", [person.monitor.get(key) ?? ""])? }
+            }
+        },
+        _ => reply(mut out, id, "461", ["MONITOR", "Invalid MONITOR subcommand"] )?,
+    }
+    out.state.users.insert(id, move person)
+}
+
+priv fn history_fail(mut out: Output, id: u64, code: str, subcommand: str, text: str) fails { irc.Error } {
+    emit(mut out, id, irc.sourced(out.state.server, "FAIL", ["CHATHISTORY", code.clone(), subcommand.clone(), text.clone()])?)
+}
+
+pub fn history_batch(state: State, id: u64, target: str, selection: irc.history.Selection, kind: str) -> Output fails { irc.Error } {
+    let out = Output { state: state.clone() }
+    let batched = user(state, id)?.capabilities.contains("batch")
+    let batch = if batched { batch_id(mut out.state)? } else { "" }
+    if batched {
+        let params: Vec<str> = ["+${batch}", kind.clone()]
+        if !target.is_empty() { params.push(target.clone()) }
+        let first = irc.Message { prefix: .Some(irc.Prefix { nick: state.server.clone() }), command: "BATCH", params: move params }
+        if selection.complete { first.tags.insert("draft/chathistory-end", "") }
+        emit(mut out, id, irc.format(first))
+    }
+    for entry in selection.entries {
+        let msg = entry.msg.clone()
+        if batched { msg.tags.insert("batch", batch.clone()) }
+        emit(mut out, id, irc.format(msg))
+    }
+    if batched { emit(mut out, id, irc.sourced(state.server, "BATCH", ["-${batch}"])?) }
+    out
+}
+
+priv fn chathistory(mut out: Output, id: u64, msg: irc.Message) fails { irc.Error } {
+    if !user(out.state, id)?.capabilities.contains("draft/chathistory") { reply(mut out, id, "421", ["CHATHISTORY", "Unknown command"])?; return }
+    let command = irc.upper(msg.param(0))
+    if command == "TARGETS" { history_targets(mut out, id, msg)?; return }
+    let expected: u64 = if command == "BETWEEN" { 5 } else { 4 }
+    if msg.params.len() != expected { history_fail(mut out, id, "INVALID_PARAMS", command, "Invalid parameters")?; return }
+    let target = msg.param(1)
+    let limit = irc.dcc.uint(msg.trailing()) ?? 0
+    if limit == 0 { history_fail(mut out, id, "INVALID_PARAMS", command, "Invalid limit")?; return }
+    if irc.valid_channel(target) {
+        let .Some(channel) = out.state.channels.lookup(irc.key(target)) else { history_fail(mut out, id, "INVALID_TARGET", command, "Messages could not be retrieved")?; return }
+        if !channel.members.contains(id) { history_fail(mut out, id, "INVALID_TARGET", command, "Messages could not be retrieved")?; return }
+    }
+    let selected: Option<irc.history.Selection> = try irc.history.select(history_entries(out.state, id, target)?, command, msg.params.slice(2, msg.params.len() - 1), std.num.min(limit, 50))
+    let .Some(selection) = selected else { history_fail(mut out, id, "INVALID_PARAMS", command, "Invalid reference or selector")?; return }
+    let result = history_batch(out.state, id, target, selection, "chathistory")?
+    out.state = result.state.clone()
+    for item in result.deliveries { out.deliveries.push(item.clone()) }
+}
+
+priv fn history_targets(mut out: Output, id: u64, msg: irc.Message) fails { irc.Error } {
+    if msg.params.len() != 4 || !msg.param(1).starts_with("timestamp=") || !msg.param(2).starts_with("timestamp=") { history_fail(mut out, id, "INVALID_PARAMS", "TARGETS", "Invalid parameters")?; return }
+    let first: Option<std.time.Timestamp> = try irc.history.timestamp(msg.param(1)[10..msg.param(1).len()])
+    let second: Option<std.time.Timestamp> = try irc.history.timestamp(msg.param(2)[10..msg.param(2).len()])
+    let limit = irc.dcc.uint(msg.param(3)) ?? 0
+    if first.is_none() || second.is_none() || limit == 0 { history_fail(mut out, id, "INVALID_PARAMS", "TARGETS", "Invalid limit or timestamp")?; return }
+    let .Some(a) = first else { fail irc.Error.InvalidTimestamp }
+    let .Some(b) = second else { fail irc.Error.InvalidTimestamp }
+    let from = std.num.min(a, b)
+    let to = std.num.max(a, b)
+    let latest = Map.new<str, irc.history.Stored>()
+    let private = private_scope(out.state, id)?
+    for record in out.state.history.records {
+        let visible = if irc.valid_channel(record.target) {
+            (record.network == private || record.network == irc.key(out.state.server)) && match out.state.channels.lookup(record.target) { .Some(channel) => channel.members.contains(id), .None => false }
+        } else { record.network == private }
+        if visible && match latest.lookup(record.target) { .Some(previous) => record.time >= previous.time, .None => true } { latest.insert(record.target.clone(), record.clone()) }
+    }
+    let entries: Vec<irc.history.Entry> = []
+    for key in latest.keys_view() {
+        if latest.lookup(key) is .Some(record) {
+            let when = irc.history.timestamp(record.time)?
+            if when > from && when < to { entries.push(irc.history.Entry { time: record.time.clone(), msg: irc.Message { command: "CHATHISTORY", params: ["TARGETS", key.clone(), record.time.clone()] } }) }
+        }
+    }
+    entries.sort_by { (a: irc.history.Entry, b: irc.history.Entry) -> std.Ordering => b.time.cmp(a.time) }
+    let maximum = std.num.min(limit, 50)
+    let selection = irc.history.Selection { entries: entries.slice(0, std.num.min(maximum, entries.len())), complete: entries.len() <= maximum }
+    let result = history_batch(out.state, id, "", selection, "draft/chathistory-targets")?
+    out.state = result.state.clone()
+    for item in result.deliveries { out.deliveries.push(item.clone()) }
+}

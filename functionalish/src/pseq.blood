@@ -1,0 +1,79 @@
+namespace functionalish.pseq;
+
+pub trait Reducer<T> { fn combine(s: Self, a: T, b: T) -> T from {}; }
+pub trait Predicate<T> { fn check(s: Self, x: T) -> bool; }
+
+fn reduce_group<T: std.Clone + std.Storable, F: Reducer<T>>(items: Vec<T>, reducer: F) -> Option<T> from {} {
+    let source = functionalish.seq.of_vec(items)
+    let .Some(acc) = source.next() else { return .None }
+    loop { match source.next() { .Some(x) => acc = reducer.combine(acc, x), .None => break } }
+    .Some(move acc)
+}
+
+/// Parallel predicates, ordered compaction. std.tasks.par_map/par_for cover map/iteration directly.
+pub fn filter<T: std.Clone + std.Shareable>(items: Vec<T>, keep: |T| -> bool from {}) -> Vec<T> needs { std.tasks.Tasks } {
+    let flags = std.tasks.par_map(items, keep)
+    let out: Vec<T> = []
+    for i in 0..items.len() { if flags[i] { out.push(items[i].clone()) } }
+    out
+}
+pub fn collect<T: std.Shareable, U: std.Portable>(items: Vec<T>, f: |T| -> Vec<U> from {}) -> Vec<U> needs { std.tasks.Tasks } {
+    let groups = std.tasks.par_map(items, f)
+    let out: Vec<U> = []
+    for group in move groups { for x in move group { out.push(move x) } }
+    out
+}
+pub fn choose<T: std.Shareable, U: std.Portable>(items: Vec<T>, f: |T| -> Option<U> from {}) -> Vec<U> needs { std.tasks.Tasks } {
+    let options = std.tasks.par_map(items, f)
+    let out: Vec<U> = []
+    for option in move options { if move option is .Some(x) { out.push(move x) } }
+    out
+}
+pub fn partition<T: std.Clone + std.Shareable>(items: Vec<T>, keep: |T| -> bool from {}) -> (Vec<T>, Vec<T>) needs { std.tasks.Tasks } {
+    let flags = std.tasks.par_map(items, keep)
+    let yes: Vec<T> = []
+    let no: Vec<T> = []
+    for i in 0..items.len() { if flags[i] { yes.push(items[i].clone()) } else { no.push(items[i].clone()) } }
+    (move yes, move no)
+}
+/// Associative reducer required. Chunk partials are merged in input order.
+pub fn reduce<T: std.Clone + std.Storable + std.Portable + std.Shareable, F: Reducer<T> + std.Shareable>(items: Vec<T>, reducer: F) -> Option<T> needs { std.tasks.Tasks } {
+    if items.is_empty() { return .None }
+    let runs = std.num.min(items.len(), std.num.max(1u64, std.tasks.Tasks.width()))
+    let groups = functionalish.vec.split_into(items, runs)
+    let partials = std.tasks.par_map(groups) { group => reduce_group(group, reducer) }
+    let values: Vec<T> = []
+    for partial in move partials { if move partial is .Some(x) { values.push(move x) } }
+    reduce_group(values, reducer)
+}
+pub fn group_by<T: std.Clone + std.Shareable, K: std.Clone + std.Portable + std.Eq + std.Hash>(items: Vec<T>, key: |T| -> K from {}) -> Map<K, Vec<T>> needs { std.tasks.Tasks } {
+    let keys = std.tasks.par_map(items, key)
+    let out: Map<K, Vec<T>> = Map.new()
+    for i in 0..items.len() {
+        let k = keys[i].clone()
+        let group = out.remove(k).unwrap_or([])
+        group.push(items[i].clone())
+        out.insert(move k, move group)
+    }
+    out
+}
+pub fn count_by_key<T: std.Shareable, K: std.Portable + std.Eq + std.Hash>(items: Vec<T>, key: |T| -> K from {}) -> Map<K, u64> needs { std.tasks.Tasks } {
+    let keys = std.tasks.par_map(items, key)
+    let out: Map<K, u64> = Map.new()
+    for k in move keys { let n = out.lookup(k).unwrap_or(0); out.insert(move k, n + 1) }
+    out
+}
+/// Cancellation is cooperative. Already-running predicates can still finish.
+fn quantify<T: std.Shareable, F: Predicate<T> + std.Shareable>(items: Vec<T>, predicate: F, wanted: bool) -> bool needs { std.tasks.Tasks } {
+    let found = std.sync.Atomic.new(false)
+    std.tasks.par_for(items) { x =>
+        if !found.load(.Acquire) && predicate.check(x) == wanted { found.store(true, .Release) }
+    }
+    found.load(.Acquire)
+}
+pub fn exists<T: std.Shareable, F: Predicate<T> + std.Shareable>(items: Vec<T>, predicate: F) -> bool needs { std.tasks.Tasks } {
+    quantify(items, predicate, true)
+}
+pub fn for_all<T: std.Shareable, F: Predicate<T> + std.Shareable>(items: Vec<T>, predicate: F) -> bool needs { std.tasks.Tasks } {
+    !quantify(items, predicate, false)
+}

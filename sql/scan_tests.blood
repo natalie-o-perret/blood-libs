@@ -1,0 +1,63 @@
+namespace typed_sql.tests
+
+@derive(Eq)
+priv struct Product {
+    id: i64,
+    label: str,
+    price: f64,
+    note: Option<str>,
+}
+
+impl typed_sql.scan.Mapper for Product {
+    fn empty() -> Product { Product { id: 0, label: "", price: 0.0, note: .None } }
+
+    fn bind(mut dest: Product, name: str, value: sql.Val) fails { sql.Error } {
+        match name {
+            "id" => dest.id = sql.FromVal.from_val(value)?,
+            "label" => dest.label = sql.FromVal.from_val(value)?,
+            "price" => dest.price = sql.FromVal.from_val(value)?,
+            "note" => dest.note = sql.FromVal.from_val(value)?,
+            _ => (),
+        }
+    }
+}
+
+test "scan binds reordered columns and ignores unknown columns" {
+    let record = sql.Record { vals: [sql.text("Apple"), sql.null(), sql.int(7), sql.real(0.99)] }
+    let value = typed_sql.scan.decode<Product>(["label", "extra", "id", "price"], record)?
+    assert value.id == 7
+    assert value.label == "Apple"
+    assert value.price == 0.99
+    assert value.note is .None
+}
+
+test "scan missing columns preserve initial and existing fields" {
+    let record = sql.Record { vals: [sql.text("Pear")] }
+    let value = typed_sql.scan.decode<Product>(["label"], record)?
+    assert value.id == 0
+    assert value.price == 0.0
+    let dest = Product { id: 9, label: "old", price: 4.0, note: .Some("kept") }
+    typed_sql.scan.scan(["label"], record, mut dest)?
+    assert dest.id == 9
+    assert dest.price == 4.0
+    assert dest.note == .Some("kept")
+    assert dest.label == "Pear"
+}
+
+test "scan empty and duplicate result columns follow scan order" {
+    let empty = typed_sql.scan.decode<Product>([], sql.Record { vals: [] })?
+    assert empty == Product { id: 0, label: "", price: 0.0, note: .None }
+    let value = typed_sql.scan.decode<Product>(["id", "id"], sql.Record { vals: [sql.int(1), sql.int(2)] })?
+    assert value.id == 2
+}
+
+test "scan rejects malformed row widths and invalid typed values" {
+    assert (try typed_sql.scan.decode<Product>(["id"], sql.Record { vals: [] })) is .Err(sql.Error.Decode)
+    assert (try typed_sql.scan.decode<Product>([], sql.Record { vals: [sql.int(1)] })) is .Err(sql.Error.Decode)
+    assert (try typed_sql.scan.decode<Product>(["id"], sql.Record { vals: [sql.text("1")] })) is .Err(sql.Error.Decode)
+    assert (try typed_sql.scan.decode<Product>(["id"], sql.Record { vals: [sql.null()] })) is .Err(sql.Error.Decode)
+    let nullable = typed_sql.scan.decode<Product>(["note"], sql.Record { vals: [sql.null()] })?
+    assert nullable.note is .None
+    let present = typed_sql.scan.decode<Product>(["note"], sql.Record { vals: [sql.text("ripe")] })?
+    assert present.note == .Some("ripe")
+}

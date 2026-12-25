@@ -1,0 +1,51 @@
+namespace tui.screen;
+
+test "screen source frame clipping cursor and dimensions" {
+    let small = Size { width: 4, height: 2 }
+    assert frame(small, ["abcdef", "\u{1b}[31m"], .Hidden)?.rows() == ["abcd", "?[31"]
+    assert frame(small, ["┌──┐extra", "│é\u{1b}│"], .Hidden)?.rows() == ["┌──┐", "│??│"]
+    assert frame(small, ["a", "b", "ignored"], .Hidden)?.rows() == ["a", "b"]
+    assert frame(small, [], .At { x: 3, y: 1 })?.cursor() == .At { x: 3, y: 1 }
+    assert frame(small, [], .Hidden)?.size() == small
+    for size in [Size { width: 0, height: 2 }, Size { width: 513, height: 2 }, Size { width: 1, height: 0 }, Size { width: 1, height: 257 }, Size { width: 0xffffffffffffffff, height: 0xffffffffffffffff }] {
+        let invalid = try { frame(size, [], .Hidden)?; false } catch { Error.InvalidSize => true, Error.InvalidCursor => false }
+        assert invalid
+    }
+    let precedence = try { frame(Size { width: 0, height: 2 }, [], .At { x: 0xffffffffffffffff, y: 0 })?; false }
+        catch { Error.InvalidSize => true, Error.InvalidCursor => false }
+    assert precedence
+    for cursor in [Cursor.At { x: 4, y: 0 }, Cursor.At { x: 0, y: 2 }, Cursor.At { x: 0xffffffffffffffff, y: 0 }] {
+        let invalid = try { frame(small, [], cursor)?; false } catch { Error.InvalidCursor => true, Error.InvalidSize => false }
+        assert invalid
+    }
+    assert frame(Size { width: 512, height: 256 }, [], .At { x: 511, y: 255 })?.rows().len() == 256
+}
+
+test "screen source exact first unchanged and changed row output" {
+    let small = Size { width: 4, height: 2 }
+    assert render(.First, frame(small, [], .Hidden)?) == "\u{1b}[?25l\u{1b}[0m\u{1b}[2J\u{1b}[1;1H\u{1b}[2K\u{1b}[2;1H\u{1b}[2K"
+    let same = frame(small, ["ab"], .Hidden)?
+    assert render(.After(same.clone()), same) == "\u{1b}[?25l\u{1b}[0m"
+    let before = frame(small, ["abcd", "same"], .Hidden)?
+    let after = frame(small, ["a", "same"], .At { x: 1, y: 0 })?
+    assert render(.After(before), after) == "\u{1b}[?25l\u{1b}[0m\u{1b}[1;1H\u{1b}[2Ka\u{1b}[1;2H\u{1b}[?25h"
+    let old = frame(small, ["old"], .Hidden)?
+    let resized = frame(Size { width: 3, height: 1 }, ["abc"], .Hidden)?
+    assert render(.After(old), resized) == "\u{1b}[?25l\u{1b}[0m\u{1b}[2J\u{1b}[1;1H\u{1b}[2Kabc"
+}
+
+test "screen source styled frames and style-only repaint" {
+    let size = Size { width: 4, height: 2 }
+    let red: Vec<tui.style.Span> = [tui.style.span("abcdef", tui.style.Config { fg: .Ansi(1) })]
+    assert styled_frame(size, [red], .Hidden)?.rows() == ["\u{1b}[0;31;49mabcd\u{1b}[0m", ""]
+    let before = styled_frame(size, [[tui.style.span("same", tui.style.Config { fg: .Ansi(1) })]], .Hidden)?
+    let after = styled_frame(size, [[tui.style.span("same", tui.style.Config { fg: .Ansi(4) })]], .Hidden)?
+    assert render(.After(before), after) == "\u{1b}[?25l\u{1b}[0m\u{1b}[1;1H\u{1b}[2K\u{1b}[0;34;49msame\u{1b}[0m"
+}
+
+test "screen source mode sequences" {
+    assert ENTER == "\u{1b}[?1049h"
+    assert LEAVE == "\u{1b}[0m\u{1b}[?25h\u{1b}[?1049l"
+    assert tui.mouse.ENABLE == "\u{1b}[?1003h\u{1b}[?1006h"
+    assert tui.mouse.DISABLE == "\u{1b}[?1003l\u{1b}[?1006l"
+}

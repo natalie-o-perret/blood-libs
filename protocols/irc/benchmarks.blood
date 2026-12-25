@@ -1,0 +1,69 @@
+namespace irc
+
+@inline(never)
+priv fn bench_bytes_equal(actual: [u8], expected: [u8]) -> bool {
+    std.bytes.eq(actual, expected).black_box()
+}
+
+@inline(never)
+priv fn bench_messages_equal(actual: Message, expected: Message) -> bool {
+    (actual == expected).black_box()
+}
+
+priv fn bench_input() -> str {
+    let size = 1u64.black_box()
+    let input = ""
+    for _ in 0..size { input.push("@time=2026-09-08T12:00:00.000Z;msgid=abc\\s123 :nick!user@host.example PRIVMSG #roc :hello there, how is it going?") }
+    input
+}
+
+pub fn bench_parse(mut b: std.perf.Bencher) -> u64 {
+    let input = bench_input()
+    let parsed: Option<Message> = try parse(input)
+    assert parsed.is_some()
+    let expected = parsed.unwrap_or(Message { command: "" })
+    b.set_bytes_per_iter(input.len())
+    let checksum: u64 = 0
+    while b.step() {
+        let length = input.len().black_box()
+        let parsed: Option<Message> = try parse(input[0..length])
+        assert parsed.is_some()
+        if parsed is .Some(msg) {
+            assert bench_messages_equal(msg, expected)
+            checksum = checksum.wrapping_add(msg.trailing().len().black_box())
+        }
+    }
+    checksum
+}
+
+pub fn bench_format(mut b: std.perf.Bencher) -> u64 {
+    let input = bench_input()
+    let parsed: Option<Message> = try parse(input)
+    assert parsed.is_some()
+    b.set_bytes_per_iter(input.len())
+    let checksum: u64 = 0
+    if parsed is .Some(msg) {
+        let expected = format(msg)
+        while b.step() {
+            let _ = msg.params.len().black_box()
+            let formatted = format(msg)
+            assert bench_bytes_equal(formatted, expected)
+            checksum = checksum.wrapping_add(formatted.len().black_box())
+        }
+    }
+    checksum
+}
+
+test "IRC benchmark fixture and sinks observe tags prefix command and trailing text" {
+    let input = bench_input()
+    assert input.len() == 113
+    let msg = parse(input)?
+    assert msg.command == "PRIVMSG"
+    assert msg.trailing() == "hello there, how is it going?"
+    assert bench_messages_equal(msg, parse(input)?)
+    let changed = parse(input.replace("abc", "abd"))?
+    assert changed.trailing() == msg.trailing()
+    assert !bench_messages_equal(msg, changed)
+    assert bench_bytes_equal(format(msg), format(parse(input)?))
+    assert !bench_bytes_equal("abc", "abd")
+}

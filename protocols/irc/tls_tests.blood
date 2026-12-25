@@ -1,0 +1,75 @@
+namespace irc.tests
+
+priv fn fixture(name: str) -> str { "protocols/irc/tests/fixtures/${name}.pem" }
+
+test "native TLS transport verifies certificates and exchanges IRC bytes" {
+    provide { std.sys.Host } {
+        let identity = irc.transport.server_config(fixture("cert"), fixture("key"))?
+        defer identity.close()
+        let config = irc.transport.client_config("example.test", fixture("root"))?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer { let _ = irc.transport.close_fd(move listener) }
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .Some(std.os.Timespec { sec: 2, nsec: 0 }))?
+        let client = irc.transport.open_client(move fd, config)?
+        defer { let _ = irc.transport.close(move client) }
+        let accepted = std.sys.Net.accept(listener)?
+        let server = irc.transport.open_server(move accepted, identity)?
+        defer { let _ = irc.transport.close(move server) }
+        client.queue("PING :encrypted token")?
+        let got: Vec<str> = []
+        let end = std.sys.Clock.now() + 5000000000
+        while got.is_empty() && std.sys.Clock.now() < end {
+            client.flush()?
+            server.flush()?
+            for line in server.receive()?.lines { got.push(line.clone()) }
+            std.sys.Clock.sleep(std.time.Duration { ns: 1000000 })
+        }
+        assert client.secure() && server.secure() && got.len() == 1
+        assert got[0] == "PING :encrypted token"
+        server.queue("PONG :encrypted token")?
+        let reply: Vec<str> = []
+        while reply.is_empty() && std.sys.Clock.now() < end {
+            server.flush()?
+            for line in client.receive()?.lines { reply.push(line.clone()) }
+            std.sys.Clock.sleep(std.time.Duration { ns: 1000000 })
+        }
+        assert reply.len() == 1 && reply[0] == "PONG :encrypted token"
+    }
+}
+
+priv fn refused_tls(config: tls.ClientConfig) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock }
+    fails { irc.Error, std.sys.IoError, std.os.Errno } {
+    let identity = irc.transport.server_config(fixture("cert"), fixture("key"))?
+    defer identity.close()
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer { let _ = irc.transport.close_fd(move listener) }
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .Some(std.os.Timespec { sec: 2, nsec: 0 }))?
+    let client = irc.transport.open_client(move fd, config)?
+    defer { let _ = irc.transport.close(move client) }
+    let accepted = std.sys.Net.accept(listener)?
+    let server = irc.transport.open_server(move accepted, identity)?
+    defer { let _ = irc.transport.close(move server) }
+    client.queue("PASS secret-must-not-leak")?
+    for _ in 0..100 {
+        let ok: Option<()> = try client.flush()
+        if ok.is_none() { return !client.established() }
+        let progressed: Option<()> = try server.flush()
+        if progressed.is_none() { return !client.established() }
+        if client.established() { return false }
+    }
+    false
+}
+
+test "native TLS rejects wrong host unknown root and invalid certificate time without plaintext fallback" {
+    provide { std.sys.Host } {
+        let wrong_name = irc.transport.client_config("wrong.example", fixture("root"))?
+        assert refused_tls(wrong_name)?
+        let untrusted = irc.transport.client_config("example.test", fixture("root"))?
+        untrusted.roots = tls.TrustStore.new()
+        assert refused_tls(untrusted)?
+        provide { std.sys.Clock.Fixed } {
+            let before_validity = irc.transport.client_config("example.test", fixture("root"))?
+            assert refused_tls(before_validity)?
+        }
+    }
+}

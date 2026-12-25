@@ -1,0 +1,147 @@
+namespace anonymize
+
+@derive(Copy, Eq)
+pub enum Error { TooDeep, MalformedValue, KeyCollision, EntropyStalled, NumberTooLarge }
+
+/// Copies a JSON tree, replacing identifier-shaped keys and values consistently.
+/// This is identifier masking, not a guarantee that a document contains no personal data.
+pub fn identifiers(value: std.json.Value) -> std.json.Value needs { std.sys.Random } fails { Error, std.os.Errno } {
+    let replacements = Map.new<str, str>()
+    visit(value, "", 0, mut replacements)?
+}
+
+priv fn visit(value: std.json.Value, name: str, depth: u64, mut replacements: Map<str, str>) -> std.json.Value needs { std.sys.Random } fails { Error, std.os.Errno } {
+    if depth > 128 { fail Error.TooDeep }
+    match value {
+        .Object { keys, values } => {
+            if keys.len() != values.len() { fail Error.MalformedValue }
+            let out_keys = std.buf.new<str>()
+            let out_values = std.buf.new<std.json.Value>()
+            let seen = Set.new<str>()
+            for at in 0..keys.len() {
+                let key = replace_string(keys[at], false, mut replacements)?
+                if !seen.insert(key.clone()) { fail Error.KeyCollision }
+                out_values.push(visit(values[at], keys[at], depth + 1, mut replacements)?)
+                out_keys.push(move key)
+            }
+            .Object { keys: move out_keys, values: move out_values }
+        },
+        .List { items } => {
+            let out = std.buf.new<std.json.Value>()
+            for at in 0..items.len() { out.push(visit(items[at], name, depth + 1, mut replacements)?) }
+            .List { items: move out }
+        },
+        .Str { value: text } => .Str { value: replace_string(text, identifier_name(name), mut replacements)? },
+        .Number { value: number } => {
+            if !identifier_name(name) { return value.clone() }
+            let integer = integer_text(number.text)?
+            if integer is .Some(text) {
+                .Number { value: std.json.Number { text: replace_number(text, mut replacements)? } }
+            } else { value.clone() }
+        },
+        .Null | .Bool { .. } => value.clone(),
+    }
+}
+
+priv fn identifier_name(name: str) -> bool {
+    let lower = std.text.lower(name)
+    for suffix in ["id", "ids", "uuid", "uuids", "identifier", "identifiers"] {
+        if lower == suffix { return true }
+        if !lower.ends_with(suffix) { continue }
+        let start = name.len() - suffix.len()
+        if !name.is_char_boundary(start) { continue }
+        let first = std.text.decode_char(name, start).c
+        let previous = std.text.decode_char(name, std.text.char_start_before(name, start)).c
+        if !(go_letter(previous) || go_digit(previous)) || go_upper(first) { return true }
+    }
+    false
+}
+
+priv fn replace_string(original: str, force: bool, mut replacements: Map<str, str>) -> str needs { std.sys.Random } fails { Error, std.os.Errno } {
+    if original.is_empty() { return "" }
+    let uuid = is_uuid(original)
+    let hex = original.len() >= 16 && all_hex(original)
+    if !uuid && !hex && !force { return original.clone() }
+    let key = "string:$original"
+    if replacements.lookup(key) is .Some(existing) { return existing.clone() }
+    let result = if uuid { random_uuid(original)? } else if hex { random_hex(original)? } else { random_like(original)? }
+    replacements.insert(move key, result.clone())
+    result
+}
+
+priv fn replace_number(original: str, mut replacements: Map<str, str>) -> str needs { std.sys.Random } fails { Error, std.os.Errno } {
+    let key = "number:$original"
+    if replacements.lookup(key) is .Some(existing) { return existing.clone() }
+    let negative = original.starts_with("-")
+    let start = if negative { 1u64 } else { 0u64 }
+    let result = if negative { "-" } else { "" }
+    for at in start..original.len() {
+        let alphabet = if at == start && original.len() - start > 1 { "123456789" } else { "0123456789" }
+        let choice = draw(alphabet.len())?
+        result.push(alphabet[choice..choice + 1])
+    }
+    replacements.insert(move key, result.clone())
+    result
+}
+
+priv fn draw(size: u64) -> u64 needs { std.sys.Random } fails { Error, std.os.Errno } {
+    let limit = 256 - 256 % size
+    for attempt in 0..256 {
+        let bytes = std.sys.Random.bytes(1)?
+        if bytes.len() != 1 { fail Error.EntropyStalled }
+        let value = bytes[0].to_u64()
+        if value < limit { return value % size }
+    }
+    fail Error.EntropyStalled
+}
+
+priv fn random_like(original: str) -> str needs { std.sys.Random } fails { Error, std.os.Errno } {
+    let result = ""
+    for scalar in original.chars() {
+        let alphabet = if go_lower(scalar) { "abcdefghijklmnopqrstuvwxyz" }
+            else if go_upper(scalar) { "ABCDEFGHIJKLMNOPQRSTUVWXYZ" }
+            else if go_digit(scalar) { "0123456789" }
+            else { "" }
+        if alphabet.is_empty() { result.push_scalar(scalar) }
+        else {
+            let choice = draw(alphabet.len())?
+            result.push(alphabet[choice..choice + 1])
+        }
+    }
+    result
+}
+
+priv fn random_hex(original: str) -> str needs { std.sys.Random } fails { Error, std.os.Errno } {
+    let result = ""
+    for at in 0..original.len() {
+        let alphabet = if std.text.is_ascii_upper(original.byte(at)) { "0123456789ABCDEF" } else { "0123456789abcdef" }
+        let choice = draw(16)?
+        result.push(alphabet[choice..choice + 1])
+    }
+    result
+}
+
+priv fn random_uuid(original: str) -> str needs { std.sys.Random } fails { Error, std.os.Errno } {
+    let bytes = std.sys.Random.bytes(16)?
+    if bytes.len() != 16 { fail Error.EntropyStalled }
+    bytes[6] = (bytes[6] & 15) | 64
+    bytes[8] = (bytes[8] & 63) | 128
+    let hex = std.text.to_hex(bytes)
+    let result = "${hex[0..8]}-${hex[8..12]}-${hex[12..16]}-${hex[16..20]}-${hex[20..32]}"
+    if original == std.text.upper(original) { std.text.upper(result) } else { result }
+}
+
+priv fn all_hex(text: str) -> bool {
+    for at in 0..text.len() { if !std.text.is_ascii_hexdigit(text.byte(at)) { return false } }
+    true
+}
+
+priv fn is_uuid(text: str) -> bool {
+    if text.len() != 36 { return false }
+    for at in 0..36 {
+        if at == 8 || at == 13 || at == 18 || at == 23 {
+            if text.byte(at) != '-' { return false }
+        } else if !std.text.is_ascii_hexdigit(text.byte(at)) { return false }
+    }
+    true
+}

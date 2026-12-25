@@ -1,0 +1,168 @@
+namespace api_docs
+
+priv fn compile_rejected(api: Api) -> bool {
+    let result: Option<Router> = try api.compile()
+    result.is_none()
+}
+
+priv fn fixture() -> Router fails { Error, http.RouteConflict } {
+    let api = Api.new(Info { title: "Tasks <API>", version: "1.2.3", description: "A JSON API" })
+    api.servers.push(Server { url: "https://example.test/api", description: "Production" })
+    api.tags.push(Tag { name: "tasks", description: "Task operations" })
+    let title = Schema.string().with("minLength", std.json.Value.from_u64(1))?.with("maxLength", std.json.Value.from_u64(200))?
+    let task = Schema.object([
+        Field { name: "id", schema: Schema.integer().with("readOnly", .Bool { value: true })? },
+        Field { name: "title", schema: title.clone() },
+        Field { name: "parent", schema: Schema.reference("Task").nullable(), required: false },
+    ])?
+    api.schema("Task", task)?
+    api.security_scheme("BearerAuth", bearer_auth())?
+    let security = Map.new<str, Vec<str>>()
+    security.insert("BearerAuth", [])
+    let responses = Map.new<str, ResponseSpec>()
+    responses.insert("404", ResponseSpec { description: "Task not found" })
+    api.register(Route {
+        method: .Post, path: "/tasks/{id}", operation_id: "createTask", summary: "Create a task", description: "Creates one task",
+        tags: ["tasks"], security: [security], deprecated: true,
+        bindings: [Binding { name: "id", location: .Path, kind: .Integer },
+            Binding { name: "notify", location: .Query, kind: .Bool },
+            Binding { name: "X-Trace", location: .Header, required: true }],
+        body: .Some(Schema.object([Field { name: "title", schema: title }])?),
+        output: .Some(Schema.reference("Task")), responses: move responses, max_body: 256,
+    })
+    api.register(Route { method: .Get, path: "/tasks/{id}", operation_id: "getTask", output: .Some(Schema.reference("Task")), bindings: [
+        Binding { name: "id", location: .Path, kind: .Integer },
+        Binding { name: "q", location: .Query },
+        Binding { name: "limit", location: .Query, kind: .Unsigned },
+        Binding { name: "ratio", location: .Query, kind: .Number },
+    ] })
+    api.register(Route { method: .Get, path: "/tasks/new", operation_id: "newTask", output: .Some(Schema.string()) })
+    api.register(Route { method: .Delete, path: "/tasks/{id}", operation_id: "deleteTask", bindings: [Binding { name: "id", location: .Path, kind: .Integer }] })
+    api.register(Route { method: .Options, path: "/tasks/{id}", operation_id: "optionsTask", bindings: [Binding { name: "id", location: .Path }] })
+    api.scalar("/reference", scalar.Options { js_url: "/assets/scalar.js" })?
+    api.swagger("/swagger", swagger.Options { dist_url: "/assets" })?
+    api.resource(Resource { path: "/assets/scalar.js", content_type: "application/javascript", body: "/* local asset fixture */", cache_control: "public, max-age=60" })
+    api.compile()?
+}
+
+test "explicit schemas cover constraints, objects, arrays, nullable refs and exact JSON values" {
+    let field = Schema.string().with("format", json.text("uuid"))?.with("pattern", json.text("^[a-z]+$$"))?
+        .with("enum", json.strings(["a", "b"]))?.with("example", json.text("a"))?
+        .with("writeOnly", .Bool { value: true })?
+    let schema = Schema.object([
+        Field { name: "name", schema: field },
+        Field { name: "values", schema: Schema.array(Schema.number()).with("minItems", std.json.Value.from_u64(1))?, required: false },
+        Field { name: "next", schema: Schema.reference("Node").nullable(), required: false },
+    ])?
+    let value = schema.value()
+    assert value.get("type")?.as_str() == .Some("object")
+    assert value.get("required")? == json.strings(["name"])
+    assert value.get("properties")?.get("name")?.get("writeOnly")?.as_bool() == .Some(true)
+    assert value.get("properties")?.get("values")?.get("items")?.get("type")?.as_str() == .Some("number")
+    assert value.get("properties")?.get("next")?.get("anyOf")?.at(0)?.get("$$ref")?.as_str() == .Some("#/components/schemas/Node")
+    assert Schema.reference("a/b~c").value().get("$$ref")?.as_str() == .Some("#/components/schemas/a~1b~0c")
+    assert Schema.parse(r#"{"minimum":9007199254740993,"maximum":1e400,"additionalProperties":false}"#)?.value().get("minimum")?.encode() == "9007199254740993"
+    assert Schema.parse("false")?.value().as_bool() == .Some(false)
+    assert Schema.any().value().as_bool() == .Some(true)
+    assert (try Schema.parse("[]")).is_err()
+    assert (try Schema.parse("{} trailing")).is_err()
+    assert (try Schema.any().with("type", json.text("string"))).is_err()
+    assert (try Schema.typed("made-up")).is_err()
+    assert (try Schema.object([Field { name: "x", schema: Schema.string() }, Field { name: "x", schema: Schema.string() }])).is_err()
+}
+
+test "OpenAPI 3.1 contains the same operations, bindings, schemas and success statuses as routing" {
+    let router = fixture()?
+    let spec = std.json.Value.parse(router.openapi())?
+    assert spec.get("openapi")?.as_str() == .Some("3.1.0")
+    assert spec.get("info")?.get("title")?.as_str() == .Some("Tasks <API>")
+    assert spec.get("info")?.get("version")?.as_str() == .Some("1.2.3")
+    assert spec.get("servers")?.at(0)?.get("url")?.as_str() == .Some("https://example.test/api")
+    assert spec.get("tags")?.at(0)?.get("name")?.as_str() == .Some("tasks")
+    let paths = spec.get("paths")?
+    assert paths.len() == 2
+    assert (try paths.get("/openapi.json")).is_err()
+    assert (try paths.get("/reference")).is_err()
+    let post = paths.get("/tasks/{id}")?.get("post")?
+    assert post.get("operationId")?.as_str() == .Some("createTask")
+    assert post.get("deprecated")?.as_bool() == .Some(true)
+    assert post.get("tags")? == json.strings(["tasks"])
+    assert post.get("security")?.at(0)?.get("BearerAuth")?.is_array()
+    assert post.get("parameters")?.len() == 3
+    assert post.get("parameters")?.at(0)?.get("in")?.as_str() == .Some("path")
+    assert post.get("parameters")?.at(0)?.get("required")?.as_bool() == .Some(true)
+    assert post.get("parameters")?.at(1)?.get("required")?.as_bool() == .Some(false)
+    assert post.get("requestBody")?.get("required")?.as_bool() == .Some(true)
+    assert post.get("requestBody")?.get("content")?.get("application/json")?.get("schema")?.get("properties")?.get("title")?.get("maxLength")?.as_u64() == .Some(200)
+    assert post.get("responses")?.get("201")?.get("content")?.get("application/json")?.get("schema")?.get("$$ref")?.as_str() == .Some("#/components/schemas/Task")
+    assert post.get("responses")?.get("404")?.get("description")?.as_str() == .Some("Task not found")
+    assert post.get("responses")?.get("default")?.get("content")?.get("application/json")?.get("schema")?.get("properties")?.get("message")?.get("type")?.as_str() == .Some("string")
+    assert paths.get("/tasks/{id}")?.get("get")?.get("responses")?.get("200")?.is_object()
+    assert (try paths.get("/tasks/{id}")?.get("get")?.get("requestBody")).is_err()
+    assert paths.get("/tasks/{id}")?.get("delete")?.get("responses")?.get("204")?.is_object()
+    let components = spec.get("components")?
+    assert components.get("schemas")?.get("Task")?.get("properties")?.get("id")?.get("readOnly")?.as_bool() == .Some(true)
+    assert components.get("securitySchemes")?.get("BearerAuth")?.get("scheme")?.as_str() == .Some("bearer")
+    assert router.openapi() == router.openapi()
+    assert router.endpoints().len() == 9
+}
+
+test "empty document has an object paths entry and configurable spec path" {
+    let api = Api.new(Info { title: "Empty", version: "1" })
+    api.spec_path = "/v1/schema.json"
+    let router = api.compile()?
+    assert std.json.Value.parse(router.openapi())?.get("paths")?.is_object()
+    assert router.endpoints()[0].path == "/v1/schema.json"
+}
+
+test "compile rejects misleading registration and native route conflicts" {
+    let api = Api.new(Info { title: "Test", version: "1" })
+    api.register(Route { method: .Get, path: "/tasks/{id}", operation_id: "get" })
+    assert compile_rejected(api)
+    let cases: Vec<Route> = [
+        Route { method: .Get, path: "/x", operation_id: "" },
+        Route { method: .Connect, path: "/x", operation_id: "x" },
+        Route { method: .Get, path: "/x?y=1", operation_id: "x" },
+        Route { method: .Get, path: "/{id}.json", operation_id: "x" },
+        Route { method: .Get, path: "/x", operation_id: "x", body: .Some(Schema.string()) },
+        Route { method: .Get, path: "/x", operation_id: "x", output: .Some(Schema.string()), status: 204 },
+        Route { method: .Get, path: "/x", operation_id: "x", status: 200 },
+        Route { method: .Get, path: "/x", operation_id: "x", status: 500 },
+        Route { method: .Get, path: "/x", operation_id: "x", bindings: [Binding { name: "id", location: .Path }] },
+        Route { method: .Get, path: "/x", operation_id: "x", bindings: [Binding { name: "X-Test", location: .Header }, Binding { name: "x-test", location: .Header }] },
+    ]
+    for route in cases {
+        let invalid_api = Api.new(Info { title: "Test", version: "1" })
+        invalid_api.register(route)
+        assert compile_rejected(invalid_api)
+    }
+    let duplicate = Api.new(Info { title: "Test", version: "1" })
+    duplicate.register(Route { method: .Get, path: "/x", operation_id: "x" })
+    duplicate.register(Route { method: .Get, path: "/x", operation_id: "y" })
+    assert compile_rejected(duplicate)
+    let same_id = Api.new(Info { title: "Test", version: "1" })
+    same_id.register(Route { method: .Get, path: "/x", operation_id: "x" })
+    same_id.register(Route { method: .Get, path: "/y", operation_id: "x" })
+    assert compile_rejected(same_id)
+    let reserved = Api.new(Info { title: "Test", version: "1" })
+    reserved.resource(Resource { path: "/openapi.json", content_type: "text/plain", body: "bad" })
+    assert compile_rejected(reserved)
+    let headers = Api.new(Info { title: "Test", version: "1" })
+    headers.resource(Resource { path: "/x", content_type: "text/html\r\nX-Injected: yes", body: "bad" })
+    assert compile_rejected(headers)
+}
+
+test "components and security contracts reject accidental collisions and missing schemes" {
+    let api = Api.new(Info { title: "Test", version: "1" })
+    assert (try api.schema("a/b", Schema.string())).is_err()
+    api.schema("Name", Schema.string())?
+    assert (try api.schema("Name", Schema.integer())).is_err()
+    api.security_scheme("Basic", basic_auth())?
+    api.security_scheme("Header", api_key_header("X-Key"))?
+    api.security_scheme("Query", api_key_query("key"))?
+    assert (try api.security_scheme("Basic", basic_auth())).is_err()
+    let security = Map.new<str, Vec<str>>()
+    security.insert("Missing", [])
+    api.register(Route { method: .Get, path: "/x", operation_id: "x", security: [security] })
+    assert compile_rejected(api)
+}

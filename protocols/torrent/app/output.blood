@@ -1,0 +1,117 @@
+namespace torrent.cli
+
+priv struct File { path: str, start: u64, end: u64 }
+
+pub struct Output { priv root: str, priv destination: str, priv files: Vec<File>, priv total: u64, priv multi: bool }
+
+/// Torrent path components are names, not paths. Reject Unix and Windows separators and drives.
+pub fn validate_part(part: str) fails { torrent.Error } {
+    if part.is_empty() || part == "." || part == ".." || part.ends_with(".") || part.ends_with(" ") { fail torrent.Error.Invalid { field: "unsafe path" } }
+    for i in 0..part.len() {
+        let b = part.byte(i)
+        if b < 32 || b == 127 || b == 47 || b == 92 || b == 58 { fail torrent.Error.Invalid { field: "unsafe path" } }
+    }
+    let stem = std.text.lower(part.split(".")[0])
+    let devices: Vec<str> = ["con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9"]
+    if devices.contains(stem) { fail torrent.Error.Invalid { field: "unsafe path" } }
+}
+
+/// Creates private staging output beside the destination. Existing entries are never replaced.
+/// Call publish only after verification, or abort after a failed transfer.
+pub fn Output.create(meta: torrent.metainfo.MetaInfo, path: str) -> Output needs { std.sys.Fs } fails { torrent.Error, std.sys.IoError } {
+    torrent.metainfo.validate(meta)?
+    if path.is_empty() || path.contains("\u{0}") { fail torrent.Error.Invalid { field: "output path" } }
+    let destination = std.path.normalize(path)
+    let stage = "$destination.part"
+    let existing = try std.sys.Fs.lstat(destination)
+    match existing {
+        .Ok(_) => fail std.sys.IoError { kind: .Exists, path: destination.clone() },
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => {},
+        .Err(error) => fail error,
+    }
+    let files = Vec.new<File>()
+    let total = meta.info.total_length()?
+    let multi = meta.info.files is .Multi { .. }
+    match meta.info.files {
+        .Single(length) => files.push(File { path: stage.clone(), start: 0, end: length }),
+        .Multi(entries) => {
+            let paths = Vec.new<str>()
+            let offset = 0u64
+            for entry in entries {
+                for part in entry.path { validate_part(part)? }
+                let relative = std.text.join(entry.path, "/")
+                paths.push(std.text.lower(relative))
+                files.push(File { path: std.path.join(stage, relative), start: offset, end: offset + entry.length })
+                offset = offset + entry.length
+            }
+            paths.sort()
+            for i in 1..paths.len() {
+                if paths[i] == paths[i - 1] || paths[i].starts_with("${paths[i - 1]}/") { fail torrent.Error.Invalid { field: "conflicting file paths" } }
+            }
+        },
+    }
+    if multi {
+        std.sys.Fs.create_dir_mode(stage, 448)?
+        errdefer cleanup(stage, true)
+        for file in files {
+            std.sys.Fs.make_dir_all(std.path.parent(file.path) ?? ".")?
+            let fd = std.sys.Fs.open(file.path, .ReadWriteCreateNew)?
+            defer std.sys.Fs.close(move fd)?
+            std.sys.Fs.truncate(fd, file.end - file.start)?
+        }
+    } else {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(stage), .ReadWriteCreateNew, 384)?
+        errdefer cleanup(stage, false)
+        defer std.sys.Fs.close(move fd)?
+        std.sys.Fs.truncate(fd, total)?
+    }
+    Output { root: move stage, destination: move destination, files: move files, total, multi }
+}
+
+priv fn cleanup(path: str, multi: bool) needs { std.sys.Fs } {
+    let ignored = if multi { try std.sys.Fs.remove_tree(path) } else { try std.sys.Fs.remove(path) }
+    let _ = ignored
+}
+
+pub fn Output.abort(mut output: Output) needs { std.sys.Fs } {
+    if output.root.is_empty() { return }
+    cleanup(output.root, output.multi)
+    output.root = ""
+}
+
+/// Atomically publishes verified output without replacing any destination entry, including symlinks.
+pub fn Output.publish(mut output: Output) needs { std.sys.Fs, PublishSys } fails { torrent.Error, std.sys.IoError } {
+    if output.root.is_empty() { fail torrent.Error.Invalid { field: "closed output" } }
+    publish_noreplace(output.root, output.destination)?
+    output.root = ""
+}
+
+/// Maps contiguous torrent bytes across files, opening only one descriptor at a time.
+pub fn Output.write(output: Output, offset: u64, data: [u8]) needs { std.sys.Fs } fails { torrent.Error, std.sys.IoError } {
+    if output.root.is_empty() { fail torrent.Error.Invalid { field: "closed output" } }
+    if offset > output.total || data.len() > output.total - offset { fail torrent.Error.Invalid { field: "output range" } }
+    let at = offset
+    let consumed = 0u64
+    while consumed < data.len() {
+        let lo = 0u64
+        let hi = output.files.len()
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if output.files[mid].end <= at { lo = mid + 1 } else { hi = mid }
+        }
+        if lo == output.files.len() { fail torrent.Error.Invalid { field: "output range" } }
+        let file = output.files[lo]
+        let length = std.num.min(data.len() - consumed, file.end - at)
+        let fd = std.sys.Fs.open(file.path, .WriteOnlyNoFollow)?
+        defer std.sys.Fs.close(move fd)?
+        let written = 0u64
+        while written < length {
+            let count = std.sys.Fs.write_at(fd, at - file.start + written, data[consumed + written..consumed + length])?
+            if count == 0 { fail std.sys.IoError { kind: .Other { code: 5 }, path: file.path.clone() } }
+            if count > length - written { fail torrent.Error.Invalid { field: "write count" } }
+            written = written + count
+        }
+        at = at + length
+        consumed = consumed + length
+    }
+}

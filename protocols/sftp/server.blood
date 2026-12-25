@@ -1,0 +1,46 @@
+namespace sftp
+
+/// Backends own handle lifetimes, access control and filesystem isolation.
+pub service Backend {
+    fn extensions() -> Vec<Pair> { [] }
+    fn execute(request: RequestBody) -> ResponseBody fails { StatusError }
+    fn close() fails { StatusError }
+}
+
+@derive(Copy)
+pub struct Server { ready: bool = false, closed: bool = false }
+
+/// A session consumes INIT exactly once. Backend errors become STATUS replies.
+pub fn Server.handle(mut server: Server, packet: Packet) -> Packet needs { Backend } fails { Error } {
+    if server.closed { fail Error.Closed }
+    if !server.ready {
+        if packet.kind != 1 { fail Error.NotReady }
+        let version = decode_version(packet)?
+        if version.version != VERSION { fail Error.UnsupportedVersion { version: version.version } }
+        server.ready = true
+        return encode_version(Version { extensions: Backend.extensions() }, 2)?
+    }
+    if packet.kind == 1 || packet.kind == 2 { fail Error.UnexpectedReply }
+    let request = try { decode_request(packet)? } catch {
+        Error.UnsupportedPacket { .. } => {
+            let r = std.bytes.Reader.new(packet.payload)
+            return encode_response(status(u32(mut r)?, 8, "unsupported request"))?
+        },
+        _ => {
+            let r = std.bytes.Reader.new(packet.payload)
+            return encode_response(status(u32(mut r)?, 5, "malformed request"))?
+        },
+    }
+    let body = try { Backend.execute(request.body)? } catch {
+        StatusError { status } => {
+            if status.code == 0 { fail Error.UnexpectedReply }
+            ResponseBody.Status(status.clone())
+        },
+    }
+    validate_response(request.body, body)?
+    encode_response(Response { id: request.id, body: move body })?
+}
+
+pub fn Server.close(mut server: Server) -> () needs { Backend } fails { StatusError } {
+    if !server.closed { server.closed = true; Backend.close()? }
+}

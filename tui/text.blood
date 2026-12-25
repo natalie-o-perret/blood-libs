@@ -1,0 +1,32 @@
+namespace tui.text;
+
+pub fn chars(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at = 0u64
+    while at < text.len() {
+        let next = at + std.text.decode_char(text, at).len
+        out.push(text[at..next].clone())
+        at = next
+    }
+    out
+}
+
+// shortcut: render ASCII and narrow table borders only, add width tables before rendering other Unicode.
+pub fn cells(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for char in chars(text) {
+        let c = std.text.decode_char(char, 0).c
+        out.push(if (c >= 32 && c <= 126) || "─│┌┐└┘├┤┬┴┼".contains(char) { char.clone() } else { "?" })
+    }
+    out
+}
+
+pub fn offset(text: str, scalar: u64) -> u64 {
+    let at = 0u64
+    let n = 0u64
+    while at < text.len() && n < scalar {
+        at += std.text.decode_char(text, at).len
+        n += 1
+    }
+    at
+}

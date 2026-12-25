@@ -1,0 +1,129 @@
+namespace irc.history
+
+@derive(std.Json, Eq)
+pub struct Stored { network: str, target: str, time: str, line: str }
+
+@derive(std.Json, Eq)
+pub struct Store { version: u64 = 1, next_id: u64 = 1, limit: u64 = 500, records: Vec<Stored> = [] }
+
+pub fn server_time(time: std.time.Timestamp) -> str {
+    let civil = std.time.utc(time)
+    let fraction = "${civil.time.nano / 1000000}"
+    while fraction.len() < 3 { fraction = "0${fraction}" }
+    "${std.time.format_civil(civil, "%Y-%m-%dT%H:%M:%S")}.${fraction}Z"
+}
+
+pub fn Store.entries(store: Store, network: str, target: str) -> Vec<Entry> fails { irc.Error } {
+    let out: Vec<Entry> = []
+    for record in store.records {
+        if record.network == irc.key(network) && record.target == irc.key(target) { out.push(Entry { time: record.time.clone(), msg: irc.read(record.line)? }) }
+    }
+    out.sort_by { (a: Entry, b: Entry) -> std.Ordering => a.time.cmp(b.time) }
+    out
+}
+
+/// Stores trusted server messages, never client-supplied time or ID control tags.
+pub fn Store.append(mut store: Store, network: str, target: str, time: str, message: irc.Message) -> irc.Message fails { irc.Error } {
+    let _ = timestamp(time)?
+    if network.is_empty() || network.len() > 256 || !irc.safe(network) || !(irc.valid_channel(target) || irc.valid_nick(target)) || store.limit > 10000 { fail irc.Error.InvalidConfig }
+    if message.command != "PRIVMSG" && message.command != "NOTICE" && message.command != "TAGMSG" { fail irc.Error.InvalidLine }
+    if store.next_id == 18446744073709551615 { fail irc.Error.SessionLimit }
+    let msg = message.clone()
+    if !msg.tags.contains("msgid") { msg.tags.insert("msgid", "blood-${store.next_id}") }
+    msg.tags.insert("time", time.clone())
+    let line = irc.format(msg)
+    let _ = irc.read(line)?
+    store.next_id = store.next_id + 1
+    if store.limit == 0 { return msg }
+    let net = irc.key(network)
+    let key = irc.key(target)
+    let count: u64 = 0
+    for record in store.records { if record.network == net && record.target == key { count = count + 1 } }
+    let keep: Vec<Stored> = []
+    let skip = if count >= store.limit { count - store.limit + 1 } else { 0 }
+    for record in store.records {
+        if record.network == net && record.target == key && skip > 0 { skip = skip - 1 }
+        else { keep.push(record.clone()) }
+    }
+    if keep.len() >= 100000 { fail irc.Error.InvalidLimit }
+    keep.push(Stored { network: net, target: key, time: time.clone(), line: move line })
+    store.records = move keep
+    msg
+}
+
+pub fn Store.query(store: Store, network: str, target: str, subcommand: str, selectors: Vec<str>, limit: u64) -> Selection fails { irc.Error } {
+    select(store.entries(network, target)?, subcommand, selectors, std.num.min(limit, 50))?
+}
+
+pub fn Store.validate(store: Store) fails { irc.Error } {
+    if store.version != 1 || store.limit > 10000 || store.next_id == 0 || store.records.len() > 100000 { fail irc.Error.HistoryCorrupt }
+    let counts = Map.new<str, u64>()
+    for record in store.records {
+        if record.network.is_empty() || record.network.len() > 256 || !irc.safe(record.network) || record.network != irc.key(record.network) || record.target != irc.key(record.target)
+            || !(irc.valid_channel(record.target) || irc.valid_nick(record.target)) { fail irc.Error.HistoryCorrupt }
+        let _ = timestamp(record.time)?
+        let msg = irc.read(record.line)?
+        if (msg.tags.get("time") ?? "") != record.time || (msg.tags.get("msgid") ?? "").is_empty() || (msg.command != "PRIVMSG" && msg.command != "NOTICE" && msg.command != "TAGMSG") { fail irc.Error.HistoryCorrupt }
+        let key = "${record.network}\0${record.target}"
+        let n = (counts.get(key) ?? 0) + 1
+        if n > store.limit { fail irc.Error.HistoryCorrupt }
+        counts.insert(key, n)
+    }
+}
+
+priv fn Store.resize(mut store: Store, limit: u64) {
+    let counts = Map.new<str, u64>()
+    for record in store.records {
+        let key = "${record.network}\0${record.target}"
+        counts.insert(key.clone(), (counts.get(key) ?? 0) + 1)
+    }
+    let kept: Vec<Stored> = []
+    for record in store.records {
+        let key = "${record.network}\0${record.target}"
+        let remaining = counts.get(key) ?? 0
+        if remaining <= limit { kept.push(record.clone()) }
+        counts.insert(key, remaining - 1)
+    }
+    store.records = move kept
+    store.limit = limit
+}
+
+pub linear struct Database { priv lock: std.os.Fd, priv path: str, data: Store }
+
+/// The lock is a stable sibling file. Atomic publication never replaces the lock inode.
+pub fn Database.open(path: str, limit: u64) -> Database needs { std.sys.Fs } fails { irc.Error, std.sys.IoError } {
+    if path.is_empty() || path.contains("\0") || limit > 10000 { fail irc.Error.InvalidConfig }
+    let resized = false
+    let database = {
+    let lock = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("${path}.lock"), .ReadWriteCreateNoFollow, 384)?
+    errdefer { let _ = try std.sys.Fs.close(move lock) }
+    std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+    let data = Store { limit }
+    if std.sys.Fs.exists(path)? {
+        let bytes = try { std.sys.Fs.read_regular_bounded_nofollow(path, 67108864)?.to_str()? } catch { std.Malformed { .. } => fail irc.Error.HistoryCorrupt, _ => ? }
+        data = try { std.json.decode<Store>(bytes)? } catch { std.json.Bad { .. } => fail irc.Error.HistoryCorrupt }
+        data.validate()?
+        if data.limit != limit { data.resize(limit); resized = true }
+    }
+    Database { lock: move lock, path: path.clone(), data: move data }
+    }
+    errdefer { let _ = database.close() }
+    if resized { let resized_data = database.data.clone(); database.save(resized_data)? }
+    database
+}
+
+pub fn Database.save(mut database: Database, data: Store) needs { std.sys.Fs } fails { irc.Error, std.sys.IoError } {
+    data.validate()?
+    let encoded = std.json.encode(data)
+    if encoded.len() > 67108864 { fail irc.Error.InvalidLimit }
+    let file = std.sys.AtomicFile.create(database.path, 384)?
+    let written: Result<(), std.sys.IoError> = try std.sys.AtomicFile.write_all(file, std.bytes.of_str(encoded))
+    if written is .Err(error) { file.abort(); fail error }
+    file.commit_durable(.Stable)?
+    database.data = data.clone()
+}
+
+pub fn Database.close(move database: Database) -> bool needs { std.sys.Fs } {
+    let Database { lock, .. } = move database
+    try { std.sys.Fs.close(move lock)?; true } catch { std.sys.IoError { .. } => false }
+}

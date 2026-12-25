@@ -1,0 +1,18 @@
+namespace functionalish.result;
+
+pub fn sequence<T, E>(move items: Vec<Result<T, E>>) -> Result<Vec<T>, E> {
+    let out: Vec<T> = []
+    for item in move items { match item { .Ok(x) => out.push(move x), .Err(e) => return .Err(move e) } }
+    .Ok(move out)
+}
+pub fn traverse<T, U, E>(items: Vec<T>, f: T -> Result<U, E>) -> Result<Vec<U>, E> {
+    let out: Vec<U> = []
+    for item in items { match f(item) { .Ok(x) => out.push(move x), .Err(e) => return .Err(move e) } }
+    .Ok(move out)
+}
+pub fn zip<T, U, E>(move a: Result<T, E>, move b: Result<U, E>) -> Result<(T, U), E> {
+    match a {
+        .Err(e) => .Err(move e),
+        .Ok(x) => match b { .Err(e) => .Err(move e), .Ok(y) => .Ok((move x, move y)) },
+    }
+}

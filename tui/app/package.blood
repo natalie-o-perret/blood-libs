@@ -1,0 +1,10 @@
+Package {
+    name: "tui-demo"
+    entry: "tui_demo.main"
+    caps: [.Env]
+    ffi: .Some { value: Ffi { symbols: [] } }
+    deps: [
+        Dep { name: "tui", source: .Path { path: ".." }, caps: [.Env] }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+    ]
+}

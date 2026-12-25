@@ -1,0 +1,6 @@
+Package {
+    name: "tui"
+    version: "0.1.0"
+    caps: [.Env]
+    deps: [Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }]
+}

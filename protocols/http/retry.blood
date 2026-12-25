@@ -1,0 +1,33 @@
+namespace http_helpers.retry
+
+pub fn method(name: str, allow_unsafe: bool) -> bool {
+    allow_unsafe || std.text.eq_ignore_ascii_case(name, "GET") || std.text.eq_ignore_ascii_case(name, "HEAD")
+}
+
+pub fn status(code: u16) -> bool { code == 408 || code == 429 || code == 500 || code == 502 || code == 503 || code == 504 }
+
+/// Zero-based attempt and caller-supplied randomness. Integer delays are seconds.
+pub fn delay(headers: Vec<(str, str)>, attempt: u64, cap_ms: u64, random: u64) -> u64 {
+    let seconds = decimal(header(headers, "retry-after"))
+    if seconds is .Some(value) { return capped_seconds(value, cap_ms) }
+    let fallback = decimal(header(headers, "x-retry-in"))
+    if fallback is .Some(value) { return capped_seconds(value, cap_ms) }
+    let base: u64 = 1000
+    for i in 0..std.num.min(attempt, 6) { base = std.num.min(base * 2, 30000) }
+    std.num.min(base / 2 + random % base, cap_ms)
+}
+
+priv fn capped_seconds(value: u64, cap: u64) -> u64 {
+    if value > cap / 1000 { cap } else { std.num.min(value * 1000, cap) }
+}
+
+priv fn header(headers: Vec<(str, str)>, name: str) -> str {
+    for pair in headers { if std.text.eq_ignore_ascii_case(pair.0, name) { return pair.1.clone() } }
+    ""
+}
+
+priv fn decimal(text: str) -> Option<u64> {
+    if text.is_empty() { return .None }
+    for i in 0..text.len() { if text.byte(i) < 48 || text.byte(i) > 57 { return .None } }
+    try { .Some(std.num.parse_u64(text)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+}

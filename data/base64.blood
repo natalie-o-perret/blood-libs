@@ -1,0 +1,19 @@
+namespace data.base64
+
+pub fn encode(bytes: [u8]) -> str { std.enc.base64_str(bytes, .Standard) }
+
+/// RFC 4648 alphabet and terminal padding. Error offsets identify the offending quartet.
+pub fn decode(text: str) -> Vec<u8> fails { data.codec.Error } {
+    if text.len() % 4 != 0 { fail data.codec.Error.InvalidBase64(text.len() / 4 * 4) }
+    let padding = if text.ends_with("==") { 2u64 } else if text.ends_with("=") { 1u64 } else { 0u64 }
+    for at in 0..text.len() - padding {
+        let c = text.byte(at)
+        if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '+' || c == '/') {
+            fail data.codec.Error.InvalidBase64(at / 4 * 4)
+        }
+    }
+    // Roc accepts non-zero unused tail bits, but not missing or interior padding.
+    try { std.enc.base64_decode_vec_with(text, .Standard, .Lenient)? } catch {
+        std.Malformed { at } => fail data.codec.Error.InvalidBase64(at / 4 * 4),
+    }
+}

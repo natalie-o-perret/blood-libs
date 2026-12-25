@@ -1,0 +1,142 @@
+namespace torrent
+
+test "torrent bencode roundtrip is binary canonical and sorted" {
+    let value = torrent.fixture.dict(["z", "a", "binary"], [
+        .List([.Integer(-42), torrent.bencode.text("spam")]), .Integer(0), .Bytes([0, 255, 128]),
+    ])
+    let encoded = torrent.bencode.encode(value)?
+    assert std.bytes.starts_with(encoded, "d1:ai0e6:binary3:")
+    let decoded = torrent.bencode.decode(encoded)?
+    assert torrent.bencode.encode(decoded)? == encoded
+    assert torrent.bencode.as_bytes(torrent.bencode.get(decoded, "binary")?)? == [0u8, 255, 128]
+    assert torrent.bencode.decode("i-9223372036854775808e")? == .Integer(-9223372036854775808i64)
+    assert torrent.bencode.decode("i9223372036854775807e")? == .Integer(9223372036854775807i64)
+    let at = 0u64
+    assert torrent.bencode.decode_prefix("i2ei3e", mut at)? == .Integer(2)
+    assert at == 3
+}
+
+test "torrent bencode rejects malformed ambiguous and overflowing input" {
+    let malformed: Vec<str> = ["", "x", "i", "ie", "i+1e", "i-0e", "i01e", "i-01e", "i9223372036854775808e", "i-9223372036854775809e", "i1.0e", "00:", "03:abc", "3:ab", "18446744073709551616:", "1", "d1:bi1e1:ai2ee", "d1:ai1e1:ai2ee", "di1ei2ee", "l", "d", "i1ei2e"]
+    for input in malformed { assert (try torrent.bencode.decode(input)).is_err() }
+    let deep = std.bytes.Bytes.new()
+    for i in 0..66 { deep.push_byte(108) }
+    for i in 0..66 { deep.push_byte(101) }
+    assert (try torrent.bencode.decode(deep)).is_err()
+    assert (try torrent.bencode.encode(torrent.fixture.dict(["a", "a"], [.Integer(1), .Integer(2)]))).is_err()
+}
+
+test "torrent metainfo hashes the original info bytes including unknown binary fields" {
+    let info = torrent.fixture.dict(["name", "pieces", "piece length", "length", "unknown"], [
+        torrent.bencode.text("local"), .Bytes([]), .Integer(16384), .Integer(0), .Bytes([255, 0, 128]),
+    ])
+    let raw = torrent.bencode.encode(info)?
+    let top = torrent.fixture.dict(["info", "announce", "comment", "announce-list"], [
+        move info, torrent.bencode.text(" http://127.0.0.1/a "), torrent.bencode.text("local fixture"),
+        .List([.List([torrent.bencode.text("http://127.0.0.1/a"), torrent.bencode.text(""), torrent.bencode.text(" http://127.0.0.1/b ")])]),
+    ])
+    let meta = torrent.metainfo.read(torrent.bencode.encode(top)?)?
+    assert meta.info_bytes == raw
+    assert std.bytes.eq(meta.info_hash, std.crypto.sha1(raw))
+    assert meta.info.total_length()? == 0
+    assert meta.trackers() == ["http://127.0.0.1/a", "http://127.0.0.1/b"]
+    assert meta.comment == "local fixture"
+    assert torrent.metainfo.hash_hex(std.crypto.sha1("abc")) == "a9993e364706816aba3e25717850c26c9cd0d89d"
+}
+
+test "torrent metainfo single multi and validation" {
+    let data = std.bytes.of_str("local generated data")
+    let meta = torrent.fixture.meta(data, 7)?
+    assert meta.info.pieces.len() == 3
+    assert meta.info.piece_size(2)? == 6
+    let multi = torrent.fixture.dict(["name", "piece length", "pieces", "files"], [
+        torrent.bencode.text("local"), .Integer(20), .Bytes(Vec.zeroed_u8(20)),
+        .List([torrent.fixture.dict(["length", "path"], [.Integer(20), .List([torrent.bencode.text("sub"), torrent.bencode.text("file")])])]),
+    ])
+    let parsed = torrent.metainfo.read(torrent.bencode.encode(torrent.fixture.dict(["info"], [move multi]))?)?
+    assert parsed.info.total_length()? == 20
+    let invalid = meta.info.clone()
+    invalid.piece_length = 0
+    assert (try invalid.validate()).is_err()
+    invalid = meta.info.clone()
+    invalid.pieces.clear()
+    assert (try invalid.validate()).is_err()
+    invalid = meta.info.clone()
+    invalid.files = .Multi([torrent.metainfo.File { path: ["a"], length: 9223372036854775807u64 }, torrent.metainfo.File { path: ["b"], length: 1 }])
+    assert (try invalid.validate()).is_err()
+    invalid.files = .Multi([])
+    assert (try invalid.validate()).is_err()
+    invalid.files = .Multi([torrent.metainfo.File { path: [], length: 0 }])
+    assert (try invalid.validate()).is_err()
+    assert (try torrent.metainfo.read("d4:infod6:lengthi-1e4:name1:x12:piece lengthi1e6:pieces0:ee")).is_err()
+}
+
+test "torrent bitfield uses high bits and refuses spare bits" {
+    let bits = torrent.bitfield.Bitfield.new(10)
+    bits.set(3)
+    bits.set(9)
+    bits.set(10)
+    assert bits.bytes() == [0x10u8, 0x40]
+    assert bits.count() == 2
+    assert !bits.contains(10)
+    assert torrent.bitfield.read(bits.bytes(), 10)? == bits
+    assert (try torrent.bitfield.read([0u8, 1], 10)).is_err()
+    assert (try torrent.bitfield.read([], 18446744073709551615u64)).is_err()
+    assert torrent.bitfield.read([], 0)?.count() == 0
+}
+
+test "torrent handshake validates protocol and info hash" {
+    let hash = std.crypto.sha1("local fixture")
+    let id = [1u8; 20]
+    let bytes = torrent.wire.handshake(hash, id)
+    assert bytes.len() == 68
+    assert std.bytes.eq(torrent.wire.read_handshake(bytes, hash)?, id)
+    assert (try torrent.wire.read_handshake(bytes.view_range(0, 67), hash)).is_err()
+    assert (try torrent.wire.read_handshake(bytes, [0u8; 20])).is_err()
+    bytes[1] = 0
+    assert (try torrent.wire.read_handshake(bytes, hash)).is_err()
+}
+
+test "torrent wire roundtrip and framing validation" {
+    let messages: Vec<torrent.wire.Message> = [
+        .KeepAlive, .Choke, .Unchoke, .Interested, .NotInterested, .Have(258), .Bitfield([128]),
+        .Request(torrent.wire.Block { index: 1, begin: 16384, length: 123 }),
+        .Cancel(torrent.wire.Block { index: 1, begin: 0, length: 16384 }),
+        .Piece { index: 3, begin: 0, data: [0, 255] }, .Unknown { id: 20, payload: [0, 100] },
+    ]
+    for message in messages {
+        let bytes = torrent.wire.encode(message)?
+        let decoded = torrent.wire.decode(bytes)?
+        assert decoded.message == message
+        assert decoded.consumed == bytes.len()
+        bytes.push(255)
+        assert torrent.wire.decode(bytes)?.consumed == bytes.len() - 1
+    }
+    assert torrent.wire.encode(.Have(258))? == [0u8, 0, 0, 5, 4, 0, 0, 1, 2]
+    let malformed: Vec<Vec<u8>> = [[0, 0], [0, 0x40, 0, 1], [0, 0, 0, 2, 0, 9], [0, 0, 0, 4, 4, 0, 0, 1], [0, 0, 0, 5, 7, 0, 0, 0, 1]]
+    for bytes in malformed { assert (try torrent.wire.decode(bytes)).is_err() }
+}
+
+test "torrent piece tracks requests retries duplicate and out of order blocks" {
+    let data = Vec.zeroed_u8(16385)
+    data[16384] = 123
+    let state = torrent.piece.State.new(2, std.crypto.sha1(data), data.len())?
+    assert (try state.verify()).is_err()
+    assert state.next_request() == .Some(torrent.wire.Block { index: 2, begin: 0, length: 16384 })
+    assert state.next_request() == .Some(torrent.wire.Block { index: 2, begin: 16384, length: 1 })
+    assert state.next_request().is_none()
+    state.store(16384, [123u8])?
+    state.store(16384, [99u8])?
+    assert state.downloaded() == 1
+    state.reset_requests()
+    assert state.next_request() is .Some(torrent.wire.Block { begin: 0, .. })
+    assert state.next_request().is_none()
+    assert (try state.store(1, [0u8])).is_err()
+    assert (try state.store(0, [0u8])).is_err()
+    state.store(0, data.view_range(0, 16384))?
+    assert state.complete()
+    assert state.verify()? == data
+    let bad = torrent.piece.State.new(0, [0u8; 20], 1)?
+    bad.store(0, [0u8])?
+    assert (try bad.verify()).is_err()
+}

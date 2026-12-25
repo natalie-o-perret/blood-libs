@@ -1,0 +1,36 @@
+namespace torrent.bitfield
+
+@derive(Eq)
+pub struct Bitfield { priv bytes: Vec<u8>, priv pieces: u64 }
+
+pub fn Bitfield.new(pieces: u64) -> Bitfield {
+    Bitfield { bytes: Vec.zeroed_u8(pieces / 8 + if pieces % 8 == 0 { 0 } else { 1 }), pieces }
+}
+
+pub fn read(bytes: [u8], pieces: u64) -> Bitfield fails { torrent.Error } {
+    let expected = pieces / 8 + if pieces % 8 == 0 { 0 } else { 1 }
+    if bytes.len() != expected { fail torrent.Error.Invalid { field: "bitfield length" } }
+    if pieces % 8 != 0 && !bytes.is_empty() {
+        let spare = 8 - pieces % 8
+        if bytes[bytes.len() - 1].to_u64() & ((1u64 << spare) - 1) != 0 { fail torrent.Error.Invalid { field: "bitfield spare bits" } }
+    }
+    let result = Bitfield.new(pieces)
+    for i in 0..bytes.len() { result.bytes[i] = bytes[i] }
+    move result
+}
+
+pub fn Bitfield.contains(b: Bitfield, index: u64) -> bool {
+    index < b.pieces && b.bytes[index / 8] & (128u8 >> (index % 8).to_u8()) != 0
+}
+
+pub fn Bitfield.set(mut b: Bitfield, index: u64) {
+    if index < b.pieces { b.bytes[index / 8] = b.bytes[index / 8] | (128u8 >> (index % 8).to_u8()) }
+}
+
+pub fn Bitfield.count(b: Bitfield) -> u64 {
+    let count = 0u64
+    for i in 0..b.pieces { if b.contains(i) { count = count + 1 } }
+    count
+}
+
+pub fn Bitfield.bytes(b: Bitfield) -> Vec<u8> { b.bytes.clone() }

@@ -1,0 +1,121 @@
+namespace tui.demo;
+
+priv fn history() -> State { State { history: ["a", "b", "c", "d", "e"] } }
+priv fn changed(state: State, key: tui.keys.Key, now: u64) -> State {
+    let next = state.clone()
+    update(mut next, key, now)
+    next
+}
+priv fn point() -> tui.mouse.Event { tui.mouse.Event { x: 3, y: 5, button: .Primary, action: .Press } }
+
+test "demo source keyboard navigation selection and viewport" {
+    assert changed(State {}, .Up, 0) == State {}
+    assert changed(history(), .Up, 0).selected == .Some(4)
+    assert changed(history(), .Down, 0).selected == .Some(1)
+    assert changed(State { selected: .Some(1), ..history() }, .Up, 0).scroll == 1
+    assert changed(State { selected: .Some(3), scroll: 1, ..history() }, .Down, 0).scroll == 0
+    let state = history()
+    for _i in 0..100 { update(mut state, .Up, 0) }
+    assert state.selected == .Some(0)
+    for _i in 0..100 { update(mut state, .Down, 0) }
+    assert state.selected == .Some(4)
+    let editing = State { input: tui.editor.State { text: "abc", cursor: 1 }, ..history() }
+    assert changed(editing, .Left, 0).input.cursor == 0
+    assert changed(editing, .Right, 0).input.cursor == 2
+    assert changed(State { selected: .Some(0xffffffffffffffff), ..history() }, .Down, 0).selected == .Some(4)
+    assert window(State { scroll: 0xffffffffffffffff, ..history() }) == Window { start: 0, rows: ["a", "b", "c", "d"] }
+}
+
+test "demo source keyboard menus edit cancel and escape" {
+    let menu = State { menu: .Some(Menu { row: 1 }), ..history() }
+    assert changed(menu, .Enter, 0).input.text == "b"
+    assert changed(changed(menu, .Right, 0), .Enter, 0).menu == .None
+    assert changed(changed(menu, .Down, 0), .Enter, 0).input.text == ""
+    assert changed(State { selected: .Some(1), ..history() }, .Tab, 0).menu == .Some(Menu { row: 1 })
+    assert changed(menu, .Escape, 0).menu == .None
+    assert changed(menu, .Tab, 0).menu == .None
+    assert changed(changed(menu, .Down, 0), .Up, 0).menu == .Some(Menu { row: 1 })
+    assert changed(changed(menu, .Right, 0), .Left, 0).menu == .Some(Menu { row: 1 })
+    assert changed(State {}, .Tab, 0) == State {}
+}
+
+test "demo source mouse selection scrolling placement and double-click" {
+    let click = point()
+    let clicked = changed(history(), .Mouse(click), 100)
+    let right = changed(history(), .Mouse(tui.mouse.Event { button: .Secondary, ..click }), 100)
+    assert clicked.selected == .Some(1)
+    let scrolled = changed(history(), .Mouse(tui.mouse.Event { button: .WheelUp, ..click }), 100)
+    assert scrolled.scroll == 1
+    assert window(scrolled).rows == ["a", "b", "c", "d"]
+    assert changed(State { scroll: 1, ..history() }, .Mouse(tui.mouse.Event { button: .WheelDown, ..click }), 100).scroll == 0
+    let editing = State { input: tui.editor.State { text: "abc", cursor: 3 } }
+    assert changed(editing, .Mouse(tui.mouse.Event { y: 11, ..click }), 100).input.cursor == 1
+    assert changed(editing, .Mouse(tui.mouse.Event { y: 11, action: .Move, ..click }), 100).input.cursor == 1
+    assert changed(history(), .Mouse(tui.mouse.Event { x: 0xffffffffffffffff, ..click }), 100).selected == .None
+    assert changed(history(), .Mouse(tui.mouse.Event { action: .Move, ..click }), 100).pointer == .Some((3, 5))
+    assert changed(clicked, .Mouse(click), 200).input == tui.editor.State { text: "b", cursor: 1 }
+    let released = changed(clicked, .Mouse(tui.mouse.Event { action: .Release, ..click }), 110)
+    assert changed(released, .Mouse(click), 200).input.text == "b"
+    assert right.menu == .Some(Menu { row: 1 })
+    assert changed(right, .Mouse(tui.mouse.Event { x: 1, y: 10, ..click }), 150).input.text == "b"
+    assert changed(right, .Mouse(tui.mouse.Event { x: 10, y: 10, ..click }), 150).menu == .None
+    assert changed(history(), .Mouse(tui.mouse.Event { x: 0, button: .Secondary, ..click }), 100).menu == .None
+}
+
+test "demo mouse and keyboard interaction boundaries" {
+    let click = point()
+    let clicked = changed(history(), .Mouse(click), 100)
+    assert changed(changed(clicked, .Left, 110), .Mouse(click), 120).input.text == ""
+    assert changed(clicked, .Mouse(tui.mouse.Event { y: 9, ..click }), 110).selected == clicked.selected
+    assert changed(State { history: ["a"] }, .Mouse(tui.mouse.Event { y: 8, ..click }), 100).selected == .None
+    assert changed(State { scroll: 1, ..history() }, .Mouse(tui.mouse.Event { y: 1, button: .WheelDown, ..click }), 100).scroll == 1
+    let stopped = changed(history(), .Interrupt, 0)
+    assert stopped.done
+    assert changed(stopped, .Mouse(click), 100) == stopped
+    assert changed(stopped, .Text("x"), 100) == stopped
+}
+
+test "demo submit retains only 100 rows and resets editor selection scroll" {
+    let state = State {}
+    for i in 0u64..105 {
+        update(mut state, .Text("$i"), 0)
+        update(mut state, .Enter, 0)
+    }
+    assert state.history.len() == 100
+    assert state.history[0] == "5" && state.history[99] == "104"
+    assert state.input == tui.editor.empty()
+    assert state.selected == .None && state.scroll == 0
+    assert window(state) == Window { start: 96, rows: ["101", "102", "103", "104"] }
+    let empty_submit = changed(state, .Enter, 0)
+    assert empty_submit.history == state.history
+}
+
+test "demo source navigation fixture through incremental input" {
+    let state = history()
+    let decoder: tui.keys.State = .Ready
+    let bytes = std.bytes.of_str("\u{1b}[A\u{1b}[A\u{1b}[A\u{1b}[A\u{1b}[A\u{1b}[B")
+    for byte in bytes {
+        let out = tui.keys.feed(decoder, [byte])
+        decoder = out.state.clone()
+        for key in out.keys { update(mut state, key, 100) }
+    }
+    assert state.selected == .Some(1)
+    let menu_input = tui.keys.feed(decoder, std.bytes.of_str("\t\r"))
+    for key in menu_input.keys { update(mut state, key, 100) }
+    assert state.input.text == "b"
+    assert state.menu == .None
+}
+
+test "input editor table styled screen pipeline" {
+    let keys = tui.keys.feed(.Ready, std.bytes.of_str("aé🙂\u{1b}[D\u{7f}"))
+    let editor = tui.editor.empty()
+    for key in keys.keys { editor = tui.editor.update(editor, key) }
+    assert editor == tui.editor.State { text: "a🙂", cursor: 1 }
+    let view = tui.editor.view(editor, 4)
+    let rows = tui.table.solid([tui.table.Column { title: "Input", width: 5 }], [[tui.style.span(view.text, tui.style.Config { fg: .Ansi(2) })]])?
+    let frame = tui.screen.styled_frame(tui.screen.Size { width: 9, height: 5 }, rows, .Hidden)?
+    assert frame.rows()[3] == "│ \u{1b}[0;32;49ma?   \u{1b}[0m │"
+    let output = tui.screen.render(.First, frame)
+    assert output.contains("┌───────┐")
+    assert output.contains("\u{1b}[4;1H\u{1b}[2K│ \u{1b}[0;32;49ma?   \u{1b}[0m │")
+}

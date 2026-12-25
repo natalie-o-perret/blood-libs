@@ -1,0 +1,144 @@
+namespace sftp
+
+priv fn fixture_stream(path: [u8]) -> Vec<u8> fails { Error } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes(encode(encode_version(Version {}, 1)?)?)
+    let requests: Vec<RequestBody> = [
+        .Open { path: copy_bytes(path), flags: OPEN_READ | OPEN_WRITE | OPEN_CREATE | OPEN_TRUNCATE, attrs: Attributes {} },
+        .Write { handle: std.bytes.of_str("h1"), offset: 0, data: [0, 255, 65] },
+        .Read { handle: std.bytes.of_str("h1"), offset: 0, length: 10 },
+        .Close(std.bytes.of_str("h1")), .Stat(copy_bytes(path)),
+    ]
+    let id: u32 = 1
+    for body in requests {
+        bytes.push_bytes(encode(encode_request(Request { id, body: body.clone() })?)?)
+        id = id + 1
+    }
+    bytes.into_vec()
+}
+
+test "native file descriptors carry full local server stream without subprocesses" {
+    provide { std.sys.Host, FsBackend } {
+        let temp = std.r#test.TempDir.with_prefix("blood-sftp")?
+        defer temp.close()?
+        let root = temp.path()
+        let data = std.path.join(root, "data")
+        let input_path = std.path.join(root, "input")
+        let output_path = std.path.join(root, "output")
+        std.sys.Fs.write(input_path, fixture_stream(std.bytes.of_str(data))?)?
+        let input = std.sys.Fs.open(input_path, .Read)?
+        defer std.sys.Fs.close(move input)?
+        let output = std.sys.Fs.open(output_path, .Truncate)?
+        defer std.sys.Fs.close(move output)?
+        provide { FdChannel(input, output) } { serve()? }
+        assert std.sys.Fs.read(data)? == [0, 255, 65]
+        let bytes = std.sys.Fs.read(output_path)?
+        let frame = decode(bytes)?
+        assert decode_version(frame.packet)?.version == 3
+        let at = frame.consumed
+        let responses: Vec<Response> = []
+        while at < bytes.len() {
+            let frame = decode(bytes.view_of()[at..bytes.len()])?
+            responses.push(decode_response(frame.packet)?)
+            at = at + frame.consumed
+        }
+        assert responses.len() == 5
+        assert responses[0] == Response { id: 1, body: .Handle(std.bytes.of_str("h1")) }
+        assert responses[1] == status(2, 0, "")
+        assert responses[2] == Response { id: 3, body: .Data([0, 255, 65]) }
+        assert responses[3] == status(4, 0, "")
+        assert responses[4].id == 5
+        match responses[4].body { .Attrs(attrs) => assert attrs.size == .Some(3), _ => assert false }
+    }
+}
+
+test "native backend binary names timestamps exclusive create and explicit replacement" {
+    provide { std.sys.Host, FsBackend, LoopChannel } {
+        let temp = std.r#test.TempDir.with_prefix("blood-sftp")?
+        defer temp.close()?
+        let path = std.bytes.of_str(std.path.join(temp.path(), "a"))
+        let destination = std.bytes.of_str(std.path.join(temp.path(), "b"))
+        let binary = path.clone()
+        binary.push(255)
+        let client = Client.connect()?
+        let file = client.open_file(binary, OPEN_READ | OPEN_WRITE | OPEN_CREATE | OPEN_EXCLUSIVE,
+            Attributes { size: .Some(2), permissions: .Some(384), times: .Some(Times { atime: 1, mtime: 2 }) })?
+        assert client.fstat(file.handle)?.size == .Some(2)
+        let native_stat = std.sys.Fs.stat_os(std.path.OsPath.from_bytes(binary))?
+        assert native_stat.modified.ns == 2000000000
+        assert native_stat.mode.to_u32() & 511 == 384
+        assert file.read(mut client, 10)? == .Some([0, 0])
+        file.close(mut client)?
+        assert client.read_dir(std.bytes.of_str(temp.path()))?[0].filename == b"a\xff"
+        let file = client.create(path)?
+        let _ = file.write(mut client, b"source")?
+        file.close(mut client)?
+        let file = client.create(destination)?
+        let _ = file.write(mut client, b"destination")?
+        file.close(mut client)?
+        assert (try { client.rename(path, destination)?; false } catch { StatusError { status } => status.code == 8, _ => ? })
+        assert std.sys.Fs.read_os(std.path.OsPath.from_bytes(destination))? == b"destination"
+        client.posix_rename(path, destination)?
+        assert std.sys.Fs.read_os(std.path.OsPath.from_bytes(destination))? == b"source"
+        client.remove(binary)?
+        client.remove(destination)?
+    }
+}
+
+priv fn capture_state() -> std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> {
+    std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+}
+
+pub layer CaptureChannel(input: [u8], output: view std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>>, fail_writes: bool): Channel {
+    let bytes: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = input_state(input)
+    defer release_input(move bytes)
+    fn read(max: u64) -> Vec<u8> {
+        std.sync.Shared.with_mutex<std.bytes.Bytes, Vec<u8>>(bytes) { mut b =>
+            let n = std.num.min(max, b.len())
+            let out = copy_bytes(b.view_of()[0..n])
+            b.consume(n)
+            out
+        }
+    }
+    fn write(bytes: [u8]) fails { std.sys.IoError } {
+        if fail_writes { fail std.sys.io(.BrokenPipe, "") }
+        std.sync.Shared.with_mutex<std.bytes.Bytes, ()>(output) { mut b => b.push_bytes(bytes) }
+    }
+}
+
+test "serve cleans live backend handles on truncated framing and normal EOF" {
+    for malformed in [false, true] {
+        provide { std.sys.MemFs, FsBackend } {
+            let bytes = std.bytes.Bytes.new()
+            bytes.push_bytes(encode(encode_version(Version {}, 1)?)?)
+            bytes.push_bytes(encode(encode_request(Request { id: 1, body: .Open { path: std.bytes.of_str("/file"), flags: OPEN_READ | OPEN_WRITE | OPEN_CREATE, attrs: Attributes {} } })?)?)
+            if malformed { bytes.push_bytes(b"\x00\x00\x00\x05\x01") }
+            let output = capture_state()
+            defer release_input(move output)
+            provide { CaptureChannel(bytes, output, false) } {
+                let failed = try { serve()?; false } catch { Error.Malformed => true, _ => ? }
+                assert failed == malformed
+            }
+            let invalid = try { let _ = Backend.execute(.Read { handle: std.bytes.of_str("h1"), offset: 0, length: 1 })?; false } catch { StatusError { status } => status.code == 4 }
+            assert invalid
+        }
+    }
+}
+
+test "client stream errors close session state and server propagates write failures" {
+    provide { InputChannel(b"") } {
+        let client = Client.new()
+        client.negotiate(encode_version(Version {}, 2)?)?
+        assert (try { let _ = client.request(.Stat([]))?; false } catch { std.sys.IoError { kind: .BrokenPipe, .. } => true, _ => ? })
+        assert client.pending_count() == 0
+        assert (try { client.prepare(.Stat([]))? }) == .Err(Error.Closed)
+    }
+    provide { std.sys.MemFs, FsBackend } {
+        let input = encode(encode_version(Version {}, 1)?)?
+        let output = capture_state()
+        defer release_input(move output)
+        provide { CaptureChannel(input, output, true) } {
+            assert (try { serve()?; false } catch { std.sys.IoError { kind: .BrokenPipe, .. } => true, _ => ? })
+        }
+    }
+}

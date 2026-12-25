@@ -1,0 +1,29 @@
+namespace functionalish.kv.lazy;
+
+@derive(Copy)
+pub struct First<K, V> { priv marker: Option<(K, V)> = .None }
+impl<K, V> functionalish.seq.Transform<(K, V), K> for First<K, V> { fn apply(mut s: Self, move pair: (K, V)) -> K { pair.0 } }
+@derive(Copy)
+pub struct Second<K, V> { priv marker: Option<(K, V)> = .None }
+impl<K, V> functionalish.seq.Transform<(K, V), V> for Second<K, V> { fn apply(mut s: Self, move pair: (K, V)) -> V { pair.1 } }
+
+pub fn keys<K, V, I: std.Iter<(K, V)>>(move source: I) -> functionalish.seq.Mapped<I, First<K, V>, (K, V)> {
+    functionalish.seq.map(move source, First {})
+}
+pub fn values<K, V, I: std.Iter<(K, V)>>(move source: I) -> functionalish.seq.Mapped<I, Second<K, V>, (K, V)> {
+    functionalish.seq.map(move source, Second {})
+}
+pub struct Keys<F, K, V, K2> { priv transform: F, priv marker: Option<(K, V, K2)> = .None }
+impl<K, V, K2, F: functionalish.seq.Transform<K, K2>> functionalish.seq.Transform<(K, V), (K2, V)> for Keys<F, K, V, K2> {
+    fn apply(mut s: Self, move pair: (K, V)) -> (K2, V) { (functionalish.seq.Transform.apply(mut s.transform, move pair.0), move pair.1) }
+}
+pub fn map_keys<K, V, K2, I: std.Iter<(K, V)>, F: functionalish.seq.Transform<K, K2>>(move source: I, move transform: F) -> functionalish.seq.Mapped<I, Keys<F, K, V, K2>, (K, V)> {
+    functionalish.seq.map(move source, Keys { transform: move transform })
+}
+pub struct Values<F, K, V, V2> { priv transform: F, priv marker: Option<(K, V, V2)> = .None }
+impl<K, V, V2, F: functionalish.seq.Transform<V, V2>> functionalish.seq.Transform<(K, V), (K, V2)> for Values<F, K, V, V2> {
+    fn apply(mut s: Self, move pair: (K, V)) -> (K, V2) { (move pair.0, functionalish.seq.Transform.apply(mut s.transform, move pair.1)) }
+}
+pub fn map_values<K, V, V2, I: std.Iter<(K, V)>, F: functionalish.seq.Transform<V, V2>>(move source: I, move transform: F) -> functionalish.seq.Mapped<I, Values<F, K, V, V2>, (K, V)> {
+    functionalish.seq.map(move source, Values { transform: move transform })
+}

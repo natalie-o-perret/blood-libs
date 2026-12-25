@@ -1,0 +1,157 @@
+namespace torrent.metainfo
+
+pub const MAX_METAINFO_SIZE: u64 = 67108864
+pub const MAX_PIECE_SIZE: u64 = 67108864
+
+@derive(Eq)
+pub struct File { path: Vec<str>, length: u64 }
+
+@derive(Eq)
+pub enum Files { Single { length: u64 }, Multi { files: Vec<File> } }
+
+@derive(Eq)
+pub struct Info {
+    name: str,
+    piece_length: u64,
+    pieces: Vec<[u8; 20]>,
+    files: Files,
+}
+
+@derive(Eq)
+pub struct MetaInfo {
+    info: Info,
+    info_hash: [u8; 20],
+    info_bytes: Vec<u8> = [],
+    announce: str = "",
+    announce_list: Vec<Vec<str>> = [],
+    comment: str = "",
+    created_by: str = "",
+    creation_date: i64 = 0,
+}
+
+pub fn Info.total_length(info: Info) -> u64 fails { torrent.Error } {
+    match info.files {
+        .Single(length) => {
+            if length > 9223372036854775807u64 { fail torrent.Error.Invalid { field: "length" } }
+            length
+        },
+        .Multi(files) => {
+            if files.is_empty() { fail torrent.Error.Invalid { field: "empty files" } }
+            let total = 0u64
+            for file in files {
+                if file.length > 9223372036854775807u64 - total { fail torrent.Error.Invalid { field: "length overflow" } }
+                if file.path.is_empty() { fail torrent.Error.Invalid { field: "empty path" } }
+                for part in file.path { if part.is_empty() { fail torrent.Error.Invalid { field: "empty path component" } } }
+                total = total + file.length
+            }
+            total
+        },
+    }
+}
+
+pub fn Info.validate(info: Info) fails { torrent.Error } {
+    if info.name.is_empty() { fail torrent.Error.Invalid { field: "name" } }
+    if info.piece_length == 0 || info.piece_length > 9223372036854775807u64 { fail torrent.Error.Invalid { field: "piece length" } }
+    let total = info.total_length()?
+    let expected = if total == 0 { 0 } else { (total - 1) / info.piece_length + 1 }
+    if info.pieces.len() != expected { fail torrent.Error.Invalid { field: "piece count" } }
+}
+
+pub fn Info.piece_size(info: Info, index: u64) -> u64 fails { torrent.Error } {
+    info.validate()?
+    if index >= info.pieces.len() { fail torrent.Error.Invalid { field: "piece index" } }
+    std.num.min(info.piece_length, info.total_length()? - index * info.piece_length)
+}
+
+pub fn MetaInfo.trackers(meta: MetaInfo) -> Vec<str> {
+    let result = Vec.new<str>()
+    let first = meta.announce.trim()
+    if !first.is_empty() { result.push(move first) }
+    for tier in meta.announce_list {
+        for value in tier {
+            let url = value.trim()
+            if !url.is_empty() && !result.contains(url) { result.push(move url) }
+        }
+    }
+    move result
+}
+
+pub fn hash_hex(hash: [u8; 20]) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in hash { out.push_hex(b.to_u64(), 2, .Lower) }
+    out.to_str_ascii() ?? ""
+}
+
+pub fn optional_text(value: torrent.bencode.Value, key: str) -> str {
+    if torrent.bencode.optional(value, key) is .Some(.Bytes(b)) { return std.bytes.to_str(b) ?? "" }
+    ""
+}
+
+pub fn optional_int(value: torrent.bencode.Value, key: str) -> i64 {
+    if torrent.bencode.optional(value, key) is .Some(.Integer(n)) { return n }
+    0
+}
+
+priv fn uint(value: torrent.bencode.Value) -> u64 fails { torrent.Error } {
+    let n = torrent.bencode.as_int(value)?
+    if n < 0 { fail torrent.Error.Invalid { field: "negative length" } }
+    n.to_u64()
+}
+
+pub fn read(data: [u8]) -> MetaInfo fails { torrent.Error } {
+    if data.len() > MAX_METAINFO_SIZE { fail torrent.Error.TooLarge }
+    let root = torrent.bencode.decode(data)?
+    let raw = torrent.bencode.get(root, "info")?
+    let name = torrent.bencode.as_text(torrent.bencode.get(raw, "name")?)?
+    let piece_length = uint(torrent.bencode.get(raw, "piece length")?)?
+    let bytes = torrent.bencode.as_bytes(torrent.bencode.get(raw, "pieces")?)?
+    if bytes.len() % 20 != 0 { fail torrent.Error.Invalid { field: "pieces length" } }
+    let pieces = Vec.new<[u8; 20]>()
+    for i in 0..bytes.len() / 20 {
+        let hash = [0u8; 20]
+        for j in 0..20 { hash[j] = bytes[i * 20 + j] }
+        pieces.push(hash)
+    }
+    let length = torrent.bencode.optional(raw, "length")
+    let entries = torrent.bencode.optional(raw, "files")
+    if length.is_some() == entries.is_some() { fail torrent.Error.Invalid { field: "length or files" } }
+    let files: Files = if length is .Some(n) { .Single(uint(n)?) } else {
+        let parsed = Vec.new<File>()
+        if entries is .Some(list) {
+            for item in torrent.bencode.as_list(list)? {
+                let path = Vec.new<str>()
+                for part in torrent.bencode.as_list(torrent.bencode.get(item, "path")?)? { path.push(torrent.bencode.as_text(part)?) }
+                parsed.push(File { path: move path, length: uint(torrent.bencode.get(item, "length")?)? })
+            }
+        }
+        .Multi(move parsed)
+    }
+    let info = Info { name: move name, piece_length, pieces: move pieces, files: move files }
+    info.validate()?
+    let range = torrent.bencode.field_range(data, "info")?
+    let original = data[range.0..range.1]
+    let info_bytes = Vec.new<u8>()
+    for byte in original { info_bytes.push(byte) }
+    let tiers = Vec.new<Vec<str>>()
+    if torrent.bencode.optional(root, "announce-list") is .Some(.List(items)) {
+        for tier in items {
+            if tier is .List(urls) {
+                let list = Vec.new<str>()
+                for url in urls { if url is .Bytes(b) { list.push(std.bytes.to_str(b) ?? "") } }
+                tiers.push(move list)
+            }
+        }
+    }
+    MetaInfo {
+        info: move info, info_hash: std.crypto.sha1(original), info_bytes: move info_bytes,
+        announce: optional_text(root, "announce"), announce_list: move tiers,
+        comment: optional_text(root, "comment"), created_by: optional_text(root, "created by"),
+        creation_date: optional_int(root, "creation date"),
+    }
+}
+
+/// Checks the download allocation bound as well as the metainfo's structural invariants.
+pub fn validate(meta: MetaInfo) fails { torrent.Error } {
+    meta.info.validate()?
+    if meta.info.piece_length > MAX_PIECE_SIZE || meta.info.pieces.len() > 4294967296u64 { fail torrent.Error.TooLarge }
+}

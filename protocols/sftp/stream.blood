@@ -1,0 +1,56 @@
+namespace sftp
+
+/// A caller-owned reliable byte stream. read returns at most max bytes, empty at EOF.
+pub service Channel {
+    fn read(max: u64) -> Vec<u8> fails { std.sys.IoError }
+    fn write(bytes: [u8]) fails { std.sys.IoError }
+}
+
+/// Borrows descriptors. The caller closes them after the session ends.
+pub layer FdChannel(input: view std.os.Fd, output: view std.os.Fd): Channel needs { std.sys.Fs } {
+    fn read(max: u64) -> Vec<u8> fails { std.sys.IoError } {
+        let out = std.bytes.Bytes.new()
+        let _ = std.sys.Fs.read_some_max(input, mut out, max)?
+        out.into_vec()
+    }
+    fn write(bytes: [u8]) fails { std.sys.IoError } { std.sys.Fs.write_all(output, bytes)? }
+}
+
+/// None means clean EOF between packets. A partial packet is malformed.
+pub fn read_packet() -> Option<Packet> needs { Channel } fails { Error, std.sys.IoError } {
+    let header = std.bytes.Bytes.new()
+    while header.len() < 4 {
+        let next = Channel.read(4 - header.len())?
+        if next.is_empty() {
+            if header.is_empty() { return .None }
+            fail Error.Malformed
+        }
+        if next.len() > 4 - header.len() { fail Error.Malformed }
+        header.push_bytes(next)
+    }
+    let r = std.bytes.Reader.new(header)
+    let length = u32(mut r)?
+    if length == 0 || length.to_u64() > MAX_PACKET { fail Error.InvalidLength { length } }
+    let body = std.bytes.Bytes.new()
+    while body.len() < length.to_u64() {
+        let remaining = length.to_u64() - body.len()
+        let next = Channel.read(remaining)?
+        if next.is_empty() || next.len() > remaining { fail Error.Malformed }
+        body.push_bytes(next)
+    }
+    .Some(Packet { kind: body.view_of()[0], payload: copy_bytes(body.view_of()[1..body.len()]) })
+}
+
+pub fn write_packet(packet: Packet) -> () needs { Channel } fails { Error, std.sys.IoError } {
+    Channel.write(encode(packet)?)?
+}
+
+/// Always releases backend handles, including on malformed input and write failure.
+pub fn serve() -> () needs { Channel, Backend } fails { Error, StatusError, std.sys.IoError } {
+    let server = Server {}
+    defer Server.close(mut server)?
+    loop {
+        let .Some(packet) = read_packet()? else { break }
+        write_packet(server.handle(packet)?)?
+    }
+}

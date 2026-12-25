@@ -1,0 +1,15 @@
+namespace data.terminal_color
+
+@derive(Copy, Eq)
+pub enum Mode { Auto, Always, Never }
+
+pub struct Context { pub is_terminal: bool, pub no_color: str, pub term: str }
+
+/// The caller supplies terminal status for the actual output stream, not stdin.
+pub fn enabled(mode: Mode, context: Context) -> bool {
+    match mode {
+        .Always => true,
+        .Never => false,
+        .Auto => context.is_terminal && context.no_color.is_empty() && context.term != "dumb",
+    }
+}

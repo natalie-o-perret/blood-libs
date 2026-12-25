@@ -1,0 +1,52 @@
+namespace ftp.fs
+
+@derive(Eq)
+pub struct User { name: str, home: str = "" }
+
+/// Backends receive the authenticated identity on every operation, not a process-global cwd.
+pub shareable service Backend {
+    fn stat(user: User, path: str) -> ftp.store.Entry fails { ftp.Error, std.sys.IoError, std.os.Errno }
+    fn list(user: User, path: str) -> Vec<ftp.store.Entry> fails { ftp.Error, std.sys.IoError, std.os.Errno }
+    fn read(user: User, path: str, limit: u64) -> Vec<u8> fails { ftp.Error, std.sys.IoError, std.os.Errno }
+    fn put(user: User, path: str, data: [u8], append: bool, modified: std.time.Timestamp) fails { ftp.Error, std.sys.IoError, std.os.Errno }
+    fn mkdir(user: User, path: str, modified: std.time.Timestamp) fails { ftp.Error, std.sys.IoError, std.os.Errno }
+    fn remove(user: User, path: str, directory: bool) fails { ftp.Error, std.sys.IoError, std.os.Errno }
+    fn rename(user: User, from: str, to: str) fails { ftp.Error, std.sys.IoError, std.os.Errno }
+}
+
+/// Home is a relative, canonical administrator-assigned directory within the backend root.
+pub fn scoped(user: User, path: str) -> str fails { ftp.Error } {
+    if ftp.store.resolve("/", path)? != path { fail .Malformed }
+    if user.home.is_empty() { return path.clone() }
+    if user.home.starts_with("/") || ftp.store.resolve("/", user.home)? != "/${user.home}" { fail .Malformed }
+    if path == "/" { "/${user.home}" } else { "/${user.home}${path}" }
+}
+
+pub layer MemoryBackend(move memory: std.sync.Shared<std.sync.Mutex<ftp.store.Store>>): Backend {
+    defer release_memory(move memory)
+    fn stat(user: User, path: str) -> ftp.store.Entry fails { ftp.Error } {
+        let entry = memory.with_mutex { mut fs => fs.stat(scoped(user, path)?)? }
+        entry.path = path.clone()
+        entry
+    }
+    fn list(user: User, path: str) -> Vec<ftp.store.Entry> fails { ftp.Error } {
+        let prefix = scoped(user, "/")?
+        let out = memory.with_mutex { mut fs => fs.list(scoped(user, path)?)? }
+        for entry in mut out {
+            if prefix != "/" { entry.path = entry.path[prefix.len()..entry.path.len()].clone() }
+        }
+        out
+    }
+    fn read(user: User, path: str, limit: u64) -> Vec<u8> fails { ftp.Error } {
+        let entry = memory.with_mutex { mut fs => fs.stat(scoped(user, path)?)? }
+        if entry.directory { fail .State }
+        if entry.data.len() > limit { fail .Limit }
+        entry.data.clone()
+    }
+    fn put(user: User, path: str, data: [u8], append: bool, modified: std.time.Timestamp) fails { ftp.Error } { memory.with_mutex { mut fs => fs.put(scoped(user, path)?, data, append, modified)? } }
+    fn mkdir(user: User, path: str, modified: std.time.Timestamp) fails { ftp.Error } { memory.with_mutex { mut fs => fs.mkdir(scoped(user, path)?, modified)? } }
+    fn remove(user: User, path: str, directory: bool) fails { ftp.Error } { memory.with_mutex { mut fs => fs.remove(scoped(user, path)?, directory)? } }
+    fn rename(user: User, from: str, to: str) fails { ftp.Error } { memory.with_mutex { mut fs => fs.rename(scoped(user, from)?, scoped(user, to)?)? } }
+}
+
+pub fn release_memory(move memory: std.sync.Shared<std.sync.Mutex<ftp.store.Store>>) { std.sync.Shared.release_mutex(move memory) }

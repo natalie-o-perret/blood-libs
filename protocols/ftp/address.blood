@@ -1,0 +1,10 @@
+namespace ftp.io
+
+/// Uses Blood's existing libc binding and sockaddr decoder. No new C declarations.
+pub fn socket_address(fd: std.os.Fd, peer: bool) -> std.sys.SocketAddr needs { std.os.Libc } fails { std.os.Errno } {
+    let address = std.os.SockAddrIn { len: 0u8, family: 0u8, port: 0u16, addr: 0u32, zero: [0u8; 120] }
+    let len = std.os.SockLen { len: 128 }
+    if peer { std.os.Libc.getpeername(fd.borrow().raw_fd(), mut address, mut len)? }
+    else { std.os.Libc.getsockname(fd.borrow().raw_fd(), mut address, mut len)? }
+    std.os.sockaddr_decode(address, len.len)?
+}

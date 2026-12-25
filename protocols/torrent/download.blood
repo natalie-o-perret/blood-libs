@@ -1,0 +1,150 @@
+namespace torrent
+
+pub fn new_peer_id() -> [u8; 20] needs { std.sys.Random } fails { std.os.Errno } {
+    let id = [0u8; 20]
+    let prefix = std.bytes.of_str("-BL0001-")
+    let random = std.sys.Random.bytes(12)?
+    for i in 0..8 { id[i] = prefix[i] }
+    for i in 0..12 { id[i + 8] = random[i] }
+    id
+}
+
+priv struct Session {
+    conn: torrent.peer.Connection,
+    pieces: torrent.bitfield.Bitfield,
+    known: bool = false,
+    choked: bool = true,
+}
+
+priv fn Session.close(move s: Session) needs { std.sys.Net, std.sys.Poll } {
+    let Session { conn, .. } = move s
+    torrent.peer.Connection.close(move conn)
+}
+
+priv fn Session.has(s: Session, index: u64) -> bool { !s.known || s.pieces.contains(index) }
+
+priv fn Session.piece(mut s: Session, index: u32, hash: [u8; 20], length: u64, piece_count: u64) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error, std.sys.IoError } {
+    if !s.has(index.to_u64()) { fail Error.Unavailable }
+    let state = torrent.piece.State.new(index, hash, length)?
+    let pending = 0u64
+    let until = torrent.peer.deadline(torrent.peer.PEER_TIMEOUT_NS)
+    while !state.complete() {
+        while !s.choked && pending < 5 {
+            let .Some(block) = state.next_request() else { break }
+            s.conn.send(.Request(block), until)?
+            pending = pending + 1
+        }
+        let message = s.conn.read(until)?
+        if !(message is .KeepAlive) && !(message is .Bitfield { .. }) && !s.known { s.known = true }
+        match message {
+            .Choke => { s.choked = true; state.reset_requests(); pending = 0 },
+            .Unchoke => { s.choked = false },
+            .Bitfield(bytes) => {
+                if s.known { fail Error.Invalid { field: "duplicate or late bitfield" } }
+                s.pieces = torrent.bitfield.read(bytes, piece_count)?
+                s.known = true
+            },
+            .Have(have) => {
+                if have.to_u64() >= piece_count { fail Error.Invalid { field: "have index" } }
+                s.pieces.set(have.to_u64())
+            },
+            .Piece { index: received, begin, data } => {
+                if received == index && state.pending(begin.to_u64()) {
+                    state.store(begin.to_u64(), data)?
+                    pending = pending - 1
+                    until = torrent.peer.deadline(torrent.peer.PEER_TIMEOUT_NS)
+                }
+            },
+            _ => {},
+        }
+        if !s.has(index.to_u64()) && pending == 0 { fail Error.Unavailable }
+    }
+    state.verify()?
+}
+
+priv fn peer_addresses(peer: torrent.tracker.Peer) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } fails { std.sys.DnsError, std.Malformed } {
+    let literal = try std.sys.SocketAddr.parse_ip(peer.host, peer.port)
+    if literal is .Ok(address) { return [address] }
+    std.sys.SocketAddr.from_dns(std.sys.Dns.resolve(peer.host)?, peer.port)?
+}
+
+priv fn announce_end(meta: torrent.metainfo.MetaInfo, announced: Vec<str>, peer_id: [u8; 20], completed: bool, downloaded: u64, total: u64)
+    needs { http.Client, std.sys.Clock } {
+    for url in announced {
+        let response: Option<torrent.tracker.Reply> = try torrent.tracker.announce(url, torrent.tracker.AnnounceRequest {
+            info_hash: meta.info_hash, peer_id, port: 6881, left: total - downloaded, downloaded,
+            event: if completed { .Completed } else { .Stopped }, numwant: 0,
+        })
+        let _ = response
+    }
+}
+
+/// Writes only hash-verified pieces at their contiguous torrent offsets.
+/// Tries each tracker and each distinct peer once. The sink owns filesystem layout and cleanup.
+pub fn download(meta: torrent.metainfo.MetaInfo, write: |u64, [u8]| -> () from { write } fails E)
+    needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random }
+    fails { Error, std.os.Errno, E } {
+    torrent.metainfo.validate(meta)?
+    let total = meta.info.total_length()?
+    if total == 0 { return }
+    let trackers = meta.trackers()
+    if trackers.is_empty() { fail Error.Invalid { field: "no trackers" } }
+    let peer_id = new_peer_id()?
+    let completed = torrent.bitfield.Bitfield.new(meta.info.pieces.len())
+    let attempted = Vec.new<str>()
+    let announced = Vec.new<str>()
+    let failures = Vec.new<str>()
+    let downloaded = 0u64
+    let finished = false
+    defer announce_end(meta, announced, peer_id, finished, downloaded, total)
+    for tracker in trackers {
+        if std.tasks.scope_cancelled() { fail Error.Cancelled }
+        let reply = try { torrent.tracker.announce(tracker, torrent.tracker.AnnounceRequest {
+            info_hash: meta.info_hash, peer_id, port: 6881, left: total - downloaded, downloaded, event: .Started,
+        })? } catch { error => { failures.push("tracker $tracker: ${std.text.show(error)}"); continue } }
+        announced.push(tracker.clone())
+        if reply.peers.is_empty() { failures.push("tracker $tracker: no peers"); continue }
+        for candidate in reply.peers {
+            if std.tasks.scope_cancelled() { fail Error.Cancelled }
+            if candidate.host.is_empty() || candidate.port == 0 { continue }
+            let address = candidate.address()
+            if attempted.contains(address) { continue }
+            attempted.push(move address)
+            let addresses = try { peer_addresses(candidate)? } catch {
+                std.Malformed { .. } => { failures.push("invalid address ${candidate.address()}"); continue },
+                error => { failures.push("resolve ${candidate.host}: ${std.text.show(error)}"); continue },
+            }
+            for addr in addresses {
+                let conn = try { torrent.peer.dial(addr, meta.info_hash, peer_id, torrent.peer.deadline(10000000000))? } catch {
+                    Error.Cancelled => fail Error.Cancelled,
+                    std.sys.IoError { kind, path } => { failures.push("connect ${candidate.address()}: ${std.text.show(std.sys.IoError { kind, path })}"); continue },
+                    error => { failures.push("connect ${candidate.address()}: ${std.text.show(error)}"); continue },
+                }
+                let session = Session { conn: move conn, pieces: torrent.bitfield.Bitfield.new(meta.info.pieces.len()) }
+                defer Session.close(move session)
+                try { session.conn.send(.Interested, torrent.peer.deadline(torrent.peer.PEER_TIMEOUT_NS))? } catch {
+                    Error.Cancelled => fail Error.Cancelled,
+                    std.sys.IoError { kind, path } => { failures.push("interested ${candidate.address()}: ${std.text.show(std.sys.IoError { kind, path })}"); continue },
+                    error => { failures.push("interested ${candidate.address()}: ${std.text.show(error)}"); continue },
+                }
+                for index in 0..meta.info.pieces.len() {
+                    if completed.contains(index) || !session.has(index) { continue }
+                    let length = std.num.min(meta.info.piece_length, total - index * meta.info.piece_length)
+                    let data = try { session.piece(index.to_u32(), meta.info.pieces[index], length, meta.info.pieces.len())? } catch {
+                        Error.Unavailable => continue,
+                        Error.Cancelled => fail Error.Cancelled,
+                        std.sys.IoError { kind, path } => { failures.push("peer ${candidate.address()}: ${std.text.show(std.sys.IoError { kind, path })}"); break },
+                        error => { failures.push("peer ${candidate.address()}: ${std.text.show(error)}"); break },
+                    }
+                    write(index * meta.info.piece_length, data)?
+                    completed.set(index)
+                    downloaded = downloaded + data.len()
+                }
+                if downloaded == total { finished = true; return }
+            }
+        }
+    }
+    if std.tasks.scope_cancelled() { fail Error.Cancelled }
+    fail Error.DownloadIncomplete { pieces: completed.count(), total: meta.info.pieces.len(), failures: move failures }
+}

@@ -1,0 +1,95 @@
+namespace irc.network
+
+priv fn topic_reply(mut out: Output, id: u64, channel: Channel) fails { irc.Error } {
+    reply(mut out, id, if channel.topic.is_empty() { "331" } else { "332" }, [channel.name.clone(), if channel.topic.is_empty() { "No topic is set" } else { channel.topic.clone() }])?
+    if !channel.topic.is_empty() { reply(mut out, id, "333", [channel.name.clone(), channel.topic_by.clone(), "${channel.topic_at}"])? }
+}
+
+priv fn whois_details(mut out: Output, id: u64, person: User) fails { irc.Error } {
+    let channels = out.state.channels.clone()
+    let member = find(out.state, person.nick) ?? id
+    let chunk = ""
+    for key in channels.keys_view() {
+        if channels.lookup(key) is .Some(channel) {
+            if channel.members.lookup(member) is .Some(roles) {
+                if (channel.modes.flags.contains(115) || channel.modes.flags.contains(112)) && !channel.members.contains(id) { continue }
+                let name = "${role_prefix(roles)}${channel.name}"
+                if chunk.len() + name.len() > 350 { reply(mut out, id, "319", [person.nick.clone(), chunk.clone()])?; chunk = "" }
+                if !chunk.is_empty() { chunk.push(" ") }
+                chunk.push(name)
+            }
+        }
+    }
+    if !chunk.is_empty() { reply(mut out, id, "319", [person.nick.clone(), chunk])? }
+    let now = irc.history.timestamp(out.state.time)?.ns / 1000000000
+    reply(mut out, id, "317", [person.nick.clone(), "${std.num.max(0i64, now - person.active)}", "${person.signon}", "seconds idle, signon time"])?
+}
+
+priv fn motd(mut out: Output, id: u64) fails { irc.Error } {
+    if out.state.motd.is_empty() { reply(mut out, id, "422", ["MOTD File is missing"])?; return }
+    reply(mut out, id, "375", ["- ${out.state.server} Message of the Day -"])?
+    for line in out.state.motd.lines() { reply(mut out, id, "372", ["- ${line}"])? }
+    reply(mut out, id, "376", ["End of /MOTD command"])?
+}
+
+priv fn lusers(mut out: Output, id: u64) fails { irc.Error } {
+    reply(mut out, id, "251", ["There are ${out.state.users.len()} users on 1 server"])?
+    reply(mut out, id, "254", ["${out.state.channels.len()}", "channels formed"])?
+    reply(mut out, id, "255", ["I have ${out.state.users.len()} clients and 0 servers"])?
+}
+
+pub fn welcome(state: State, id: u64) -> Output fails { irc.Error } {
+    let person = user(state, id)?
+    let out = Output { state: state.clone() }
+    reply(mut out, id, "001", ["Welcome to ${state.network_name}, ${person.nick}"])?
+    reply(mut out, id, "002", ["Your host is ${state.server}, running blood-irc"])?
+    reply(mut out, id, "003", ["This server was created ${state.started}"])?
+    reply(mut out, id, "004", [state.server.clone(), "blood-irc", "iow", "imnstklbeIohvaq"])?
+    reply(mut out, id, "005", ["CASEMAPPING=rfc1459", "CHANTYPES=#&+!", "NICKLEN=24", "USERLEN=32", "REALNAMELEN=128", "CHANMODES=beI,k,l,imnst", "PREFIX=(qaohv)~&@%+", "MONITOR=100", "CHATHISTORY=50", "MSGREFTYPES=timestamp,msgid", "are supported by this server"])?
+    lusers(mut out, id)?
+    motd(mut out, id)?
+    monitor_event(mut out, person, true)?
+    render_all(mut out)?
+    out
+}
+
+priv fn administrative(mut out: Output, id: u64, msg: irc.Message) fails { irc.Error } {
+    match msg.command {
+        "MOTD" => motd(mut out, id)?,
+        "LUSERS" => lusers(mut out, id)?,
+        "VERSION" => reply(mut out, id, "351", ["blood-irc-0.1", out.state.server.clone(), "Blood IRC"] )?,
+        "TIME" => reply(mut out, id, "391", [out.state.server.clone(), out.state.time.clone()])?,
+        "ADMIN" => {
+            reply(mut out, id, "256", [out.state.server.clone(), "Administrative info"])?
+            reply(mut out, id, "257", ["Blood IRC server"])?
+            reply(mut out, id, "258", [out.state.network_name.clone()])?
+            reply(mut out, id, "259", ["admin@${out.state.server}"])?
+        },
+        "INFO" => { reply(mut out, id, "371", ["Blood IRC protocol library and native server"])?; reply(mut out, id, "374", ["End of /INFO list"])? },
+        "STATS" => {
+            if irc.key(msg.param(0)) == "u" {
+                let elapsed = std.time.between(irc.history.timestamp(out.state.started)?, irc.history.timestamp(out.state.time)?)
+                let seconds = if elapsed.ns > 0 { elapsed.ns.to_u64() / 1000000000 } else { 0 }
+                reply(mut out, id, "242", ["Server Up ${seconds / 86400} days, ${seconds / 3600 % 24}:${seconds / 60 % 60}:${seconds % 60}"])?
+            }
+            reply(mut out, id, "219", [if msg.params.is_empty() { "?" } else { msg.param(0) }, "End of /STATS report"])?
+        },
+        "USERHOST" => {
+            let names: Vec<str> = []
+            let requested = irc.words(std.text.join(msg.params, " "))
+            for nick in requested.slice(0, std.num.min(5, requested.len())) {
+                if find(out.state, nick) is .Some(other) {
+                    let person = user(out.state, other)?
+                    names.push("${person.nick}${if person.oper { "*" } else { "" }}=${if person.away.is_empty() { "+" } else { "-" }}${person.user}@${person.host}")
+                }
+            }
+            reply(mut out, id, "302", [std.text.join(names, " ")])?
+        },
+        "ISON" => {
+            let online: Vec<str> = []
+            for nick in irc.words(std.text.join(msg.params, " ")) { if find(out.state, nick) is .Some(other) { online.push(user(out.state, other)?.nick.clone()) } }
+            reply(mut out, id, "303", [std.text.join(online, " ")])?
+        },
+        _ => {},
+    }
+}

@@ -1,0 +1,56 @@
+namespace torrent.piece
+
+pub const BLOCK_SIZE: u64 = 16384
+
+pub struct State {
+    priv index: u32,
+    priv hash: [u8; 20],
+    priv data: Vec<u8>,
+    priv blocks: Vec<u8>,
+    priv downloaded: u64 = 0,
+}
+
+pub fn State.new(index: u32, hash: [u8; 20], length: u64) -> State fails { torrent.Error } {
+    if length > torrent.metainfo.MAX_PIECE_SIZE { fail torrent.Error.TooLarge }
+    State { index, hash, data: Vec.zeroed_u8(length), blocks: Vec.zeroed_u8(length / BLOCK_SIZE + if length % BLOCK_SIZE == 0 { 0 } else { 1 }) }
+}
+
+pub fn State.complete(s: State) -> bool { s.downloaded == s.data.len() }
+pub fn State.downloaded(s: State) -> u64 { s.downloaded }
+pub fn State.length(s: State) -> u64 { s.data.len() }
+
+pub fn State.next_request(mut s: State) -> Option<torrent.wire.Block> {
+    for i in 0..s.blocks.len() {
+        if s.blocks[i] == 0 {
+            s.blocks[i] = 1
+            let begin = i * BLOCK_SIZE
+            return .Some(torrent.wire.Block { index: s.index, begin: begin.to_u32(), length: std.num.min(BLOCK_SIZE, s.data.len() - begin).to_u32() })
+        }
+    }
+    .None
+}
+
+pub fn State.reset_requests(mut s: State) {
+    for i in 0..s.blocks.len() { if s.blocks[i] == 1 { s.blocks[i] = 0 } }
+}
+
+pub fn State.pending(s: State, begin: u64) -> bool {
+    begin < s.data.len() && begin % BLOCK_SIZE == 0 && s.blocks[begin / BLOCK_SIZE] == 1
+}
+
+pub fn State.store(mut s: State, begin: u64, data: [u8]) fails { torrent.Error } {
+    if begin >= s.data.len() || begin % BLOCK_SIZE != 0 { fail torrent.Error.Invalid { field: "block offset" } }
+    if data.len() != std.num.min(BLOCK_SIZE, s.data.len() - begin) { fail torrent.Error.Invalid { field: "block length" } }
+    let block = begin / BLOCK_SIZE
+    if s.blocks[block] == 2 { return }
+    s.data.copy_from_slice(begin, data, 0, data.len())
+    s.blocks[block] = 2
+    s.downloaded = s.downloaded + data.len()
+}
+
+/// Does not expose unverified bytes, including for incomplete or empty pieces.
+pub fn State.verify(s: State) -> Vec<u8> fails { torrent.Error } {
+    if !s.complete() { fail torrent.Error.Incomplete }
+    if !std.bytes.eq(std.crypto.sha1(s.data), s.hash) { fail torrent.Error.HashMismatch }
+    s.data.clone()
+}

@@ -1,0 +1,202 @@
+namespace data.query
+
+@derive(Copy, Eq)
+pub enum Error { InvalidQuery, TooDeep, QueryTypeError, TooManyResults }
+
+/// A reusable compiled selector, deliberately not a full jq interpreter.
+pub struct Program { priv node: Node }
+
+priv enum Node {
+    Identity,
+    Literal { value: std.json.Value },
+    Field { key: str },
+    Index { index: i64 },
+    Each,
+    Pipe { stages: Vec<Node> },
+    Map { inner: Box<Node> },
+    Select { inner: Box<Node> },
+    Collect { inner: Box<Node> },
+    Project { fields: Vec<(str, Node)> },
+    Builtin { name: str },
+}
+
+/// Limits: 64 KiB input, 64 syntax levels, 128 path steps, 100,000 results.
+pub fn compile(text: str) -> Program fails { Error } {
+    if text.len() > 65536 { fail Error.InvalidQuery }
+    Program { node: read(text, 0)? }
+}
+
+/// Empty streams become null, single results remain scalar, otherwise an array.
+pub fn apply(program: Program, value: std.json.Value) -> std.json.Value fails { Error } {
+    try {
+        check_depth(value)?
+        let items = evaluate(program.node, value)?
+        let result = if items.is_empty() { std.json.Value.Null }
+        else if items.len() == 1 { items[0].clone() }
+        else { data.core.list(items)? }
+        check_depth(result)?
+        result
+    } catch { data.traversal.Error.TooDeep => fail Error.TooDeep, _ => ? }
+}
+
+priv fn check_depth(value: std.json.Value) fails { Error } {
+    try { data.core.check_depth(value)? } catch {
+        data.traversal.Error.TooDeep => fail Error.TooDeep,
+    }
+}
+
+pub fn select(value: std.json.Value, text: str) -> std.json.Value fails { Error } {
+    apply(compile(text)?, value)?
+}
+
+priv fn split(text: str, separator: u8) -> Vec<str> fails { Error } {
+    let parts: Vec<str> = []
+    let stack: Vec<u8> = []
+    let quoted = false
+    let escaped = false
+    let start = 0u64
+    for at in 0..text.len() {
+        let b = text.byte(at)
+        if escaped { escaped = false }
+        else if quoted && b == '\\' { escaped = true }
+        else if b == '"' { quoted = !quoted }
+        else if !quoted {
+            if stack.is_empty() && b == separator {
+                parts.push(text[start..at].trim())
+                start = at + 1
+            } else if b == '(' || b == '[' || b == '{' {
+                if stack.len() >= 64 { fail Error.TooDeep }
+                stack.push(if b == '(' { ')' } else if b == '[' { ']' } else { '}' })
+            } else if b == ')' || b == ']' || b == '}' {
+                if stack.is_empty() || stack[stack.len() - 1] != b { fail Error.InvalidQuery }
+                stack.truncate(stack.len() - 1)
+            }
+        }
+    }
+    if quoted || !stack.is_empty() { fail Error.InvalidQuery }
+    parts.push(text[start..text.len()].trim())
+    parts
+}
+
+priv fn read(source: str, depth: u64) -> Node fails { Error } {
+    if depth >= 64 { fail Error.TooDeep }
+    let text = source.trim()
+    let parts = split(text, '|')?
+    if parts.len() > 1 {
+        let stages: Vec<Node> = []
+        for part in parts {
+            if part.is_empty() { fail Error.InvalidQuery }
+            stages.push(read(part, depth + 1)?)
+        }
+        return .Pipe { stages: move stages }
+    }
+    if text.is_empty() || text == "." || text == "@" { return .Identity }
+    let builtins: Vec<str> = ["length", "keys", "values", "first", "last", "reverse", "type", "tostring", "tonumber", "not"]
+    if builtins.contains(text) {
+        return .Builtin { name: text.clone() }
+    }
+    if (text.starts_with("map(") || text.starts_with("select(")) && text.ends_with(")") {
+        let is_map = text.starts_with("map(")
+        let inner = text[if is_map { 4 } else { 7 }..text.len() - 1].trim()
+        if inner.is_empty() { fail Error.InvalidQuery }
+        let node = read(inner, depth + 1)?
+        return if is_map { .Map { inner: Box.new(move node) } } else { .Select { inner: Box.new(move node) } }
+    }
+    let literal = try std.json.decode<std.json.Value>(text)
+    if literal is .Ok(value) { return .Literal { value: value.clone() } }
+    if text.starts_with("[") && text.ends_with("]") {
+        let inner = read(text[1..text.len() - 1], depth + 1)?
+        return .Collect { inner: Box.new(move inner) }
+    }
+    if text.starts_with("{") && text.ends_with("}") { return project(text, depth + 1)? }
+    path(text, depth)?
+}
+
+priv fn project(text: str, depth: u64) -> Node fails { Error } {
+    if !text.ends_with("}") { fail Error.InvalidQuery }
+    let body = text[1..text.len() - 1].trim()
+    let fields: Vec<(str, Node)> = []
+    let seen = Set.new<str>()
+    if body.is_empty() { return .Project { fields: move fields } }
+    for member in split(body, ',')? {
+        let parts = split(member, ':')?
+        if parts.is_empty() || parts[0].is_empty() { fail Error.InvalidQuery }
+        let key = name(parts[0])?
+        if !seen.insert(key.clone()) { fail Error.InvalidQuery }
+        let node = if parts.len() == 1 { Node.Field { key: key.clone() } }
+        else if parts.len() == 2 && !parts[1].is_empty() { read(parts[1], depth + 1)? }
+        else { fail Error.InvalidQuery }
+        fields.push((key, node))
+    }
+    .Project { fields: move fields }
+}
+
+priv fn identifier(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$' || b == '-' || b >= 128
+}
+
+priv fn name(text: str) -> str fails { Error } {
+    let parsed = try std.json.decode<str>(text)
+    if parsed is .Ok(key) { return key.clone() }
+    for at in 0..text.len() { if !identifier(text.byte(at)) { fail Error.InvalidQuery } }
+    text.clone()
+}
+
+priv fn path(text: str, depth: u64) -> Node fails { Error } {
+    let stages: Vec<Node> = []
+    let at = 0u64
+    let field = true
+    while at < text.len() {
+        if stages.len() > 128 { fail Error.TooDeep }
+        let b = text.byte(at)
+        if b == '.' {
+            if at + 1 == text.len() || text.byte(at + 1) == '.' { fail Error.InvalidQuery }
+            field = true
+            at = at + 1
+        } else if b == '[' {
+            let end = at + 1
+            let quoted = false
+            let escaped = false
+            while end < text.len() {
+                let c = text.byte(end)
+                if !quoted && c == ']' { break }
+                if escaped { escaped = false }
+                else if quoted && c == '\\' { escaped = true }
+                else if c == '"' { quoted = !quoted }
+                end = end + 1
+            }
+            if end == text.len() { fail Error.InvalidQuery }
+            if end == at + 1 { stages.push(.Each) }
+            else {
+                let part = text[at + 1..end].trim()
+                let quoted_key = try std.json.decode<str>(part)
+                if quoted_key is .Ok(key) { stages.push(.Field { key: key.clone() }) }
+                else {
+                    let start = if part.starts_with("-") { 1u64 } else { 0u64 }
+                    if start == part.len() { fail Error.InvalidQuery }
+                    for i in start..part.len() {
+                        if part.byte(i) < '0' || part.byte(i) > '9' { fail Error.InvalidQuery }
+                    }
+                    let index = try { std.num.parse_i64(part)? } catch {
+                        std.Malformed { .. } | std.Overflow {} => fail Error.InvalidQuery,
+                    }
+                    stages.push(.Index { index })
+                }
+            }
+            field = false
+            at = end + 1
+        } else if b == '{' && field {
+            stages.push(project(text[at..text.len()], depth + 1)?)
+            return .Pipe { stages: move stages }
+        } else {
+            if !field { fail Error.InvalidQuery }
+            let start = at
+            while at < text.len() && identifier(text.byte(at)) { at = at + 1 }
+            if at == start { fail Error.InvalidQuery }
+            stages.push(.Field { key: text[start..at].clone() })
+            field = false
+        }
+    }
+    if stages.len() > 128 { fail Error.TooDeep }
+    .Pipe { stages: move stages }
+}

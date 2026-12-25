@@ -1,0 +1,19 @@
+namespace ftp
+
+priv layer ExternalAuth: server.Auth {
+    fn authenticate(config: server.Config, name: str, password: str) -> Option<fs.User> fails { ftp.Error } {
+        if name == "alias" && password == "external-token" { .Some(fs.User { name: "resolved-user", home: "tenant" }) }
+        else { .None }
+    }
+}
+
+test "authentication hook returns the identity passed to filesystem hooks" {
+    let config = server.Config {}
+    defer config.close()
+    provide { ExternalAuth } {
+        let result = server.Auth.authenticate(config, "alias", "external-token")?
+        assert result == .Some(fs.User { name: "resolved-user", home: "tenant" })
+        assert fs.scoped(result ?? fs.User { name: "" }, "/file")? == "/tenant/file"
+        assert server.Auth.authenticate(config, "alias", "bad-token")?.is_none()
+    }
+}

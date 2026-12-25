@@ -1,0 +1,11 @@
+Package {
+    name: "ftp"
+    version: "0.1.0"
+    caps: [.Net, .Clock, .Random, .Fs, .Scheduler]
+    test_caps: [.Env]
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
+    ]
+}

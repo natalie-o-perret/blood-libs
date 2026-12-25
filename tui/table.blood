@@ -1,0 +1,70 @@
+namespace tui.table;
+
+@derive(Copy, Eq, std.Show)
+pub enum Align { Left, Right }
+@derive(Eq, std.Show)
+pub struct Column { pub title: str, pub width: u64, pub align: Align = .Left }
+@derive(Copy, Eq, std.Show)
+pub enum Error { InvalidColumns, InvalidRow, TableTooTall }
+
+pub fn view(columns: Vec<Column>, rows: Vec<Vec<tui.style.Span>>) -> Vec<Vec<tui.style.Span>> fails { Error } {
+    draw(columns, rows, false)?
+}
+
+pub fn solid(columns: Vec<Column>, rows: Vec<Vec<tui.style.Span>>) -> Vec<Vec<tui.style.Span>> fails { Error } {
+    draw(columns, rows, true)?
+}
+
+priv fn draw(columns: Vec<Column>, rows: Vec<Vec<tui.style.Span>>, solid: bool) -> Vec<Vec<tui.style.Span>> fails { Error } {
+    if columns.is_empty() || columns.len() > 128 { fail Error.InvalidColumns }
+    let width = 1u64
+    for c in columns {
+        if c.width == 0 || c.width > 512 { fail Error.InvalidColumns }
+        width += c.width + 3
+    }
+    if width > 512 { fail Error.InvalidColumns }
+    if rows.len() > 252 { fail Error.TableTooTall }
+    for row in rows { if row.len() != columns.len() { fail Error.InvalidRow } }
+    let g = terminal.border_glyphs(.Single)
+    let horizontal = if solid { std.text.from_scalar(g.horizontal) } else { "-" }
+    let edge = if solid { std.text.from_scalar(g.vertical) } else { "|" }
+    let sections: Vec<str> = []
+    let header: Vec<tui.style.Span> = []
+    for c in columns {
+        sections.push(std.text.repeat(horizontal, c.width + 2))
+        header.push(tui.style.span(c.title, tui.style.Config { bold: true }))
+    }
+    let top = border(sections, solid, g.top_left, g.tee_top, g.top_right)
+    let bottom = border(sections, solid, g.bottom_left, g.tee_bottom, g.bottom_right)
+    let out = [move top, row_line(columns, header, edge)]
+    if !rows.is_empty() {
+        out.push(border(sections, solid, g.tee_left, g.cross, g.tee_right))
+        for row in rows { out.push(row_line(columns, row, edge)) }
+    }
+    out.push(move bottom)
+    out
+}
+
+priv fn border(sections: Vec<str>, solid: bool, left: u32, joint: u32, right: u32) -> Vec<tui.style.Span> {
+    let l = if solid { std.text.from_scalar(left) } else { "+" }
+    let j = if solid { std.text.from_scalar(joint) } else { "+" }
+    let r = if solid { std.text.from_scalar(right) } else { "+" }
+    [tui.style.span("$l${std.text.join(sections, j)}$r", tui.style.Config {})]
+}
+
+priv fn row_line(columns: Vec<Column>, row: Vec<tui.style.Span>, edge: str) -> Vec<tui.style.Span> {
+    let out: Vec<tui.style.Span> = []
+    for i in 0..columns.len() {
+        let column = columns[i]
+        let cell = row[i]
+        let cells = tui.text.cells(cell.text)
+        let n = std.num.min(column.width, cells.len())
+        let text = ""
+        for j in 0..n { text.push(cells[j]) }
+        let pad = std.text.repeat(" ", column.width - n)
+        out.push(tui.style.span(if i == 0 { "$edge " } else { " $edge " }, tui.style.Config {}))
+        out.push(tui.style.span(if column.align == .Right { "$pad$text" } else { "$text$pad" }, cell.style))
+    }
+    out.push(tui.style.span(" $edge", tui.style.Config {}))
+    out
+}

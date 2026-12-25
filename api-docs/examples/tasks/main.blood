@@ -1,0 +1,88 @@
+/// Run with `blood run api_docs_example.main`, then open http://127.0.0.1:8080/reference.
+namespace api_docs_example
+
+@derive(std.Json)
+priv struct CreateTask { title: str }
+
+priv fn build_api() -> api_docs.Api fails { api_docs.Error } {
+    let api = api_docs.Api.new(api_docs.Info { title: "Tasks API", version: "1.0.0" })
+    let title = api_docs.Schema.string().with("minLength", std.json.Value.from_u64(1))?
+    api.schema("Task", api_docs.Schema.object([
+        api_docs.Field { name: "id", schema: api_docs.Schema.integer() },
+        api_docs.Field { name: "title", schema: title.clone() },
+    ])?)?
+    api.register(api_docs.Route {
+        method: .Post, path: "/tasks", operation_id: "createTask", summary: "Create a task",
+        body: .Some(api_docs.Schema.object([api_docs.Field { name: "title", schema: title }])?),
+        output: .Some(api_docs.Schema.reference("Task")),
+    })
+    api.register(api_docs.Route {
+        method: .Get, path: "/tasks/{id}", operation_id: "getTask", summary: "Get a task",
+        bindings: [api_docs.Binding { name: "id", location: .Path, kind: .Integer }],
+        output: .Some(api_docs.Schema.reference("Task")),
+    })
+    api
+}
+
+priv fn contract() -> api_docs.Router fails { api_docs.Error, http.RouteConflict } {
+    let api = build_api()?
+    api.scalar("/reference", api_docs.scalar.Options { disable_agent: true, disable_mcp: true })?
+    api.swagger("/swagger", api_docs.swagger.Options {})?
+    api.compile()?
+}
+
+pub fn contract_bundled(directory: str) -> api_docs.Router needs { std.sys.Fs }
+    fails { api_docs.Error, http.RouteConflict, std.sys.IoError, std.Malformed } {
+    let api = build_api()?
+    api.scalar_bundled("/reference", api_docs.scalar.Options { disable_agent: true, disable_mcp: true }, directory)?
+    api.swagger_bundled("/swagger", api_docs.swagger.Options {
+        request_interceptor: .Some(api_docs.TrustedJs.function_body("request", "request.headers['X-Example']='local'; return request;")?),
+    }, directory)?
+    api.compile()?
+}
+
+pub layer Tasks: api_docs.Handlers {
+    fn handle(operation: str, input: api_docs.Input) -> Result<std.json.Value, api_docs.HttpError> {
+        try {
+            if operation == "createTask" {
+                let task = input.decode<CreateTask>()?
+                if task.title.is_empty() { fail api_docs.bad_request("title is required") }
+                api_docs.json.object([("id", std.json.Value.from_i64(42)), ("title", api_docs.json.text(task.title))])
+            } else if operation == "getTask" {
+                let id = input.parameter<i64>(.Path, "id")?
+                api_docs.json.object([("id", std.json.Value.from_i64(id)), ("title", api_docs.json.text("Example task"))])
+            } else { fail api_docs.not_found("operation not found") }
+        }
+    }
+}
+
+pub fn main() fails { api_docs.Error, http.RouteConflict, std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let directory = std.sys.Env.var("API_DOCS_ASSETS") ?? "api-docs/assets"
+        let port = std.num.parse_u64(std.sys.Env.var("API_DOCS_PORT") ?? "8080") ?? 65536
+        if port > 65535 { fail api_docs.Error.Invalid { message: "API_DOCS_PORT must be 0..65535" } }
+        let router = contract_bundled(directory)?
+        let listener = http.listen(port.to_u16())?
+        defer std.sys.Net.close(move listener) ?? ()
+        let bound = std.sys.Net.local_port(listener)?
+        std.sys.Stdio.write_out(std.bytes.of_str("Listening on 127.0.0.1:$bound\n"))?
+        provide { api_docs.App(router), Tasks } {
+            http.serve_on(listener, http.ServeOptions {}) { _now => http.TickAction.Continue }?
+        }
+    }
+}
+
+test "the documented runnable example validates typed bodies and path parameters" {
+    let router = contract()?
+    provide { api_docs.App(router), Tasks } {
+        let created = http.call(.Post, "/tasks", "", r#"{"title":"A task"}"#)
+        assert created.status == 201
+        assert std.json.Value.parse(std.text.from_utf8_slice(created.body.as_bytes())?)?.get("title")?.as_str() == .Some("A task")
+        assert http.call(.Post, "/tasks", "", r#"{"title":""}"#).status == 400
+        assert http.call(.Post, "/tasks", "", r#"{"title":1}"#).status == 400
+        assert http.call(.Get, "/tasks/42").status == 200
+        assert http.call(.Get, "/tasks/nope").status == 400
+        assert http.call(.Get, "/reference").status == 200
+        assert http.call(.Get, "/swagger").status == 200
+    }
+}

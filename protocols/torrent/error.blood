@@ -1,0 +1,19 @@
+namespace torrent
+
+@derive(Eq, Show)
+pub enum Error {
+    Bencode { at: u64 },
+    Missing { field: str },
+    Invalid { field: str },
+    Incomplete,
+    TooLarge,
+    BadPayload { id: u8 },
+    HashMismatch,
+    Cancelled,
+    TimedOut,
+    Unavailable,
+    TrackerFailure { reason: str },
+    HttpStatus { status: u16 },
+    Http { error: http.ClientError },
+    DownloadIncomplete { pieces: u64, total: u64, failures: Vec<str> },
+}

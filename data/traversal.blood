@@ -1,0 +1,88 @@
+namespace data
+
+@derive(Eq)
+pub enum Segment {
+    Key { key: str },
+    Index { index: u64 },
+}
+
+namespace data.traversal
+
+@derive(Copy, Eq)
+pub enum Error { TooDeep }
+
+namespace data.walk
+
+/// Pre-order traversal. Object keys are sorted, callback failures pass through unchanged.
+/// Validates the 128-container depth bound before calling visit.
+pub fn run<S>(value: std.json.Value, path: Vec<data.Segment>, state: S, visit: (Vec<data.Segment>, std.json.Value, S) -> S from { visit } fails E) -> S fails { data.traversal.Error, E } {
+    data.core.check_depth(value)?
+    visit_at(value, path, state, visit)?
+}
+
+priv fn visit_at<S>(value: std.json.Value, path: Vec<data.Segment>, state: S, visit: (Vec<data.Segment>, std.json.Value, S) -> S from { visit } fails E) -> S fails E {
+    let next = visit(path, value, state)?
+    match value {
+        .List { items } => {
+            for at in 0..items.len() {
+                let child = path.clone()
+                child.push(data.Segment.Index { index: at })
+                next = visit_at(items[at], child, next, visit)?
+            }
+        },
+        .Object { .. } => {
+            for key in data.core.keys(value) {
+                let child = path.clone()
+                child.push(data.Segment.Key { key: key.clone() })
+                next = visit_at(value.get(key) ?? std.json.Value.Null, child, next, visit)?
+            }
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } => {},
+    }
+    next
+}
+
+namespace data.transform
+
+/// Post-order transformation. The callback sees transformed children, never revisits its output.
+/// Inputs, callback inputs and replacements must fit the 128-container depth bound.
+pub fn run(value: std.json.Value, path: Vec<data.Segment>, change: (Vec<data.Segment>, std.json.Value) -> std.json.Value from { change } fails E) -> std.json.Value fails { data.traversal.Error, E } {
+    data.core.check_depth(value)?
+    change_at(value, path, change)?
+}
+
+priv fn checked(move value: std.json.Value) -> std.json.Value fails { data.traversal.Error } {
+    try { data.core.check_depth(value)? } catch {
+        data.traversal.Error.TooDeep => {
+            data.core.discard(move value)
+            fail data.traversal.Error.TooDeep
+        },
+    }
+    value
+}
+
+priv fn change_at(value: std.json.Value, path: Vec<data.Segment>, change: (Vec<data.Segment>, std.json.Value) -> std.json.Value from { change } fails E) -> std.json.Value fails { data.traversal.Error, E } {
+    let children = match value {
+        .List { items } => {
+            let out = std.buf.new<std.json.Value>()
+            for at in 0..items.len() {
+                let child = path.clone()
+                child.push(data.Segment.Index { index: at })
+                out.push(change_at(items[at], child, change)?)
+            }
+            std.json.Value.List { items: move out }
+        },
+        .Object { .. } => {
+            let out = std.json.object()
+            for key in data.core.keys(value) {
+                let child = path.clone()
+                child.push(data.Segment.Key { key: key.clone() })
+                out.push(key, change_at(value.get(key) ?? std.json.Value.Null, child, change)?)
+            }
+            out.finish()
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } => value.clone(),
+    }
+    let children = checked(move children)?
+    checked(move change(path, children)?)?
+}

@@ -1,0 +1,241 @@
+namespace irc.tests
+
+priv fn all_caps() -> Set<str> {
+    let out = Set.new<str>()
+    for cap in irc.network.capabilities().keys_view() { let _ = out.insert(cap.clone()) }
+    out
+}
+priv fn capable_network() -> irc.network.State fails { irc.Error } {
+    let state = irc.network.add(irc.network.State { time: "2026-12-25T12:00:00.000Z", started: "2026-12-25T11:00:00.000Z", instance: "test-instance" }, 1, "alice", "alice", "Alice")?
+    state = irc.network.add(state, 2, "bob", "bob", "Bob")?
+    state = irc.network.add(state, 3, "eve", "eve", "Eve")?
+    for id in 1..4 { state = irc.network.configure(state, id, all_caps(), if id == 2 { "bob" } else { "" })? }
+    state
+}
+priv fn received(out: irc.network.Output, id: u64) -> Vec<irc.Message> fails { irc.Error } {
+    let messages: Vec<irc.Message> = []
+    for item in out.deliveries { if item.id == id { messages.push(irc.read(item.line)?) } }
+    messages
+}
+
+test "TOML source settings validate TLS auth and explicit unsupported credential backends" {
+    let config = irc.settings.parse("[server]\nname='irc.test'\nlisten=''\ntls_listen='127.0.0.1:0'\ntls_cert_file='cert.pem'\ntls_key_file='key.pem'\npassword='local-test-token'\nping_interval='2m'\nhistory_limit=20\n")?
+    assert config.server.is_some()
+    if config.server is .Some(server) { assert server.ping_interval_ns == 120000000000 && server.history_limit == 20 }
+    assert (try irc.settings.parse("[server]\ntls_listen='127.0.0.1:0'\n")).is_err()
+    assert (try irc.settings.parse("[server]\nmax_clients=-1\n")).is_err()
+    assert (try irc.settings.parse("[server]\n[[server.account]]\nname='alice'\npassword='not-a-hash'\n")).err() == .Some(irc.Error.UnsupportedBcrypt)
+    assert (try irc.settings.parse("[client]\nserver='127.0.0.1:6697'\ntls=false\nsasl_user='alice'\nsasl_pass='secret'\n")).is_err()
+    let bouncer = irc.settings.parse("[bouncer]\nlisten='127.0.0.1:0'\n[[bouncer.user]]\nname='alice'\npassword='alice-test-token'\n[[bouncer.network]]\nname='local'\nserver='127.0.0.1:6697'\ntls=true\n[bouncer.history]\nbackend='file'\ndsn='history.json'\nlimit=10\n")?
+    if bouncer.bouncer is .Some(settings) { assert settings.history_limit == 10 && settings.history_file == "history.json" && settings.networks.len() == 1 }
+    assert irc.settings.endpoint("[::1]:6697")?.host == "::1"
+    assert irc.settings.endpoint(":6667")?.host == "0.0.0.0"
+    assert (try irc.settings.parse("[bouncer]\n[[bouncer.user]]\nname='alice'\npassword='$$2b$$10$$not-a-token'\n")).err() == .Some(irc.Error.UnsupportedBcrypt)
+}
+
+test "server CAP negotiation is atomic supports continuation and dynamic notifications" {
+    let state = irc.server.start("irc.test")?
+    state = irc.server.advertise(state, irc.network.capabilities())?.state
+    for i in 0..20 { state.advertised.insert("example.test/feature-${i}", "") }
+    let listed = irc.server.receive(state, "CAP LS 302")?
+    assert listed.send.len() >= 2 && listed.state.capabilities.contains("cap-notify")
+    state = irc.server.receive(listed.state, "CAP REQ :message-tags unknown")?.state
+    assert !state.capabilities.contains("message-tags")
+    state = irc.server.receive(state, "CAP REQ :message-tags server-time")?.state
+    assert state.capabilities.contains("message-tags") && state.capabilities.contains("server-time")
+    state = irc.server.receive(state, "CAP REQ :-cap-notify")?.state
+    assert state.capabilities.contains("cap-notify")
+    let changed = state.advertised.clone()
+    let _ = changed.remove("message-tags")
+    changed.insert("example.test/feature", "v1")
+    let update = irc.server.advertise(state, changed)?
+    assert update.send.len() == 2 && update.send[0].contains(" NEW ") && update.send[1].contains(" DEL ")
+    assert !update.state.capabilities.contains("message-tags")
+}
+
+test "server SASL PLAIN delegates verification only on secure sessions and forgets payload buffers" {
+    let state = irc.server.State { server: "irc.test", nick: "alice", user: "user", secure: true, cap_pending: true }
+    state.advertised.insert("sasl", "PLAIN")
+    state = irc.server.receive(state, "CAP REQ sasl")?.state
+    assert irc.server.receive(state, "AUTHENTICATE PLAIN")?.send[0] == "AUTHENTICATE +"
+    state = irc.server.receive(state, "AUTHENTICATE PLAIN")?.state
+    let param = irc.sasl.params(irc.sasl.plain("", "alice", "private-password")?)[0]
+    let pending = irc.server.receive(state, "AUTHENTICATE ${param}")?
+    assert pending.auth == .VerifyPlain { authzid: "", user: "alice", password: "private-password" }
+    assert pending.state.sasl_buffer.is_empty() && pending.state.account.is_empty()
+    let accepted = irc.server.authorise_sasl(pending.state, .Some("alice"))?
+    assert accepted.send[0].contains(" 903 ") && accepted.state.account == "alice" && accepted.state.phase == .Registering
+    assert irc.server.receive(accepted.state, "CAP END")?.state.phase == .Ready
+    assert irc.server.authorise_sasl(pending.state, .None)?.send[0].contains(" 904 ")
+    let insecure = state.clone(); insecure.secure = false
+    assert irc.server.receive(insecure, "AUTHENTICATE ${param}")?.auth == .NoAuth
+}
+
+test "IRCv3 rendering rejects spoofed control tags and honours recipient capabilities" {
+    let state = capable_network()?
+    state = irc.network.account(state, 1, "alice")?.state
+    state = irc.network.receive(state, 1, "JOIN #room")?.state
+    state = irc.network.receive(state, 2, "JOIN #room")?.state
+    let joined = irc.network.receive(state, 3, "JOIN #room")?
+    let alice = received(joined, 1)?
+    assert alice[0].command == "JOIN" && alice[0].params.len() == 3 && alice[0].param(2) == "Eve"
+    let out = irc.network.receive(joined.state, 1, "@time=spoof;msgid=fake;account=mallory;+client=value PRIVMSG #room hello")?
+    let msg = received(out, 2)?[0]
+    assert msg.tags.get("time")? == "2026-12-25T12:00:00.000Z"
+    assert msg.tags.get("account")? == "alice" && msg.tags.get("msgid")? == "blood-1"
+    assert msg.tags.get("+client")? == "value"
+    assert received(out, 1)?.len() == 1
+    let plain = irc.network.configure(out.state, 3, Set.new<str>(), "")?
+    let next = irc.network.receive(plain, 1, "@+client=value PRIVMSG #room again")?
+    assert received(next, 3)?[0].tags.len() == 0
+    let tagged = irc.network.receive(next.state, 1, "@+typing=active TAGMSG #room")?
+    assert received(tagged, 3)?.is_empty() && received(tagged, 2)?[0].command == "TAGMSG"
+}
+
+test "CHATHISTORY dispatch enforces membership private ownership batch labels and TARGETS" {
+    let state = capable_network()?
+    state = irc.network.receive(state, 1, "JOIN #room")?.state
+    state = irc.network.receive(state, 2, "JOIN #room")?.state
+    for i in 0..3 {
+        state.time = "2026-12-25T12:00:0${i}.000Z"
+        state = irc.network.receive(state, 1, "PRIVMSG #room message${i}")?.state
+    }
+    let replay = received(irc.network.receive(state, 2, "@label=request CHATHISTORY LATEST #room * 2")?, 2)?
+    assert replay.len() == 4 && replay[0].command == "BATCH" && replay[0].param(1) == "chathistory"
+    assert replay[0].tags.get("label")? == "request" && !replay[0].tags.contains("draft/chathistory-end")
+    assert replay[1].trailing() == "message1" && replay[2].trailing() == "message2"
+    assert replay[1].tags.get("batch")? == replay[0].param(0)[1..replay[0].param(0).len()]
+    let denied = received(irc.network.receive(state, 3, "CHATHISTORY LATEST #room * 50")?, 3)?
+    assert denied[0].command == "FAIL" && denied[0].param(1) == "INVALID_TARGET"
+    let targets = received(irc.network.receive(state, 2, "CHATHISTORY TARGETS timestamp=2026-12-25T11:00:00.000Z timestamp=2026-12-25T13:00:00.000Z 50")?, 2)?
+    assert targets.len() == 3 && targets[1].command == "CHATHISTORY" && targets[1].param(1) == "#room"
+    state = irc.network.receive(state, 1, "PRIVMSG bob :private message")?.state
+    assert received(irc.network.receive(state, 2, "CHATHISTORY LATEST alice * 50")?, 2)?[1].trailing() == "private message"
+    assert received(irc.network.receive(state, 3, "CHATHISTORY LATEST alice * 50")?, 3)?.len() == 2
+    let labeled = received(irc.network.receive(state, 2, "@label=who WHOIS alice")?, 2)?
+    assert labeled[0].command == "BATCH" && labeled[0].param(1) == "labeled-response" && labeled[0].tags.get("label")? == "who"
+}
+
+test "MONITOR extended events and administrative queries are real state transitions" {
+    let state = capable_network()?
+    assert received(irc.network.receive(state, 2, "MONITOR + alice")?, 2)?[0].command == "730"
+    state = irc.network.receive(state, 2, "MONITOR + alice")?.state
+    assert received(irc.network.receive(state, 1, "AWAY :out for lunch")?, 2)?[0].command == "AWAY"
+    assert received(irc.network.receive(state, 1, "SETNAME :New Real Name")?, 2)?[0].command == "SETNAME"
+    assert received(irc.network.account(state, 1, "alice")?, 2)?[0].command == "ACCOUNT"
+    assert received(irc.network.change_host(state, 1, "newuser", "newhost.test")?, 2)?[0].command == "CHGHOST"
+    assert received(irc.network.receive(state, 1, "QUIT gone")?, 2)?[0].command == "731"
+    assert received(irc.network.receive(state, 1, "ISON alice missing")?, 1)?[0].trailing() == "alice"
+    assert received(irc.network.receive(state, 1, "USERHOST bob")?, 1)?[0].trailing() == "bob=+bob@localhost"
+    assert received(irc.network.receive(state, 1, "STATS u")?, 1)?[0].trailing().contains("1:0:0")
+    assert received(irc.network.receive(state, 1, "MOTD")?, 1)?[0].command == "375"
+    assert received(irc.network.welcome(state, 1)?, 1)?[4].command == "005"
+}
+
+test "restricted and private durable histories remain with their authenticated owner after restart" {
+    let state = capable_network()?
+    let names = irc.words("#secret #private #invite #registered #secure #key #limit #ban")
+    let modes = irc.words("s p i r z k l b")
+    for i in 0..names.len() {
+        state = irc.network.receive(state, 1, "JOIN ${names[i]}")?.state
+        state = irc.network.receive(state, 2, "JOIN ${names[i]}")?.state
+        state = irc.network.receive(state, 2, "PRIVMSG ${names[i]} :owned secret")?.state
+        let argument = if modes[i] == "k" { " private-key" } else if modes[i] == "l" { " 2" } else if modes[i] == "b" { " *!*@blocked.test" } else { "" }
+        state = irc.network.receive(state, 1, "MODE ${names[i]} +${modes[i]}${argument}")?.state
+    }
+    state = irc.network.receive(state, 1, "JOIN #public")?.state
+    state = irc.network.receive(state, 1, "PRIVMSG #public :public message")?.state
+    state = irc.network.receive(state, 1, "PRIVMSG bob :account private")?.state
+    state = irc.network.receive(state, 1, "PRIVMSG eve :anonymous private")?.state
+    let snapshot = irc.network.snapshot(state)
+    snapshot.validate()?
+    assert snapshot.entries(state.server, "#public")?.len() == 1
+    assert snapshot.entries("${state.server}/account/bob", "alice")?[0].msg.trailing() == "account private"
+    for record in snapshot.records {
+        assert record.target == "#public" || record.network == "${state.server}/account/bob"
+        assert !record.line.contains("anonymous private")
+    }
+    let restarted = irc.network.State { server: state.server.clone(), history: snapshot, instance: "new-instance" }
+    restarted = irc.network.add(restarted, 20, "bob", "bob", "Bob")?
+    restarted = irc.network.add(restarted, 21, "eve", "eve", "Eve")?
+    restarted = irc.network.add(restarted, 22, "guest", "guest", "Guest")?
+    for id in 20..23 { restarted = irc.network.configure(restarted, id, all_caps(), if id == 20 { "bob" } else if id == 21 { "eve" } else { "" })? }
+    for name in names {
+        for id in 20..23 { restarted = irc.network.receive(restarted, id, "JOIN ${name}")?.state }
+        let owned = received(irc.network.receive(restarted, 20, "CHATHISTORY LATEST ${name} * 50")?, 20)?
+        assert owned.len() == 3 && owned[1].trailing() == "owned secret" && owned[1].tags.get("account")? == "bob"
+        for id in 21..23 { assert received(irc.network.receive(restarted, id, "CHATHISTORY LATEST ${name} * 50")?, id)?.len() == 2 }
+    }
+    assert received(irc.network.receive(restarted, 20, "CHATHISTORY LATEST alice * 50")?, 20)?.len() == 3
+    assert received(irc.network.receive(restarted, 21, "CHATHISTORY LATEST alice * 50")?, 21)?.len() == 2
+}
+
+test "history tolerates clock rollback and keeps equal-time message order" {
+    let data = irc.history.Store { limit: 3 }
+    let _ = data.append("network", "#room", "2026-12-25T12:00:02.000Z", irc.read("PRIVMSG #room later")?)?
+    let _ = data.append("network", "#room", "2026-12-25T12:00:01.000Z", irc.read("PRIVMSG #room first")?)?
+    let _ = data.append("network", "#room", "2026-12-25T12:00:01.000Z", irc.read("PRIVMSG #room second")?)?
+    data.validate()?
+    let ordered = data.query("network", "#room", "LATEST", ["*"], 50)?
+    assert ordered.entries[0].msg.trailing() == "first" && ordered.entries[1].msg.trailing() == "second" && ordered.entries[2].msg.trailing() == "later"
+}
+
+test "administrative channel and user details have real timestamps and respect private visibility" {
+    let state = capable_network()?
+    state = irc.network.receive(state, 1, "JOIN #secret")?.state
+    state = irc.network.receive(state, 1, "MODE #secret +s")?.state
+    state = irc.network.receive(state, 1, "TOPIC #secret :private topic")?.state
+    let topic = received(irc.network.receive(state, 1, "TOPIC #secret")?, 1)?
+    assert topic[1].command == "333" && topic[1].param(2) == "alice!alice@localhost"
+    let creation = received(irc.network.receive(state, 1, "MODE #secret")?, 1)?
+    assert creation[1].command == "329" && creation[1].param(2) == "${irc.history.timestamp(state.time)?.ns / 1000000000}"
+    state.time = "2026-12-25T12:01:00.000Z"
+    let outsider = received(irc.network.receive(state, 2, "WHOIS alice")?, 2)?
+    let idle = false
+    for msg in outsider { assert msg.command != "319"; if msg.command == "317" { idle = msg.param(2) == "60" } }
+    assert idle
+    let own = received(irc.network.receive(state, 1, "WHOIS alice")?, 1)?
+    let visible = false
+    for msg in own { if msg.command == "319" { visible = msg.trailing() == "@#secret" } }
+    assert visible
+}
+
+test "durable history uses exclusive ownership atomic synced snapshots and fail-closed recovery" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("irc-history")?
+        defer temp.close()?
+        let path = temp.join("history.json")?
+        {
+        let database = irc.history.Database.open(path, 2)?
+        defer database.close()
+        let second: Option<irc.history.Database> = try irc.history.Database.open(path, 2)
+        assert second.is_none()
+        if move second is .Some(other) { other.close() }
+        let data = database.data.clone()
+        for i in 0..3 { let _ = data.append("network", "#Room", "2026-12-25T12:00:0${i}.000Z", irc.read(":alice!u@h PRIVMSG #Room message${i}")?)? }
+        database.save(data)?
+        assert (std.sys.Fs.stat(path)?.mode & 63) == 0
+        }
+        {
+        let reopened = irc.history.Database.open(path, 2)?
+        defer reopened.close()
+        assert reopened.data.records.len() == 2 && reopened.data.next_id == 4
+        assert reopened.data.entries("network", "#ROOM")?[0].msg.trailing() == "message1"
+        }
+        {
+        let smaller = irc.history.Database.open(path, 1)?
+        defer smaller.close()
+        assert smaller.data.records.len() == 1 && smaller.data.entries("network", "#room")?[0].msg.trailing() == "message2"
+        }
+        {
+        let larger = irc.history.Database.open(path, 10)?
+        defer larger.close()
+        assert larger.data.records.len() == 1 && larger.data.limit == 10
+        }
+        std.sys.Fs.write(path, std.bytes.of_str("{truncated"))?
+        let corrupt: Option<irc.history.Database> = try irc.history.Database.open(path, 2)
+        assert corrupt.is_none()
+        if move corrupt is .Some(other) { other.close() }
+        assert std.sys.Fs.read_text(path)? == "{truncated"
+    }
+}

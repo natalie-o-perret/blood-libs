@@ -1,0 +1,68 @@
+namespace functionalish.set;
+
+/// Immutable set. Iteration order is deliberately unspecified.
+pub struct Set<T> { priv items: Map<T, ()> }
+pub fn Set.new<T>() -> Set<T> { Set { items: Map.new() } }
+pub fn Set.from_vec<T: std.Clone + std.Eq + std.Hash>(xs: Vec<T>) -> Set<T> {
+    let out: Map<T, ()> = Map.new()
+    for x in xs { out.insert(x.clone(), ()) }
+    Set { items: move out }
+}
+pub fn Set.len<T>(s: Set<T>) -> u64 { s.items.len() }
+pub fn Set.is_empty<T>(s: Set<T>) -> bool { s.items.len() == 0 }
+pub fn Set.contains<T: std.Eq + std.Hash>(s: Set<T>, x: T) -> bool { s.items.contains(x) }
+pub fn Set.view_of<T>(s: Set<T>) -> [T] { s.items.keys_view() }
+pub fn Set.to_vec<T: std.Clone>(s: Set<T>) -> Vec<T> { s.items.keys() }
+pub fn Set.add<T: std.Clone + std.Eq + std.Hash>(s: Set<T>, xs: Vec<T>) -> Set<T> {
+    let out = s.items.clone()
+    for x in xs { out.insert(x.clone(), ()) }
+    Set { items: move out }
+}
+pub fn Set.remove<T: std.Clone + std.Eq + std.Hash>(s: Set<T>, xs: Vec<T>) -> Set<T> {
+    let out = s.items.clone()
+    for x in xs { let _ = out.remove(x) }
+    Set { items: move out }
+}
+pub fn Set.union<T: std.Clone + std.Eq + std.Hash>(s: Set<T>, other: Set<T>) -> Set<T> { s.add(other.to_vec()) }
+pub fn Set.filter<T: std.Clone + std.Eq + std.Hash>(s: Set<T>, keep: T -> bool) -> Set<T> {
+    let out: Map<T, ()> = Map.new()
+    s.items.for_each { x, _ => if keep(x) { out.insert(x.clone(), ()) } }
+    Set { items: move out }
+}
+pub fn Set.exclude<T: std.Clone + std.Eq + std.Hash>(s: Set<T>, keep: T -> bool) -> Set<T> { s.filter { x => !keep(x) } }
+pub fn Set.intersect<T: std.Clone + std.Eq + std.Hash>(s: Set<T>, other: Set<T>) -> Set<T> { s.filter { x => other.contains(x) } }
+pub fn Set.difference<T: std.Clone + std.Eq + std.Hash>(s: Set<T>, other: Set<T>) -> Set<T> { s.filter { x => !other.contains(x) } }
+pub fn Set.symmetric_difference<T: std.Clone + std.Eq + std.Hash>(s: Set<T>, other: Set<T>) -> Set<T> { s.difference(other).union(other.difference(s)) }
+pub fn Set.is_subset<T: std.Eq + std.Hash>(s: Set<T>, other: Set<T>) -> bool {
+    for x in s.view_of() { if !other.contains(x) { return false } }
+    true
+}
+pub fn Set.is_superset<T: std.Eq + std.Hash>(s: Set<T>, other: Set<T>) -> bool { other.is_subset(s) }
+pub fn Set.for_all<T>(s: Set<T>, keep: T -> bool) -> bool { std.slice.all(s.view_of(), keep) }
+pub fn Set.exists<T>(s: Set<T>, keep: T -> bool) -> bool { std.slice.any(s.view_of(), keep) }
+pub fn Set.count_by<T>(s: Set<T>, keep: T -> bool) -> u64 {
+    let n: u64 = 0
+    for x in s.view_of() { if keep(x) { n += 1 } }
+    n
+}
+pub fn Set.iter<T>(s: Set<T>, f: T -> ()) { std.slice.for_each(s.view_of(), f) }
+pub fn Set.map<T, U: std.Eq + std.Hash>(s: Set<T>, f: |T| -> U from { f }) -> Set<U> {
+    let out: Map<U, ()> = Map.new()
+    for x in s.view_of() { out.insert(f(x), ()) }
+    Set { items: move out }
+}
+pub fn Set.collect<T, U: std.Eq + std.Hash>(s: Set<T>, f: T -> Vec<U>) -> Set<U> {
+    let out: Map<U, ()> = Map.new()
+    for x in s.view_of() { for y in move f(x) { out.insert(move y, ()) } }
+    Set { items: move out }
+}
+pub fn Set.choose<T, U: std.Eq + std.Hash>(s: Set<T>, f: T -> Option<U>) -> Set<U> {
+    let out: Map<U, ()> = Map.new()
+    for x in s.view_of() { if f(x) is .Some(y) { out.insert(move y, ()) } }
+    Set { items: move out }
+}
+pub fn Set.fold<T, S>(s: Set<T>, move initial: S, f: (S, T) -> S) -> S {
+    let acc = move initial
+    for x in s.view_of() { acc = f(acc, x) }
+    acc
+}
