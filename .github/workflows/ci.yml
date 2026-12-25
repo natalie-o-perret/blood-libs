@@ -9,68 +9,119 @@ permissions:
   contents: read
 
 jobs:
-  workspace:
+  blood:
+    name: Blood SDK
     runs-on: ubuntu-24.04
     env:
       BLOOD_VERSION: 0.0.19
       BLOOD_SHA256: 1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8
     steps:
+      - name: Download pinned Blood release
+        run: |
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz" -o "$RUNNER_TEMP/blood-sdk.tar.gz"
+          echo "$BLOOD_SHA256  $RUNNER_TEMP/blood-sdk.tar.gz" | sha256sum --check
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: toolchain-blood
+          path: ${{ runner.temp }}/blood-sdk.tar.gz
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+  zxing:
+    name: ZXing native library
+    runs-on: ubuntu-24.04
+    steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install pinned Blood release
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends clang lld libc6-dev
-          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz" -o "$RUNNER_TEMP/blood.tar.gz"
-          echo "$BLOOD_SHA256  $RUNNER_TEMP/blood.tar.gz" | sha256sum --check
-          mkdir -p "$RUNNER_TEMP/blood"
-          tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/blood"
-          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
       - name: Build pinned barcode dependency
         run: |
-          sudo apt-get install -y --no-install-recommends cmake ninja-build g++ python3 nodejs
-          curl -fsSL "https://api.github.com/repos/zxing-cpp/zxing-cpp/tarball/287c85df6f961c8efbfb5ffd736cd9457b8b890e" -o "$RUNNER_TEMP/zxing.tar.gz"
-          echo "930380ac6654c5fc8c4e159f64c3349bda4c2c6b37b65ae66672f7e1f0f6dd9a  $RUNNER_TEMP/zxing.tar.gz" | sha256sum --check
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends cmake ninja-build g++
+          curl -fsSL "https://api.github.com/repos/zxing-cpp/zxing-cpp/tarball/287c85df6f961c8efbfb5ffd736cd9457b8b890e" -o "$RUNNER_TEMP/zxing-src.tar.gz"
+          echo "930380ac6654c5fc8c4e159f64c3349bda4c2c6b37b65ae66672f7e1f0f6dd9a  $RUNNER_TEMP/zxing-src.tar.gz" | sha256sum --check
           mkdir -p "$RUNNER_TEMP/zxing-src"
-          tar -xzf "$RUNNER_TEMP/zxing.tar.gz" -C "$RUNNER_TEMP/zxing-src" --strip-components=1
-          cmake -S "$RUNNER_TEMP/zxing-src" -B "$RUNNER_TEMP/zxing-build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/zxing" -DCMAKE_INSTALL_LIBDIR=lib -DBUILD_SHARED_LIBS=ON -DZXING_C_API=ON -DZXING_WRITERS=OLD -DZXING_EXAMPLES=OFF -DZXING_UNIT_TESTS=OFF -DZXING_BLACKBOX_TESTS=OFF
+          tar -xzf "$RUNNER_TEMP/zxing-src.tar.gz" -C "$RUNNER_TEMP/zxing-src" --strip-components=1
+          cmake -S "$RUNNER_TEMP/zxing-src" -B "$RUNNER_TEMP/zxing-build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/toolchain/zxing" -DCMAKE_INSTALL_LIBDIR=lib -DBUILD_SHARED_LIBS=ON -DZXING_C_API=ON -DZXING_WRITERS=OLD -DZXING_EXAMPLES=OFF -DZXING_UNIT_TESTS=OFF -DZXING_BLACKBOX_TESTS=OFF
           cmake --build "$RUNNER_TEMP/zxing-build" --parallel 2
           cmake --install "$RUNNER_TEMP/zxing-build"
-          echo "CPATH=$RUNNER_TEMP/zxing/include" >> "$GITHUB_ENV"
-          echo "LIBRARY_PATH=$RUNNER_TEMP/zxing/lib" >> "$GITHUB_ENV"
-          echo "LD_LIBRARY_PATH=$RUNNER_TEMP/zxing/lib" >> "$GITHUB_ENV"
-          cp .github/scripts/native-cc.sh "$RUNNER_TEMP/blood-cc"
-          chmod +x "$RUNNER_TEMP/blood-cc"
-          echo "BLOOD_CC=$RUNNER_TEMP/blood-cc" >> "$GITHUB_ENV"
+          cp "$RUNNER_TEMP/zxing-src/LICENSE" "$RUNNER_TEMP/toolchain/zxing/LICENSE"
+          cp .github/scripts/native-cc.sh "$RUNNER_TEMP/toolchain/blood-cc"
+          chmod +x "$RUNNER_TEMP/toolchain/blood-cc"
+          tar -czf "$RUNNER_TEMP/zxing-native.tar.gz" -C "$RUNNER_TEMP/toolchain" zxing blood-cc
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: toolchain-zxing
+          path: ${{ runner.temp }}/zxing-native.tar.gz
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+  workspace:
+    name: ${{ matrix.name }}
+    needs: [blood, zxing]
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Check
+            command: blood check
+          - name: Default tests
+            command: blood test
+          - name: Optimised native tests
+            command: blood test --release --skip-tag vm_only
+          - name: Lint
+            command: blood lint
+          - name: Compiler boundary regressions
+            command: python3 functionalish/repros/run.py
+          - name: Barcode C boundary sanitizers
+            command: |
+              cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined data/barcode/barcode.c data/barcode/shim_tests.c -lZXing -o "$RUNNER_TEMP/barcode-shim-tests"
+              ASAN_OPTIONS=detect_leaks=1 "$RUNNER_TEMP/barcode-shim-tests"
+          - name: Terminal integration
+            command: python3 tui/tests/terminal.py
+          - name: API documentation integration
+            command: python3 api-docs/tests/http_smoke.py --require-node
+          - name: Torrent loopback integration
+            command: |
+              blood build torrent.cli.main -o "$RUNNER_TEMP/blood-torrent"
+              python3 protocols/torrent/local_integration.py "$RUNNER_TEMP/blood-torrent"
+          - name: SFTP stdio integration
+            command: sh protocols/sftp/e2e.sh
+          - name: FTP and FTPS loopback integration
+            command: |
+              blood build ftpd.main -o "$RUNNER_TEMP/ftpd"
+              python3 protocols/ftp/e2e.py "$RUNNER_TEMP/ftpd"
+              python3 protocols/ftp/append_e2e.py "$RUNNER_TEMP/ftpd"
+          - name: IRC loopback integration
+            command: bash protocols/irc/tests/run.sh
+          - name: Benchmarks
+            command: blood bench --samples 5 --warmup-ms 10 --min-ms 10 --save "$RUNNER_TEMP/benchmarks.json"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: toolchain-*
+          merge-multiple: true
+          path: ${{ runner.temp }}
+      - name: Use shared toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends clang lld libc6-dev python3 nodejs
+          mkdir -p "$RUNNER_TEMP/toolchain/blood"
+          tar -xzf "$RUNNER_TEMP/blood-sdk.tar.gz" -C "$RUNNER_TEMP/toolchain/blood"
+          tar -xzf "$RUNNER_TEMP/zxing-native.tar.gz" -C "$RUNNER_TEMP/toolchain"
+          echo "$RUNNER_TEMP/toolchain/blood" >> "$GITHUB_PATH"
+          {
+            echo "CPATH=$RUNNER_TEMP/toolchain/zxing/include"
+            echo "LIBRARY_PATH=$RUNNER_TEMP/toolchain/zxing/lib"
+            echo "LD_LIBRARY_PATH=$RUNNER_TEMP/toolchain/zxing/lib"
+            echo "BLOOD_CC=$RUNNER_TEMP/toolchain/blood-cc"
+          } >> "$GITHUB_ENV"
       - run: blood pkg fetch
-      - run: blood check
-      - run: blood test
-      - name: Optimised native tests
-        run: blood test --release --skip-tag vm_only
-      - run: blood lint
-      - name: Compiler boundary regressions
-        run: python3 functionalish/repros/run.py
-      - name: Barcode C boundary sanitizers
-        run: |
-          cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined data/barcode/barcode.c data/barcode/shim_tests.c -lZXing -o "$RUNNER_TEMP/barcode-shim-tests"
-          ASAN_OPTIONS=detect_leaks=1 "$RUNNER_TEMP/barcode-shim-tests"
-      - name: Terminal integration
-        run: python3 tui/tests/terminal.py
-      - name: API documentation integration
-        run: python3 api-docs/tests/http_smoke.py --require-node
-      - name: Torrent loopback integration
-        run: |
-          blood build torrent.cli.main -o "$RUNNER_TEMP/blood-torrent"
-          python3 protocols/torrent/local_integration.py "$RUNNER_TEMP/blood-torrent"
-      - name: SFTP stdio integration
-        run: sh protocols/sftp/e2e.sh
-      - name: FTP and FTPS loopback integration
-        run: |
-          blood build ftpd.main -o "$RUNNER_TEMP/ftpd"
-          python3 protocols/ftp/e2e.py "$RUNNER_TEMP/ftpd"
-          python3 protocols/ftp/append_e2e.py "$RUNNER_TEMP/ftpd"
-      - name: IRC loopback integration
-        run: bash protocols/irc/tests/run.sh
-      - name: Benchmarks
-        run: blood bench --samples 5 --warmup-ms 10 --min-ms 10 --save "$RUNNER_TEMP/benchmarks.json"
+      - name: ${{ matrix.name }}
+        run: ${{ matrix.command }}
