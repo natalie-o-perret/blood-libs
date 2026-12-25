@@ -1,0 +1,50 @@
+namespace tui.screen;
+
+pub const ENTER: str = "\u{1b}[?1049h";
+pub const LEAVE: str = "\u{1b}[0m\u{1b}[?25h\u{1b}[?1049l";
+
+@derive(Copy, Eq, std.Show)
+pub struct Size { pub width: u64, pub height: u64 }
+@derive(Copy, Eq, std.Show)
+pub enum Cursor { Hidden, At { x: u64, y: u64 } }
+@derive(Eq, std.Show)
+pub struct Frame { priv size: Size, priv rows: Vec<str>, priv cursor: Cursor }
+@derive(Eq, std.Show)
+pub enum Previous { First, After { frame: Frame } }
+@derive(Copy, Eq, std.Show)
+pub enum Error { InvalidSize, InvalidCursor }
+
+pub fn Frame.size(frame: Frame) -> Size { frame.size }
+pub fn Frame.rows(frame: Frame) -> Vec<str> { frame.rows.clone() }
+pub fn Frame.cursor(frame: Frame) -> Cursor { frame.cursor }
+
+pub fn frame(size: Size, lines: Vec<str>, cursor: Cursor) -> Frame fails { Error } {
+    let styled: Vec<Vec<tui.style.Span>> = []
+    for line in lines { styled.push([tui.style.span(line, tui.style.Config {})]) }
+    styled_frame(size, styled, cursor)?
+}
+
+pub fn styled_frame(size: Size, lines: Vec<Vec<tui.style.Span>>, cursor: Cursor) -> Frame fails { Error } {
+    if size.width == 0 || size.width > 512 || size.height == 0 || size.height > 256 { fail Error.InvalidSize }
+    if cursor is .At { x, y } {
+        if x >= size.width || y >= size.height { fail Error.InvalidCursor }
+    }
+    let rows: Vec<str> = []
+    for i in 0..size.height {
+        rows.push(if i < lines.len() { tui.style.line(lines[i], size.width) } else { "" })
+    }
+    Frame { size, rows, cursor }
+}
+
+/// Use First after startup, resize or external screen damage.
+pub fn render(previous: Previous, next: Frame) -> str {
+    let full = match previous { .First => true, .After { frame } => frame.size != next.size }
+    let out = "\u{1b}[?25l\u{1b}[0m"
+    if full { out.push("\u{1b}[2J") }
+    for i in 0..next.rows.len() {
+        let unchanged = !full && match previous { .First => false, .After { frame } => frame.rows[i] == next.rows[i] }
+        if !unchanged { out.push("\u{1b}[${i + 1};1H\u{1b}[2K${next.rows[i]}") }
+    }
+    if next.cursor is .At { x, y } { out.push("\u{1b}[${y + 1};${x + 1}H\u{1b}[?25h") }
+    out
+}

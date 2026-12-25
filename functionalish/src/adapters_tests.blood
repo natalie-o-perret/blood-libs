@@ -1,0 +1,146 @@
+namespace functionalish.tests;
+
+@derive(Copy)
+struct Below { limit: i64 }
+impl functionalish.seq.Predicate<i64> for Below { fn accepts(mut s: Self, x: i64) -> bool { x < s.limit } }
+@derive(Copy)
+struct PickEven {}
+impl functionalish.seq.Transform<i64, Option<str>> for PickEven {
+    fn apply(mut s: Self, move x: i64) -> Option<str> { if x % 2 == 0 { .Some("$x") } else { .None } }
+}
+@derive(Copy)
+struct Duplicate {}
+impl functionalish.seq.Transform<i64, Vec<i64>> for Duplicate {
+    fn apply(mut s: Self, move x: i64) -> Vec<i64> { if x == 2 { [] } else { [x, x] } }
+}
+
+test "lazy adapters terminate stop early and compose without closures" {
+    let a = functionalish.seq.range_step(1, 4, 1)
+    let b = functionalish.seq.range_step(10, 12, 1)
+    assert functionalish.seq.to_vec(functionalish.seq.append(move a, move b)) == [1i64, 2, 3, 10, 11]
+    let a = functionalish.seq.range_step(1, 5, 1)
+    let b = functionalish.seq.of_vec<str>(["a", "b"])
+    let zipped: Vec<(i64, str)> = [(1, "a"), (2, "b")]
+    assert functionalish.seq.to_vec(functionalish.seq.zip(move a, move b)) == zipped
+    let values: Vec<str> = functionalish.seq.to_vec(functionalish.seq.choose(functionalish.seq.range_step(1, 6, 1), PickEven {}))
+    assert values == ["2", "4"]
+    let values: Vec<i64> = functionalish.seq.to_vec(functionalish.seq.collect(functionalish.seq.range_step(1, 4, 1), Duplicate {}))
+    assert values == [1i64, 1, 3, 3]
+    let first = functionalish.seq.take_while(functionalish.seq.range_step(0, 1000000000, 1), Below { limit: 3 })
+    assert functionalish.seq.to_vec(move first) == [0i64, 1, 2]
+    let rest = functionalish.seq.skip_while(functionalish.seq.range_step(0, 6, 1), Below { limit: 3 })
+    assert functionalish.seq.to_vec(move rest) == [3i64, 4, 5]
+    let stepped = functionalish.seq.step_by(functionalish.seq.range_step(0, 10, 1), 3)
+    assert functionalish.seq.to_vec(move stepped) == [0i64, 3, 6, 9]
+    let skipped = functionalish.seq.skip(functionalish.seq.range_step(0, 4, 1), 2)
+    assert functionalish.seq.to_vec(move skipped) == [2i64, 3]
+    let empty = functionalish.seq.take(functionalish.seq.cycle<i64>([]), 4)
+    assert functionalish.seq.to_vec(move empty).is_empty()
+}
+
+test "signed lazy ranges stop at machine boundaries" {
+    assert functionalish.seq.to_vec(functionalish.seq.range_step(5, 0, -2)) == [5i64, 3, 1]
+    assert functionalish.seq.to_vec(functionalish.seq.range_step(0, 5, -1)).is_empty()
+    assert functionalish.seq.to_vec(functionalish.seq.range_step(std.i64.MAX - 1, std.i64.MAX, 2)) == [std.i64.MAX - 1]
+    assert functionalish.seq.to_vec(functionalish.seq.range_step(std.i64.MIN + 1, std.i64.MIN, -2)) == [std.i64.MIN + 1]
+    assert functionalish.seq.fold(functionalish.seq.range_step(1, 4, 1), 0i64) { sum, x => sum + x } == 6
+    let source = functionalish.seq.range_step(1, 1000000000, 1)
+    assert functionalish.seq.try_pick(mut source) { (n: i64) -> Option<i64> => if n == 3 { Option.Some(n) } else { .None } } == .Some(3i64)
+    assert source.next() == .Some(4)
+}
+
+test "pipe execution order and function object composition" {
+    let order = std.sync.Atomic.new(0u64)
+    let result = functionalish.pipe.pipe3(1i64,
+        { move x => assert order.fetch_add(1, .Relaxed) == 0; x + 1 },
+        { move x => assert order.fetch_add(1, .Relaxed) == 1; x * 3 },
+        { move x => assert order.fetch_add(1, .Relaxed) == 2; "$x" })
+    assert result == "6" && order.load(.Relaxed) == 3
+    assert functionalish.pipe.pipe2(1i64, { move x => x + 1 }, { move x => x + 1 }) == 3
+    assert functionalish.pipe.pipe4(0i64, { move x => x + 1 }, { move x => x + 1 }, { move x => x + 1 }, { move x => x + 1 }) == 4
+    assert functionalish.pipe.pipe5(0i64, { move x => x + 1 }, { move x => x + 1 }, { move x => x + 1 }, { move x => x + 1 }, { move x => x + 1 }) == 5
+    assert functionalish.pipe.pipe6(0i64, { move x => x + 1 }, { move x => x + 1 }, { move x => x + 1 }, { move x => x + 1 }, { move x => x + 1 }, { move x => x + 1 }) == 6
+    assert functionalish.pipe.pipe7(0i64, { move x => x + 1 }, { move x => x + 1 }, { move x => x + 1 }, { move x => x + 1 }, { move x => x + 1 }, { move x => x + 1 }, { move x => x + 1 }) == 7
+    assert functionalish.pipe.pipe8(0i64, { move x => x + 1 }, { move x => x + 1 }, { move x => x + 1 }, { move x => x + 1 }, { move x => x + 1 }, { move x => x + 1 }, { move x => x + 1 }, { move x => x + 1 }) == 8
+    let seen: Vec<str> = []
+    assert functionalish.pipe.tap("value") { s => seen.push(s.clone()) } == "value"
+    assert seen == ["value"]
+    let composed: functionalish.pipe.Composed<Double, Double, i64> = functionalish.pipe.compose2(Double {}, Double {})
+    let values: Vec<i64> = functionalish.seq.to_vec(functionalish.seq.map(functionalish.seq.range_step(1, 4, 1), move composed))
+    assert values == [4i64, 8, 12]
+}
+
+test "native option result tuples and numeric recipes" {
+    let option: Option<str> = .Some("abc")
+    assert Option.map(move option) { move s => s.len() } == .Some(3)
+    let option: Option<i64> = .Some(4)
+    assert Option.and_then(move option) { move n => Option.Some(n * 2) } == .Some(8)
+    let missing: Option<i64> = .None
+    let called = false
+    assert Option.unwrap_or_else(move missing) { => called = true; 7i64 } == 7
+    assert called
+    assert functionalish.option.zip(Option.Some(1i64), Option.Some("a")) == .Some((1i64, "a"))
+    let optional: Option<i64> = .None
+    assert functionalish.option.to_vec(move optional).is_empty()
+    let value: Result<i64, str> = .Ok(3)
+    assert Result.map(move value) { move n => n * 2 } == .Ok(6)
+    let value: Result<i64, str> = .Err("bad")
+    assert Result.map_err(move value) { move e => "error:$e" } == .Err("error:bad")
+    let value: Result<i64, str> = .Err("stop")
+    let called = false
+    let bound = Result.and_then(move value) { move n => called = true; Result<i64, str>.Ok(n + 1) }
+    assert bound == .Err("stop") && !called
+    let pair = ("a", 2i64)
+    let swapped = (pair.1, pair.0.clone())
+    assert swapped == (2i64, "a")
+    let triple = (pair.0, pair.1, true)
+    assert (triple.0, triple.2) == ("a", true)
+    let xs: Vec<i64> = [1, 2, 3]
+    assert xs.fold(0i64) { sum, n => sum + n } == 6
+    assert std.num.clamp(9i64, 0i64, 5i64) == 5
+    assert std.slice.any(xs) { n => n > 2 }
+    assert std.slice.all(xs) { n => n > 0 }
+    assert xs.get_cloned(99).is_none()
+}
+
+test "result sequencing is fail fast unlike validation" {
+    let inputs: Vec<Result<i64, str>> = [.Ok(1), .Err("first"), .Err("second")]
+    assert functionalish.result.sequence(move inputs) == .Err("first")
+    let xs: Vec<i64> = [1, 2, 3]
+    let calls: u64 = 0
+    let result = functionalish.result.traverse(xs) { n => calls += 1; if n == 2 { Result<i64, str>.Err("bad") } else { .Ok(n) } }
+    assert result == .Err("bad") && calls == 2
+    let a: Result<i64, str> = .Err("a")
+    let b: Result<str, str> = .Err("b")
+    assert functionalish.result.zip(move a, move b) == .Err("a")
+    let a: Result<i64, str> = .Ok(1)
+    let b: Result<str, str> = .Ok("b")
+    assert functionalish.result.zip(move a, move b) == .Ok((1i64, "b"))
+}
+
+test "validation map2 map4 map5 sequence conversions and native bind" {
+    let a: Result<i64, Vec<str>> = .Ok(1)
+    let b: Result<i64, Vec<str>> = .Ok(2)
+    assert functionalish.validation.map2(move a, move b) { move x, move y => x + y } == .Ok(3)
+    let a: Result<i64, Vec<str>> = .Err(["a"])
+    let b: Result<i64, Vec<str>> = .Ok(2)
+    let c: Result<i64, Vec<str>> = .Err(["c"])
+    let d: Result<i64, Vec<str>> = .Err(["d"])
+    assert functionalish.validation.map4(move a, move b, move c, move d) { move a, move b, move c, move d => a + b + c + d } == .Err(["a", "c", "d"])
+    let a: Result<i64, Vec<str>> = .Ok(1)
+    let b: Result<i64, Vec<str>> = .Ok(2)
+    let c: Result<i64, Vec<str>> = .Ok(3)
+    let d: Result<i64, Vec<str>> = .Ok(4)
+    let e: Result<i64, Vec<str>> = .Ok(5)
+    assert functionalish.validation.map5(move a, move b, move c, move d, move e) { move a, move b, move c, move d, move e => a + b + c + d + e } == .Ok(15)
+    let inputs: Vec<Result<i64, Vec<str>>> = [.Err(["a"]), .Ok(2), .Err(["c", "d"])]
+    assert functionalish.validation.sequence(move inputs) == .Err(["a", "c", "d"])
+    let malformed: Vec<Result<i64, Vec<str>>> = [.Err([])]
+    assert functionalish.validation.sequence(move malformed) == .Err([])
+    let failed: Result<i64, Vec<str>> = functionalish.validation.failure(["bad"])
+    assert functionalish.validation.map_error(move failed) { e => e.len() } == .Err([3u64])
+    let value: Result<i64, str> = .Err("bad")
+    assert functionalish.validation.from_result(move value) == .Err(["bad"])
+    let value: Option<i64> = .None
+    assert functionalish.validation.from_option(move value, "missing") == .Err(["missing"])
+}

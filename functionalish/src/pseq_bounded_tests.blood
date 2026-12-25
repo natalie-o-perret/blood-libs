@@ -1,0 +1,149 @@
+namespace functionalish.tests;
+
+@derive(Copy)
+struct ParallelDouble {}
+impl functionalish.pseq.Transform<i64, i64> for ParallelDouble { fn transform(s: Self, x: i64) -> i64 { x * 2 } }
+@derive(Copy)
+struct ParallelParity {}
+impl functionalish.pseq.Transform<i64, i64> for ParallelParity { fn transform(s: Self, x: i64) -> i64 { x % 2 } }
+@derive(Copy)
+struct ParallelChoose {}
+impl functionalish.pseq.Transform<i64, Option<str>> for ParallelChoose { fn transform(s: Self, x: i64) -> Option<str> { if x % 2 == 0 { .Some("$x") } else { .None } } }
+@derive(Copy)
+struct ParallelDuplicate {}
+impl functionalish.pseq.Transform<i64, Vec<i64>> for ParallelDuplicate { fn transform(s: Self, x: i64) -> Vec<i64> { [x, x] } }
+struct Visitor { total: std.sync.Atomic<i64> }
+impl functionalish.pseq.Visitor<i64> for Visitor { fn visit_item(s: Self, x: i64) { let _ = s.total.fetch_add(x, .Relaxed) } }
+
+fn enter_job(active: std.sync.Atomic<u64>, peak: std.sync.Atomic<u64>) {
+    let n = active.fetch_add(1, .AcqRel) + 1
+    let previous = peak.load(.Acquire)
+    while n > previous {
+        let (actual, won) = peak.compare_exchange(previous, n, .AcqRel, .Acquire)
+        if won { break }
+        previous = actual
+    }
+}
+fn bound_job(i: u64, active: std.sync.Atomic<u64>, peak: std.sync.Atomic<u64>, started: std.sync.Atomic<u64>) -> u64 needs { std.tasks.Tasks } {
+    enter_job(active, peak)
+    defer { let _ = active.fetch_sub(1, .AcqRel) }
+    let _ = started.fetch_add(1, .AcqRel)
+    while started.load(.Acquire) < 2 { let _ = try { std.tasks.sleep(std.time.nanos(10000))? } }
+    i
+}
+struct Tracked { active: std.sync.Atomic<u64>, peak: std.sync.Atomic<u64>, calls: std.sync.Atomic<u64> }
+fn record_job(s: Tracked, x: i64) -> i64 {
+    enter_job(s.active, s.peak)
+    let _ = s.calls.fetch_add(1, .Relaxed)
+    for i in 0..10000 { let _ = std.u64.black_box(i) }
+    let _ = s.active.fetch_sub(1, .AcqRel)
+    x * 2
+}
+impl functionalish.pseq.Transform<i64, i64> for Tracked { fn transform(s: Self, x: i64) -> i64 { record_job(s, x) } }
+impl functionalish.pseq.TryTransform<i64, i64, str> for Tracked {
+    fn transform(s: Self, x: i64) -> Result<i64, str> { let value = record_job(s, x); if x == 2 { .Err("bad:2") } else { .Ok(value) } }
+}
+
+test "explicit worker count bounds actual overlapping jobs and preserves index order" {
+    provide { std.tasks.PoolTasks } {
+        let options = functionalish.pseq.with_workers(2)
+        let active = std.sync.Atomic.new(0u64)
+        let peak = std.sync.Atomic.new(0u64)
+        let started = std.sync.Atomic.new(0u64)
+        let values = functionalish.pseq.for_n(8, options) { i => bound_job(i, active, peak, started) }
+        assert values == [0u64, 1, 2, 3, 4, 5, 6, 7]
+        assert peak.load(.Acquire) == 2 && active.load(.Acquire) == 0
+        assert started.load(.Acquire) == 8
+        assert functionalish.pseq.with_workers(-5).workers == 0
+        assert functionalish.pseq.with_workers(0).workers == 0
+        let empty: Vec<u64> = functionalish.pseq.for_n(0, functionalish.pseq.Options {}) { i => i }
+        assert empty.is_empty()
+    }
+}
+
+test "bounded item maps visit all jobs with one or two workers and fail fast explicitly" {
+    provide { std.tasks.PoolTasks } {
+        let items: Vec<i64> = [0, 1, 2, 3, 4, 5]
+        let tracked = Tracked { active: std.sync.Atomic.new(0u64), peak: std.sync.Atomic.new(0u64), calls: std.sync.Atomic.new(0u64) }
+        let mapped: Vec<i64> = functionalish.pseq.map_with_workers(items, functionalish.pseq.with_workers(1), tracked)
+        assert mapped == [0i64, 2, 4, 6, 8, 10]
+        assert tracked.peak.load(.Acquire) == 1 && tracked.calls.load(.Acquire) == 6
+        tracked.peak.store(0, .Release)
+        tracked.calls.store(0, .Release)
+        let mapped: Vec<i64> = functionalish.pseq.map_with_workers(items, functionalish.pseq.with_workers(2), tracked)
+        assert mapped == [0i64, 2, 4, 6, 8, 10]
+        assert tracked.peak.load(.Acquire) >= 1 && tracked.peak.load(.Acquire) <= 2
+        assert tracked.calls.load(.Acquire) == 6 && tracked.active.load(.Acquire) == 0
+        tracked.calls.store(0, .Release)
+        let failed: Result<Vec<i64>, str> = functionalish.pseq.try_map_with_workers(items, functionalish.pseq.with_workers(1), tracked)
+        assert failed == .Err("bad:2")
+        assert tracked.calls.load(.Acquire) == 3 && tracked.active.load(.Acquire) == 0
+    }
+}
+
+test "bounded fallible index jobs cancel and join siblings before returning" {
+    provide { std.tasks.PoolTasks } {
+        let started = std.sync.Atomic.new(false)
+        let joined = std.sync.Atomic.new(false)
+        let result = functionalish.pseq.try_for_n(2, functionalish.pseq.with_workers(2)) { i => cancelled_sibling(i, started, joined) }
+        assert result == .Err("bad") && joined.load(.Acquire)
+    }
+}
+
+test "bounded collection operations and stored pipeline options preserve semantics" {
+    provide { std.tasks.PoolTasks } {
+        let options = functionalish.pseq.with_workers(2)
+        let items: Vec<i64> = [0, 1, 2, 3, 4]
+        assert functionalish.pseq.filter_with_workers(items, options, Positive {}) == [1i64, 2, 3, 4]
+        let chosen: Vec<str> = functionalish.pseq.choose_with_workers(items, options, ParallelChoose {})
+        assert chosen == ["0", "2", "4"]
+        let collected: Vec<i64> = functionalish.pseq.collect_with_workers(items, options, ParallelDuplicate {})
+        assert collected == [0i64, 0, 1, 1, 2, 2, 3, 3, 4, 4]
+        let (yes, no) = functionalish.pseq.partition_with_workers(items, options, Positive {})
+        assert yes == [1i64, 2, 3, 4] && no == [0i64]
+        let groups: Map<i64, Vec<i64>> = functionalish.pseq.group_by_with_workers(items, options, ParallelParity {})
+        assert groups.get(0i64)? == [0i64, 2, 4]
+        let counts: Map<i64, u64> = functionalish.pseq.count_by_key_with_workers(items, options, ParallelParity {})
+        assert counts.get(1i64)? == 2
+        assert functionalish.pseq.reduce_with_workers(items, options, Add {}) == .Some(10i64)
+        assert functionalish.pseq.exists_with_workers(items, options, Positive {})
+        assert !functionalish.pseq.for_all_with_workers(items, options, Positive {})
+        let visitor = Visitor { total: std.sync.Atomic.new(0i64) }
+        functionalish.pseq.for_each_with_workers(items, options, visitor)
+        assert visitor.total.load(.Relaxed) == 10
+        let pipeline = functionalish.pseq.of<i64, Probe>(Probe { end: 5 }, options)
+        assert pipeline.source.pulls == 0
+        let filtered = pipeline.filter(Positive {})
+        assert filtered.options.workers == 2
+        let mapped: functionalish.pseq.PSeq<functionalish.seq.Values<i64>, i64> = filtered.map(ParallelDouble {})
+        assert mapped.options.workers == 2
+        let output: Vec<i64> = mapped.to_vec()
+        assert output == [2i64, 4, 6, 8]
+        let pipeline = functionalish.pseq.of_slice(items.clone(), options).with_options(functionalish.pseq.with_workers(1))
+        let output: Vec<str> = pipeline.choose(ParallelChoose {}).to_vec()
+        assert output == ["0", "2", "4"]
+        let pipeline = functionalish.pseq.of_slice(items.clone(), options)
+        let output: Vec<i64> = pipeline.collect(ParallelDuplicate {}).to_vec()
+        assert output == collected
+        let pipeline = functionalish.pseq.of_slice(items.clone(), options)
+        let groups: Map<i64, Vec<i64>> = pipeline.group_by(ParallelParity {})
+        assert groups.get(1i64)? == [1i64, 3]
+        let pipeline = functionalish.pseq.of_slice(items.clone(), options)
+        let counts: Map<i64, u64> = pipeline.count_by_key(ParallelParity {})
+        assert counts.get(0i64)? == 3
+        let pipeline = functionalish.pseq.of_slice(items.clone(), options)
+        assert pipeline.reduce(Add {}) == .Some(10i64)
+        let pipeline = functionalish.pseq.of_slice(items.clone(), options)
+        let (yes, no) = pipeline.partition(Positive {})
+        assert yes.len() == 4 && no == [0i64]
+        let pipeline = functionalish.pseq.of_slice(items.clone(), options)
+        assert pipeline.exists(Positive {})
+        let pipeline = functionalish.pseq.of_slice(items.clone(), options)
+        assert !pipeline.for_all(Positive {})
+        let pipeline = functionalish.pseq.of_slice(items.clone(), options)
+        pipeline.for_each(visitor)
+        assert visitor.total.load(.Relaxed) == 20
+        let pipeline = functionalish.pseq.of_slice(move items, options)
+        assert functionalish.seq.to_vec(pipeline.seq()) == [0i64, 1, 2, 3, 4]
+    }
+}

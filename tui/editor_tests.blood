@@ -1,0 +1,64 @@
+namespace tui.editor;
+
+test "editor source scalar insertion deletion and filtering" {
+    assert update(empty(), .Text("aé🙂")) == State { text: "aé🙂", cursor: 3 }
+    assert update(State { text: "aé🙂", cursor: 2 }, .Backspace) == State { text: "a🙂", cursor: 1 }
+    assert update(State { text: "aé🙂", cursor: 1 }, .Delete) == State { text: "a🙂", cursor: 1 }
+    assert update(empty(), .Backspace) == empty()
+    assert update(empty(), .Left) == empty()
+    assert update(empty(), .Text("a\n\u{1b}\u{9b}b")) == State { text: "ab", cursor: 2 }
+    assert update(State { text: "a", cursor: 0xffffffffffffffff }, .Right) == State { text: "a", cursor: 1 }
+    assert update(State { text: "abc", cursor: 1 }, .Text("é")) == State { text: "aébc", cursor: 2 }
+    assert update(State { text: "abc", cursor: 1 }, .Home).cursor == 0
+    assert update(State { text: "abc", cursor: 1 }, .End).cursor == 3
+    assert update(State { text: "abc", cursor: 99 }, .Unknown).cursor == 3
+    assert update(State { text: "abc", cursor: 3 }, .Delete) == State { text: "abc", cursor: 3 }
+    assert update(State { text: "e\u{301}", cursor: 2 }, .Backspace) == State { text: "e", cursor: 1 }
+    let controls = ""
+    for c in 0u32..=159 { std.text.push_scalar(mut controls, c) }
+    assert update(empty(), .Text(controls)).text == " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+}
+
+test "editor insertion limit counts Unicode scalars" {
+    assert update(empty(), .Text(std.text.repeat("a", 5000))).text.len() == 4096
+    let almost = State { text: std.text.repeat("🙂", 4095), cursor: 1 }
+    let full = update(almost, .Text("\n\u{9b}é🙂"))
+    assert std.text.char_count(full.text) == 4096
+    assert full.cursor == 2
+    assert full.text[0..6] == "🙂é"
+    assert update(full, .Text("x")) == full
+    let oversized = State { text: std.text.repeat("x", 4097), cursor: 4097 }
+    assert update(oversized, .Text("y")) == oversized
+}
+
+test "editor source scrolling clicks and zero width" {
+    assert view(State { text: "abcdef", cursor: 6 }, 4) == View { text: "def", cursor: 3 }
+    assert view(State { text: "abcdef", cursor: 0 }, 0) == View { text: "", cursor: 0 }
+    assert click(State { text: "abcdef", cursor: 6 }, 4, 0).cursor == 3
+    assert click(State { text: "aé🙂", cursor: 3 }, 10, 1).cursor == 1
+    assert click(State { text: "a", cursor: 1 }, 0, 0xffffffffffffffff).cursor == 1
+    assert view(State { text: "┌──┐", cursor: 4 }, 3) == View { text: "─┐", cursor: 2 }
+    assert view(State { text: "aé🙂", cursor: 3 }, 10).text == "a??"
+    assert view(State { text: "abc", cursor: 99 }, 1) == View { text: "", cursor: 0 }
+    assert click(State { text: "abc", cursor: 2 }, 0xffffffffffffffff, 0xffffffffffffffff).cursor == 3
+    for cursor in 0u64..10 {
+        for width in 0u64..10 {
+            let state = State { text: "aé🙂bc", cursor }
+            let visible = view(state, width)
+            assert visible.cursor < width || width == 0
+            assert std.text.char_count(visible.text) <= width
+            assert click(state, width, 0xffffffffffffffff).cursor <= 5
+        }
+    }
+}
+
+namespace tui.text;
+
+test "text source scalar splitting and narrow cell policy" {
+    assert chars("aé🙂") == ["a", "é", "🙂"]
+    assert chars("") == []
+    assert std.text.join(cells("é🙂e\u{301}\u{1b}[31m\n\u{9b}"), "") == "??e??[31m??"
+    assert cells("┌─┬┐│├┼┤└┴┘") == ["┌", "─", "┬", "┐", "│", "├", "┼", "┤", "└", "┴", "┘"]
+    assert offset("aé🙂", 2) == 3
+    assert offset("aé🙂", 99) == 7
+}

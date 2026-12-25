@@ -1,0 +1,114 @@
+namespace ftp
+
+@derive(Copy, Eq, Show)
+pub enum Error { Incomplete, Malformed, TooLarge, InvalidCommand, WrongCode { code: u16 }, Closed, Limit, State }
+@derive(Eq)
+pub struct Command { name: str, arg: str }
+@derive(Eq)
+pub struct Reply { code: u16, lines: Vec<str> }
+pub struct Read { reply: Reply, consumed: u64 }
+@derive(Copy, Eq)
+pub enum Kind { Preliminary, Completion, Intermediate, TransientError, PermanentError, Unknown }
+
+pub fn parse(line: str) -> Command fails { Error } {
+    let end = line.len()
+    if line.ends_with("\n") { end = end - 1 }
+    if end > 0 && line.byte(end - 1) == 13 { end = end - 1 }
+    let text = line[0..end]
+    let space = text.find(" ") ?? text.len()
+    let name = upper(text[0..space])
+    let arg = if space < text.len() { text[space + 1..text.len()].clone() } else { "" }
+    let value = Command { name: move name, arg: move arg }
+    let _checked = value.format()?
+    value
+}
+
+pub fn Command.format(value: Command) -> str fails { Error } {
+    if value.name.is_empty() { fail .InvalidCommand }
+    for i in 0..value.name.len() {
+        let b = value.name.byte(i)
+        if !((b >= 65 && b <= 90) || (b >= 97 && b <= 122)) { fail .InvalidCommand }
+    }
+    safe(value.arg)?
+    let raw = if value.arg.is_empty() { value.name.clone() } else { "${value.name} ${value.arg}" }
+    if raw.len() + 2 > 512 { fail .TooLarge }
+    "${raw}\r\n"
+}
+
+pub fn Command.is_prefix(value: Command, names: Vec<str>) -> bool {
+    for name in names { if std.text.eq_ignore_ascii_case(value.name, name) { return true } }
+    false
+}
+
+pub fn Reply.new(code: u16, text: str) -> Reply { Reply { code, lines: [text.clone()] } }
+
+pub fn Reply.kind(value: Reply) -> Kind {
+    match value.code / 100 { 1 => .Preliminary, 2 => .Completion, 3 => .Intermediate, 4 => .TransientError, 5 => .PermanentError, _ => .Unknown }
+}
+pub fn Reply.positive(value: Reply) -> bool { value.code >= 200 && value.code < 400 }
+pub fn Reply.permanent(value: Reply) -> bool { value.code >= 500 && value.code < 600 }
+pub fn Reply.text(value: Reply) -> str { if value.lines.is_empty() { "" } else { value.lines[value.lines.len() - 1].clone() } }
+
+pub fn Reply.format(value: Reply) -> str fails { Error } {
+    if value.code < 100 || value.code > 599 { fail .Malformed }
+    if value.lines.is_empty() { return "${value.code} \r\n" }
+    if value.lines.len() > 128 { fail .TooLarge }
+    let out = ""
+    for i in 0..value.lines.len() {
+        safe(value.lines[i])?
+        if value.lines[i].len() + 6 > 512 { fail .TooLarge }
+        let sep = if i + 1 == value.lines.len() { " " } else { "-" }
+        out.push("${value.code}${sep}${value.lines[i]}\r\n")
+    }
+    out
+}
+
+/// RFC 959 permits unprefixed text inside multiline replies. Bounds are 128 x 512 bytes.
+pub fn read(buffer: [u8]) -> Read fails { Error } {
+    let at: u64 = 0
+    let first = line(buffer, mut at)?
+    let code = reply_code(first)?
+    let lines: Vec<str> = [payload(first)]
+    if first.len() == 3 || first.byte(3) == 32 { return Read { reply: Reply { code, lines: move lines }, consumed: at } }
+    loop {
+        if lines.len() >= 128 { fail .TooLarge }
+        let next = line(buffer, mut at)?
+        let same = (reply_code(next) ?? 0) == code
+        if same { lines.push(payload(next)) } else { lines.push(next.clone()) }
+        if same && (next.len() == 3 || next.byte(3) == 32) { return Read { reply: Reply { code, lines: move lines }, consumed: at } }
+    }
+}
+
+pub fn line(buffer: [u8], mut at: u64) -> str fails { Error } {
+    if at > buffer.len() { fail .Malformed }
+    let start = at
+    let end = std.bytes.find_byte(buffer, start, buffer.len(), 10)
+    if end - start >= 512 { fail .TooLarge }
+    if end == buffer.len() { fail .Incomplete }
+    let stop = if end > start && buffer[end - 1] == 13 { end - 1 } else { end }
+    let text = try { std.bytes.to_str(buffer[start..stop])? } catch { std.Malformed { .. } => fail .Malformed }
+    safe(text)?
+    at = end + 1
+    text
+}
+
+priv fn payload(text: str) -> str { if text.len() <= 3 { "" } else { text[4..text.len()].clone() } }
+
+priv fn reply_code(text: str) -> u16 fails { Error } {
+    if text.len() < 3 { fail .Malformed }
+    for i in 0..3 { if text.byte(i) < 48 || text.byte(i) > 57 { fail .Malformed } }
+    if text.len() > 3 && text.byte(3) != 32 && text.byte(3) != 45 { fail .Malformed }
+    let code = (text.byte(0) - 48).to_u16() * 100 + (text.byte(1) - 48).to_u16() * 10 + (text.byte(2) - 48).to_u16()
+    if code < 100 || code > 599 { fail .Malformed }
+    code
+}
+
+priv fn safe(text: str) fails { Error } {
+    for i in 0..text.len() { if text.byte(i) < 32 || text.byte(i) == 127 { fail .InvalidCommand } }
+}
+
+priv fn upper(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..text.len() { out.push_byte(std.text.ascii_upper(text.byte(i))) }
+    out.to_str() ?? ""
+}

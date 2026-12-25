@@ -1,0 +1,242 @@
+namespace api_docs
+
+pub struct Router {
+    priv api: Api,
+    priv matcher: http.Router,
+    priv endpoints: Vec<http.Endpoint>,
+    priv spec: str,
+}
+
+priv fn static_path(path: str) -> bool {
+    path.starts_with("/") && !path.contains("{") && !path.contains("}")
+        && !path.contains("*") && !path.contains("?") && !path.contains("#")
+}
+
+priv fn validate_route(route: Route, security_schemes: Map<str, std.json.Value>) fails { Error } {
+    if route.operation_id.is_empty() { fail invalid("operation_id is required") }
+    if route.method is .Connect | .Query { fail invalid("method has no OpenAPI operation slot") }
+    if route.path.contains("*") || route.path.contains("?") || route.path.contains("#") {
+        fail invalid("OpenAPI paths cannot contain wildcards, queries or fragments")
+    }
+    let path_names = Set.new<str>()
+    for segment in route.path.split("/") {
+        if segment.contains("{") || segment.contains("}") {
+            if !segment.starts_with("{") || !segment.ends_with("}") || segment.len() < 3 {
+                fail invalid("path parameters must occupy a whole segment")
+            }
+            path_names.insert(segment[1..segment.len() - 1].clone())
+        }
+    }
+    let bound_path = Set.new<str>()
+    let bindings = Set.new<str>()
+    for binding in route.bindings {
+        validate_binding(binding)?
+        if binding.name.is_empty() { fail invalid("parameter name is required") }
+        let name = if binding.location is .Header { std.text.lower(binding.name) } else { binding.name.clone() }
+        if !bindings.insert("${location_name(binding.location)}:$name") { fail invalid("duplicate parameter binding") }
+        if binding.location is .Header && http.token_end(binding.name, 0, binding.name.len()) != binding.name.len() {
+            fail invalid("invalid header binding name")
+        }
+        if binding.location is .Path {
+            if !path_names.contains(binding.name) { fail invalid("path binding has no placeholder") }
+            bound_path.insert(binding.name.clone())
+        }
+    }
+    if bound_path.len() != path_names.len() { fail invalid("every path placeholder needs a binding") }
+    if route.body.is_some() && !(route.method is .Post | .Put | .Patch) {
+        fail invalid("only POST, PUT and PATCH accept JSON body bindings")
+    }
+    let status = route.success_status()
+    if status < 200 || status > 299 { fail invalid("success status must be 2xx") }
+    if (status == 204 || status == 205) && route.output.is_some() { fail invalid("bodyless status cannot have an output schema") }
+    if status != 204 && status != 205 && route.output.is_none() { fail invalid("a response body needs an output schema") }
+    for code in route.responses.keys_view() {
+        let .Some(response) = route.responses.get_view(code) else { continue }
+        if code != "default" && !(code.len() == 3 && code.byte(0) >= '1' && code.byte(0) <= '5'
+            && ((code.byte(1) >= '0' && code.byte(1) <= '9' && code.byte(2) >= '0' && code.byte(2) <= '9')
+                || code[1..3] == "XX")) { fail invalid("invalid response status key") }
+        if code == "$status" && ((status == 204 || status == 205) && response.schema.is_some()) {
+            fail invalid("bodyless response cannot have content")
+        }
+    }
+    for requirement in route.security {
+        for name in requirement.keys_view() {
+            if !security_schemes.contains(name) { fail invalid("operation refers to an unknown security scheme") }
+        }
+    }
+}
+
+pub fn Api.compile(api: Api) -> Router fails { Error, http.RouteConflict } {
+    if api.info.title.is_empty() || api.info.version.is_empty() { fail invalid("API title and version are required") }
+    if !static_path(api.spec_path) { fail invalid("spec_path must be a literal absolute path") }
+    let endpoints: Vec<http.Endpoint> = []
+    let ids = Set.new<str>()
+    for route in api.routes {
+        validate_route(route, api.security_schemes)?
+        if !ids.insert(route.operation_id.clone()) { fail invalid("duplicate operation_id") }
+        endpoints.push(http.Endpoint {
+            method: route.method, path: route.path.clone(), summary: route.summary.clone(),
+            status: route.success_status(), max_body: .Some(route.max_body),
+        })
+    }
+    for resource in api.resources {
+        if !static_path(resource.path) { fail invalid("resource path must be a literal absolute path") }
+        if resource.content_type.is_empty()
+            || http.field_value_end(resource.content_type, 0, resource.content_type.len()) != resource.content_type.len()
+            || http.field_value_end(resource.cache_control, 0, resource.cache_control.len()) != resource.cache_control.len() {
+            fail invalid("invalid resource response header")
+        }
+        endpoints.push(http.get_route(resource.path).with_max_body(0))
+    }
+    endpoints.push(http.get_route(api.spec_path).with_max_body(0))
+    let matcher = http.Router.compile(endpoints)?
+    let spec = std.json.encode_pretty(document(api))
+    Router { api: api.clone(), matcher: move matcher, endpoints: move endpoints, spec: move spec }
+}
+
+pub fn Router.openapi(router: Router) -> str { router.spec.clone() }
+pub fn Router.endpoints(router: Router) -> Vec<http.Endpoint> { router.endpoints.clone() }
+
+@derive(Eq, Show)
+pub enum HttpError {
+    Status { status: u16, code: str, message: str },
+    Internal,
+}
+
+pub fn bad_request(message: str) -> HttpError { .Status { status: 400, code: "bad_request", message: message.clone() } }
+pub fn not_found(message: str) -> HttpError { .Status { status: 404, code: "not_found", message: message.clone() } }
+pub fn unauthorized(message: str) -> HttpError { .Status { status: 401, code: "unauthorized", message: message.clone() } }
+
+priv fn error_response(error: HttpError) -> http.Response {
+    match error {
+        .Status { status, code, message } if status >= 400 && status <= 599 => http.Response.error_json(status, code, message),
+        .Status { .. } | .Internal => http.Response.error_json(500, "internal_error", "internal server error"),
+    }
+}
+
+/// Parameters stay separate from the body, so JSON cannot overwrite trusted path/header values.
+pub struct Input {
+    pub path: std.json.Value,
+    pub query: std.json.Value,
+    pub headers: std.json.Value,
+    pub body: std.json.Value,
+}
+
+pub fn Input.parameter<T: std.Json>(input: Input, location: Location, name: str) -> T fails { HttpError } {
+    let object = match location { .Path => input.path, .Query => input.query, .Header => input.headers }
+    let value = try { object.get(name)? } catch { std.NotFound {} => fail bad_request("parameter is absent") }
+    try { std.json.decode<T>(std.json.encode(value))? } catch { std.json.Bad { .. } => fail bad_request("invalid parameter type") }
+}
+
+pub fn Input.decode<T: std.Json>(input: Input) -> T fails { HttpError } {
+    try { std.json.decode<T>(std.json.encode(input.body))? } catch { std.json.Bad { .. } => fail bad_request("invalid request body") }
+}
+
+priv fn scalar_value(raw: str, kind: Scalar) -> std.json.Value fails { HttpError } {
+    try {
+        match kind {
+            .String => json.text(raw),
+            .Bool => {
+                if raw == "true" || raw == "1" || raw == "TRUE" || raw == "True" || raw == "t" || raw == "T" { .Bool { value: true } }
+                else if raw == "false" || raw == "0" || raw == "FALSE" || raw == "False" || raw == "f" || raw == "F" { .Bool { value: false } }
+                else { fail bad_request("invalid boolean parameter") }
+            },
+            .Integer => std.json.Value.from_i64(std.num.parse_i64(raw)?),
+            .Unsigned => std.json.Value.from_u64(std.num.parse_u64(raw)?),
+            .Number => {
+                let number = std.num.parse_f64(raw)?
+                if !number.is_finite() { fail bad_request("invalid number parameter") }
+                std.json.Value.from_f64(number)
+            },
+        }
+    } catch { std.Malformed { .. } | std.Overflow {} => fail bad_request("invalid numeric parameter"), _ => ? }
+}
+
+priv fn decode_input(route: Route, req: http.WireRequest, rx: [u8], hit: http.Hit) -> Input fails { HttpError } {
+    let path = json.object([])
+    let query = json.object([])
+    let headers = json.object([])
+    for binding in route.bindings {
+        if parameter_value(binding, req, rx, hit)? is .Some(decoded) {
+            match binding.location {
+                .Path => json.set(mut path, binding.name, decoded),
+                .Query => json.set(mut query, binding.name, decoded),
+                .Header => json.set(mut headers, binding.name, decoded),
+            }
+        } else if binding.required || binding.location is .Path { fail bad_request("required parameter is absent") }
+    }
+    let body = std.json.Value.Null
+    if route.body.is_some() {
+        let start = req.body.off.to_u64()
+        let len = req.body.len.to_u64()
+        if start > rx.len() || len > rx.len() - start { fail bad_request("invalid body span") }
+        if len == 0 {
+            if route.body_required { fail bad_request("request body is required") }
+        } else {
+            body = try { std.json.decode_bytes<std.json.Value>(rx[start..start + len])? } catch {
+                std.json.Bad { .. } => fail bad_request("invalid JSON request body"),
+            }
+        }
+    }
+    Input { path: move path, query: move query, headers: move headers, body: move body }
+}
+
+/// Fits Blood's endpoint-table dispatch model. The handler is inline, not a stored Go closure.
+pub fn Router.serve(router: Router, req: http.WireRequest, rx: [u8],
+    handler: (str, Input) -> Result<std.json.Value, HttpError> from { handler }) -> http.Response {
+    let hit = http.Hit { index: 0, params: [], query: "" }
+    let target_start = req.head.target.off.to_u64()
+    let target_end = target_start + req.head.target.len.to_u64()
+    let query_start = target_start + req.head.path_len.to_u64()
+    if target_end > rx.len() || query_start > target_end { return error_response(bad_request("invalid request target")) }
+    let query = if query_start < target_end {
+        try { std.text.from_utf8_slice(rx[query_start + 1..target_end])? } catch {
+            std.Malformed { .. } => return error_response(bad_request("invalid query encoding")),
+        }
+    } else { "" }
+    match router.matcher.resolve(req.head.method, http.path(rx, req.head), query, mut hit) {
+        .None => return error_response(not_found("route not found")),
+        .WrongMethod { allow } => return http.Response.error_json(405, "method_not_allowed", "method not allowed").with_header("Allow", allow),
+        .Some { .. } => {},
+    }
+    if hit.index == router.api.routes.len() + router.api.resources.len() {
+        if req.body.len != 0 { return http.Response.status(413) }
+        return http.Response.text(200, router.spec.clone()).with_content_type("application/json").with_header("X-Content-Type-Options", "nosniff").with_header("Cache-Control", "no-cache")
+    }
+    if hit.index >= router.api.routes.len() {
+        if req.body.len != 0 { return http.Response.status(413) }
+        let resource = router.api.resources[hit.index - router.api.routes.len()]
+        return http.Response.text(200, resource.body.clone()).with_content_type(resource.content_type)
+            .with_header("Cache-Control", resource.cache_control).with_header("X-Content-Type-Options", "nosniff")
+    }
+    let route = router.api.routes[hit.index]
+    if req.body.len.to_u64() > route.max_body { return http.Response.error_json(413, "body_too_large", "request body is too large") }
+    try {
+        let input = decode_input(route, req, rx, hit)?
+        let output = handler(route.operation_id, input)?
+        let status = route.success_status()
+        if status == 204 || status == 205 { http.Response.empty(status) }
+        else { http.Response.json(status, output) }
+    } catch { error => error_response(error) }
+}
+
+pub fn Router.handle(router: Router, req: http.Request,
+    handler: (str, Input) -> Result<std.json.Value, HttpError> from { handler }) -> http.Response {
+    router.serve(req.wire(), req.rx.view_of(), handler)
+}
+
+/// A stateful application can provide this service using ordinary Blood layers.
+pub service Handlers {
+    fn handle(operation: str, input: Input) -> Result<std.json.Value, HttpError>
+}
+
+/// Mounts the compiled contract on Blood's HTTP server, including per-route body limits.
+pub layer App(router: view Router): http.App needs { Handlers } {
+    fn routes(mut builder: http.RouterBuilder) fails { http.RouteConflict } {
+        for i in 0..router.endpoints.len() { builder.add_endpoint(router.endpoints[i], i.to_u32())? }
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        router.handle(req) { operation, input => Handlers.handle(operation, input) }
+    }
+}

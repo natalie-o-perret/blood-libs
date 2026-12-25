@@ -1,0 +1,70 @@
+namespace mail
+
+@derive(Copy, Eq)
+pub enum Error { Incomplete, InvalidLine, LineTooLong, TooLarge, InvalidCommand, InvalidReply, InvalidHeader, UnsupportedContent, InvalidText }
+
+namespace mail.wire
+
+/// Strict CRLF framing. Limit includes CRLF. Offset changes only on success.
+pub fn read(buffer: [u8], mut at: u64, limit: u64) -> [u8] from { buffer } fails { mail.Error } {
+    if at > buffer.len() { fail .InvalidLine }
+    let start = at
+    let end = std.bytes.find_byte(buffer, start, buffer.len(), 10)
+    if end == buffer.len() {
+        let scan_end = if end > start { end - 1 } else { start }
+        if std.bytes.find_byte(buffer, start, scan_end, 13) != scan_end { fail .InvalidLine }
+        if end - start >= limit { fail .LineTooLong }
+        fail .Incomplete
+    }
+    if end - start + 1 > limit { fail .LineTooLong }
+    if end == start || buffer[end - 1] != 13 { fail .InvalidLine }
+    if std.bytes.find_byte(buffer, start, end - 1, 13) != end - 1 { fail .InvalidLine }
+    at = end + 1
+    buffer[start..end - 1]
+}
+
+pub fn text(bytes: [u8]) -> str fails { mail.Error } {
+    for b in bytes { if b != 9 && (b < 32 || b > 126) { fail .InvalidLine } }
+    std.bytes.to_str(bytes) ?? ""
+}
+
+pub fn line(raw: str, limit: u64) -> str fails { mail.Error } {
+    let checked = text(std.bytes.of_str(raw))?
+    if checked.len() + 2 > limit { fail .LineTooLong }
+    "${checked}\r\n"
+}
+
+namespace mail.dots
+
+pub struct Block { body: Vec<u8>, consumed: u64 }
+
+pub fn encode(body: [u8], limit: u64) -> Vec<u8> fails { mail.Error } {
+    if body.len() > limit { fail .TooLarge }
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < body.len() {
+        let line = mail.wire.read(body, mut at, 1000)?
+        if !line.is_empty() && line[0] == 46 { out.push_byte(46) }
+        out.push_bytes(line)
+        out.push_str("\r\n")
+    }
+    out.push_str(".\r\n")
+    out.into_vec()
+}
+
+/// Raw bytes are preserved, including NUL and non-UTF-8 POP3 message octets.
+pub fn read(buffer: [u8], limit: u64) -> Block fails { mail.Error } {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < buffer.len() {
+        let line = mail.wire.read(buffer, mut at, 1001)?
+        if std.bytes.eq(line, b".") { return Block { body: out.into_vec(), consumed: at } }
+        let start: u64 = if !line.is_empty() && line[0] == 46 { 1 } else { 0 }
+        let count = line.len() - start
+        if count > 998 { fail .LineTooLong }
+        if out.len() > limit || limit - out.len() < 2 || count > limit - out.len() - 2 { fail .TooLarge }
+        out.push_bytes(line[start..line.len()])
+        out.push_str("\r\n")
+    }
+    fail .Incomplete
+}

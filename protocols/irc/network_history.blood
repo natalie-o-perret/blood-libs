@@ -1,0 +1,47 @@
+namespace irc.network
+
+priv fn purge_channel(mut state: State, channel: str) {
+    let key = irc.key(channel)
+    let _ = state.channels.remove(key)
+    let retained: Vec<irc.history.Stored> = []
+    for record in state.history.records { if record.network != irc.key(state.server) || record.target != key { retained.push(record.clone()) } }
+    state.history.records = move retained
+}
+
+priv fn history_entries(state: State, id: u64, target: str) -> Vec<irc.history.Entry> fails { irc.Error } {
+    let own = irc.key(private_scope(state, id)?)
+    let network = irc.key(state.server)
+    let wanted = irc.key(target)
+    let seen = Set.new<str>()
+    let entries: Vec<irc.history.Entry> = []
+    for record in state.history.records {
+        if record.target != wanted || !(record.network == own || irc.valid_channel(target) && record.network == network) { continue }
+        let msg = irc.read(record.line)?
+        let message_id = msg.tags.get("msgid") ?? ""
+        if seen.insert(message_id) { entries.push(irc.history.Entry { time: record.time.clone(), msg: move msg }) }
+    }
+    entries.sort_by { (a: irc.history.Entry, b: irc.history.Entry) -> std.Ordering => a.time.cmp(b.time) }
+    entries
+}
+
+/// Anonymous restricted history cannot safely survive lost channel access-control state.
+/// Persist only public channels and authenticated owners' own received/sent histories.
+pub fn snapshot(state: State) -> irc.history.Store {
+    let data = state.history.clone()
+    let records: Vec<irc.history.Stored> = []
+    let network = irc.key(state.server)
+    for record in data.records {
+        let keep = if record.network.starts_with("${network}/account/") { true }
+            else if record.network == network && irc.valid_channel(record.target) {
+                match state.channels.lookup(record.target) {
+                    .Some(channel) => !channel.modes.flags.contains(115) && !channel.modes.flags.contains(112) && !channel.modes.flags.contains(105)
+                        && !channel.modes.flags.contains(114) && !channel.modes.flags.contains(122)
+                        && !channel.modes.args.contains(107) && !channel.modes.args.contains(108) && (channel.modes.lists.get(98) ?? []).is_empty(),
+                    .None => true,
+                }
+            } else { false }
+        if keep { records.push(record.clone()) }
+    }
+    data.records = move records
+    data
+}

@@ -1,0 +1,132 @@
+namespace functionalish.taskseq;
+
+@derive(Eq)
+pub enum Error<E> { Failed { error: E }, Cancelled }
+
+/// Pure fallible pull source. Blood traits cannot carry capabilities, including Tasks or host I/O.
+/// close reports pure cleanup failures. Use scoped functions for effectful task operations.
+pub trait Source<T, E> {
+    fn pull(mut s: Self) -> Result<Option<T>, Error<E>> from {};
+    fn close(mut s: Self) -> Vec<Error<E>> from {};
+}
+pub trait Transform<T, U, E> {
+    fn apply(mut s: Self, move x: T) -> Result<U, E> from {};
+}
+pub trait Predicate<T, E> {
+    fn accepts(mut s: Self, x: T) -> Result<bool, E> from {};
+}
+pub struct From<I, E> { priv source: I, priv marker: Option<E> = .None }
+pub fn from_iter<T, E, I: std.Iter<T>>(move source: I) -> From<I, E> { From { source: move source } }
+impl<T, E, I: std.Iter<T>> Source<T, E> for From<I, E> {
+    fn pull(mut s: Self) -> Result<Option<T>, Error<E>> {
+        if std.tasks.scope_cancelled() { return .Err(.Cancelled) }
+        let value = s.source.next()
+        if std.tasks.scope_cancelled() { .Err(.Cancelled) } else { .Ok(move value) }
+    }
+    fn close(mut s: Self) -> Vec<Error<E>> { [] }
+}
+
+pub struct Mapped<S, F, T> { priv source: S, priv transform: F, priv marker: Option<T> = .None }
+pub fn map_fallible<T, U, E, S: Source<T, E>, F: Transform<T, U, E>>(move source: S, move transform: F) -> Mapped<S, F, T> {
+    Mapped { source: move source, transform: move transform }
+}
+impl<T, U, E, S: Source<T, E>, F: Transform<T, U, E>> Source<U, E> for Mapped<S, F, T> {
+    fn pull(mut s: Self) -> Result<Option<U>, Error<E>> {
+        if std.tasks.scope_cancelled() { return .Err(.Cancelled) }
+        match Source.pull(mut s.source) {
+            .Err(e) => .Err(move e),
+            .Ok(.None) => .Ok(.None),
+            .Ok(.Some(x)) => {
+                if std.tasks.scope_cancelled() { return .Err(.Cancelled) }
+                match Transform.apply(mut s.transform, move x) {
+                    .Err(e) => .Err(.Failed { error: move e }),
+                    .Ok(y) => if std.tasks.scope_cancelled() { .Err(.Cancelled) } else { .Ok(.Some(move y)) },
+                }
+            },
+        }
+    }
+    fn close(mut s: Self) -> Vec<Error<E>> { Source.close(mut s.source) }
+}
+
+pub struct Filtered<S, F> { priv source: S, priv predicate: F }
+pub fn filter_fallible<T, E, S: Source<T, E>, F: Predicate<T, E>>(move source: S, move predicate: F) -> Filtered<S, F> {
+    Filtered { source: move source, predicate: move predicate }
+}
+impl<T, E, S: Source<T, E>, F: Predicate<T, E>> Source<T, E> for Filtered<S, F> {
+    fn pull(mut s: Self) -> Result<Option<T>, Error<E>> {
+        loop {
+            if std.tasks.scope_cancelled() { return .Err(.Cancelled) }
+            match Source.pull(mut s.source) {
+                .Err(e) => return .Err(move e),
+                .Ok(.None) => return .Ok(.None),
+                .Ok(.Some(x)) => {
+                    if std.tasks.scope_cancelled() { return .Err(.Cancelled) }
+                    match Predicate.accepts(mut s.predicate, x) {
+                        .Err(e) => return .Err(.Failed { error: move e }),
+                        .Ok(keep) => {
+                            if std.tasks.scope_cancelled() { return .Err(.Cancelled) }
+                            if keep { return .Ok(.Some(move x)) }
+                        },
+                    }
+                },
+            }
+        }
+    }
+    fn close(mut s: Self) -> Vec<Error<E>> { Source.close(mut s.source) }
+}
+
+pub struct Taken<S> { priv source: S, priv remaining: u64 }
+pub fn take<T, E, S: Source<T, E>>(move source: S, n: u64) -> Taken<S> { Taken { source: move source, remaining: n } }
+impl<T, E, S: Source<T, E>> Source<T, E> for Taken<S> {
+    fn pull(mut s: Self) -> Result<Option<T>, Error<E>> {
+        if std.tasks.scope_cancelled() { return .Err(.Cancelled) }
+        if s.remaining == 0 { return .Ok(.None) }
+        s.remaining -= 1
+        Source.pull(mut s.source)
+    }
+    fn close(mut s: Self) -> Vec<Error<E>> { Source.close(mut s.source) }
+}
+
+fn finish<T, E, S: Source<T, E>>(mut source: S, mut errors: Vec<Error<E>>) {
+    for e in move Source.close(mut source) { errors.push(move e) }
+    if std.tasks.scope_cancelled() {
+        let found = false
+        for error in errors { if error is .Cancelled { found = true } }
+        if !found { errors.push(.Cancelled) }
+    }
+}
+
+/// Partial values survive a source, operation or cancellation error. Cleanup errors follow it.
+pub fn to_vec<T, E, S: Source<T, E>>(move source: S) -> (Vec<T>, Vec<Error<E>>) {
+    let values: Vec<T> = []
+    let errors: Vec<Error<E>> = []
+    loop {
+        if std.tasks.scope_cancelled() { errors.push(.Cancelled); break }
+        match Source.pull(mut source) {
+            .Err(e) => { errors.push(move e); break },
+            .Ok(.None) => break,
+            .Ok(.Some(x)) => {
+                if std.tasks.scope_cancelled() { errors.push(.Cancelled); break }
+                values.push(move x)
+            },
+        }
+    }
+    finish(mut source, mut errors)
+    (move values, move errors)
+}
+pub fn for_each<T, E, S: Source<T, E>>(move source: S, f: T -> Result<(), E>) -> Vec<Error<E>> {
+    let errors: Vec<Error<E>> = []
+    loop {
+        if std.tasks.scope_cancelled() { errors.push(.Cancelled); break }
+        match Source.pull(mut source) {
+            .Err(e) => { errors.push(move e); break },
+            .Ok(.None) => break,
+            .Ok(.Some(x)) => {
+                if std.tasks.scope_cancelled() { errors.push(.Cancelled); break }
+                if f(x) is .Err(e) { errors.push(.Failed { error: move e }); break }
+            },
+        }
+    }
+    finish(mut source, mut errors)
+    errors
+}

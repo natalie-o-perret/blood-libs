@@ -1,0 +1,92 @@
+namespace functionalish.validation;
+
+/// Validation uses Result<T, Vec<E>>. A failure constructor requires a nonempty error list.
+pub fn failure<T, E>(move errors: Vec<E>) -> Result<T, Vec<E>> requires !errors.is_empty() { .Err(move errors) }
+pub fn from_result<T, E>(move value: Result<T, E>) -> Result<T, Vec<E>> {
+    match value { .Ok(x) => .Ok(move x), .Err(e) => .Err([move e]) }
+}
+pub fn from_option<T, E>(move value: Option<T>, move error: E) -> Result<T, Vec<E>> {
+    from_result(Option.ok_or(move value, move error))
+}
+pub fn map_error<T, E, F>(move value: Result<T, Vec<E>>, f: E -> F) -> Result<T, Vec<F>> {
+    match value {
+        .Ok(x) => .Ok(move x),
+        .Err(errors) => { let out: Vec<F> = []; for e in errors { out.push(f(e)) }; .Err(move out) },
+    }
+}
+pub fn map2<A, B, R, E>(move a: Result<A, Vec<E>>, move b: Result<B, Vec<E>>, f: (move A, move B) -> R) -> Result<R, Vec<E>> {
+    match (move a, move b) {
+        (.Ok(x), .Ok(y)) => .Ok(f(move x, move y)),
+        (.Err(errors), .Err(more)) => { for e in move more { errors.push(move e) }; .Err(move errors) },
+        (.Err(errors), .Ok(_)) => .Err(move errors),
+        (.Ok(_), .Err(errors)) => .Err(move errors),
+    }
+}
+
+/// Applicative application of a named function object, with errors from both operands.
+pub fn apply<T, U, E, F: functionalish.seq.Transform<T, U>>(move function: Result<F, Vec<E>>, move value: Result<T, Vec<E>>) -> Result<U, Vec<E>> {
+    map2(move function, move value) { move f, move x => functionalish.seq.Transform.apply(mut f, move x) }
+}
+fn take_value<T, E>(move value: Result<T, Vec<E>>, mut errors: Vec<E>) -> Option<T> {
+    match value {
+        .Ok(x) => .Some(move x),
+        .Err(es) => { for e in move es { errors.push(move e) }; .None },
+    }
+}
+pub fn map3<A, B, C, R, E>(move a: Result<A, Vec<E>>, move b: Result<B, Vec<E>>, move c: Result<C, Vec<E>>, f: (move A, move B, move C) -> R) -> Result<R, Vec<E>> {
+    let errors: Vec<E> = []
+    let x = take_value(move a, mut errors)
+    let y = take_value(move b, mut errors)
+    let z = take_value(move c, mut errors)
+    match (move x, move y, move z) {
+        (.Some(x), .Some(y), .Some(z)) => .Ok(f(move x, move y, move z)),
+        _ => .Err(move errors),
+    }
+}
+pub fn map4<A, B, C, D, R, E>(move a: Result<A, Vec<E>>, move b: Result<B, Vec<E>>, move c: Result<C, Vec<E>>, move d: Result<D, Vec<E>>, f: (move A, move B, move C, move D) -> R) -> Result<R, Vec<E>> {
+    let errors: Vec<E> = []
+    let x = take_value(move a, mut errors)
+    let y = take_value(move b, mut errors)
+    let z = take_value(move c, mut errors)
+    let w = take_value(move d, mut errors)
+    match (move x, move y, move z, move w) {
+        (.Some(x), .Some(y), .Some(z), .Some(w)) => .Ok(f(move x, move y, move z, move w)),
+        _ => .Err(move errors),
+    }
+}
+pub fn map5<A, B, C, D, F, R, E>(move a: Result<A, Vec<E>>, move b: Result<B, Vec<E>>, move c: Result<C, Vec<E>>, move d: Result<D, Vec<E>>, move e: Result<F, Vec<E>>, f: (move A, move B, move C, move D, move F) -> R) -> Result<R, Vec<E>> {
+    let errors: Vec<E> = []
+    let x = take_value(move a, mut errors)
+    let y = take_value(move b, mut errors)
+    let z = take_value(move c, mut errors)
+    let w = take_value(move d, mut errors)
+    let v = take_value(move e, mut errors)
+    match (move x, move y, move z, move w, move v) {
+        (.Some(x), .Some(y), .Some(z), .Some(w), .Some(v)) => .Ok(f(move x, move y, move z, move w, move v)),
+        _ => .Err(move errors),
+    }
+}
+pub fn sequence<T, E>(move values: Vec<Result<T, Vec<E>>>) -> Result<Vec<T>, Vec<E>> {
+    let out: Vec<T> = []
+    let errors: Vec<E> = []
+    let failed = false
+    for value in move values {
+        match value {
+            .Ok(x) => out.push(move x),
+            .Err(es) => { failed = true; for e in move es { errors.push(move e) } },
+        }
+    }
+    if failed { .Err(move errors) } else { .Ok(move out) }
+}
+pub fn traverse<T, U, E>(xs: Vec<T>, f: T -> Result<U, Vec<E>>) -> Result<Vec<U>, Vec<E>> {
+    let out: Vec<U> = []
+    let errors: Vec<E> = []
+    let failed = false
+    for x in xs {
+        match f(x) {
+            .Ok(y) => out.push(move y),
+            .Err(es) => { failed = true; for e in move es { errors.push(move e) } },
+        }
+    }
+    if failed { .Err(move errors) } else { .Ok(move out) }
+}

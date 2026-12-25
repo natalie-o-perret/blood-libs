@@ -1,0 +1,83 @@
+namespace irc.history
+
+@derive(Eq)
+pub struct Entry { time: str, msg: irc.Message }
+@derive(Eq)
+pub struct Selection { entries: Vec<Entry>, complete: bool }
+
+@derive(Copy)
+priv enum Reference { Index(u64), Time(std.time.Timestamp) }
+
+pub fn timestamp(text: str) -> std.time.Timestamp fails { irc.Error } {
+    if text.len() != 24 || !text.ends_with("Z") || text.byte(19) != 46 { fail irc.Error.InvalidTimestamp }
+    try { std.time.parse_rfc3339(text)? } catch { std.Malformed { .. } => fail irc.Error.InvalidTimestamp }
+}
+
+priv fn resolve(entries: Vec<Entry>, text: str) -> Option<Reference> fails { irc.Error } {
+    if text.starts_with("timestamp=") { return .Some(Reference.Time(timestamp(text[10..text.len()])?)) }
+    if !text.starts_with("msgid=") || text.len() == 6 { fail irc.Error.InvalidSelector }
+    let id = text[6..text.len()]
+    for i in 0..entries.len() { if (entries[i].msg.tags.get("msgid") ?? "") == id { return .Some(Reference.Index(i)) } }
+    .None
+}
+
+priv fn before(entry: Entry, index: u64, reference: Reference) -> bool fails { irc.Error } {
+    match reference { .Index(at) => index < at, .Time(time) => timestamp(entry.time)? < time }
+}
+priv fn after(entry: Entry, index: u64, reference: Reference) -> bool fails { irc.Error } {
+    match reference { .Index(at) => index > at, .Time(time) => timestamp(entry.time)? > time }
+}
+priv fn limited(entries: Vec<Entry>, limit: u64, last: bool) -> Selection {
+    let count = std.num.min(limit, entries.len())
+    let start = if last { entries.len() - count } else { 0 }
+    Selection { entries: entries.slice(start, start + count), complete: entries.len() <= limit }
+}
+
+/// Entries must be oldest first. Unknown message IDs produce an empty complete answer.
+pub fn select(entries: Vec<Entry>, subcommand: str, selectors: Vec<str>, limit: u64) -> Selection fails { irc.Error } {
+    if limit == 0 { fail irc.Error.InvalidLimit }
+    let command = irc.upper(subcommand)
+    if selectors.len() != (if command == "BETWEEN" { 2 } else { 1 }) { fail irc.Error.InvalidSelector }
+    if command == "LATEST" && selectors[0] == "*" { return limited(entries, limit, true) }
+    let .Some(first) = resolve(entries, selectors[0])? else { return Selection { entries: [], complete: true } }
+    let left: Vec<Entry> = []
+    let right: Vec<Entry> = []
+    if command == "BETWEEN" {
+        let .Some(second) = resolve(entries, selectors[1])? else { return Selection { entries: [], complete: true } }
+        let first_time = match first { .Index(at) => timestamp(entries[at].time)?, .Time(time) => time }
+        let second_time = match second { .Index(at) => timestamp(entries[at].time)?, .Time(time) => time }
+        let forward = first_time < second_time || first_time == second_time && match (first, second) {
+            (.Index(a), .Index(b)) => a < b, _ => false,
+        }
+        for i in 0..entries.len() {
+            if (if forward { after(entries[i], i, first)? && before(entries[i], i, second)? } else { after(entries[i], i, second)? && before(entries[i], i, first)? }) {
+                left.push(entries[i].clone())
+            }
+        }
+        return limited(left, limit, !forward)
+    }
+    for i in 0..entries.len() {
+        if before(entries[i], i, first)? { left.push(entries[i].clone()) }
+        if after(entries[i], i, first)? { right.push(entries[i].clone()) }
+    }
+    match command {
+        "BEFORE" => limited(left, limit, true),
+        "AFTER" => limited(right, limit, false),
+        "LATEST" => limited(right, limit, true),
+        "AROUND" => {
+            let r = std.num.min(right.len(), limit - std.num.min(left.len(), limit / 2))
+            let l = std.num.min(left.len(), limit - r)
+            let out = left.slice(left.len() - l, left.len())
+            for entry in right.slice(0, r) { out.push(entry.clone()) }
+            Selection { entries: move out, complete: left.len() + right.len() <= limit }
+        },
+        _ => fail irc.Error.UnknownSubcommand,
+    }
+}
+
+/// Bounded incoming history. Zero disables storage.
+pub fn record(mut entries: Vec<Entry>, entry: Entry, limit: u64) {
+    if limit == 0 { entries.clear(); return }
+    entries.push(entry.clone())
+    if entries.len() > limit { entries = entries.slice(entries.len() - limit, entries.len()) }
+}

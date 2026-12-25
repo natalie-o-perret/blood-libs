@@ -1,0 +1,260 @@
+namespace data.xml_go
+
+priv const MAX_INPUT: u64 = 16777216
+priv const MAX_OUTPUT: u64 = 67108864
+priv const MAX_TOKENS: u64 = 1000000
+
+@derive(Copy)
+priv struct Layout { markup: bool = false, text: bool = false }
+priv struct Parsed { tokens: Vec<xml.Token>, elements: Vec<Layout> }
+
+/// Go-style whole-document formatting. DTDs are retained but never interpreted.
+pub fn format(source: str) -> str fails { data.codec.Error } {
+    let document = parse(source)?
+    render(source, document)?
+}
+
+/// True exactly when the UTF-8 input can be formatted within the documented limits.
+pub fn valid(input: [u8]) -> bool {
+    if input.len() > MAX_INPUT { return false }
+    let source = try { std.text.from_utf8_slice(input)? } catch { std.Malformed { .. } => return false }
+    (try format(source)).is_ok()
+}
+
+priv fn next(mut scanner: xml.Scanner) -> xml.Step fails { data.codec.Error } {
+    try { scanner.next()? } catch {
+        xml.Error.Malformed { at, .. } | xml.Error.Truncated { at } | xml.Error.WrongState { at } => fail data.codec.Error.InvalidXml(at),
+        xml.Error.TooLarge { .. } | xml.Error.TooManyAttributes { .. } => fail data.codec.Error.TooLarge,
+    }
+}
+
+priv fn only_space(text: str) -> bool {
+    for cp in text.chars() { if !std.text.is_whitespace(cp) { return false } }
+    true
+}
+
+priv fn normalise(text: str) -> str { text.replace("\r\n", "\n").replace("\r", "\n") }
+
+priv fn parse(source: str) -> Parsed fails { data.codec.Error } {
+    if source.len() > MAX_INPUT { fail data.codec.Error.TooLarge }
+    if source.starts_with("\u{feff}") { fail data.codec.Error.InvalidXml(0) }
+    let scanner = xml.Scanner.new()
+    scanner.push(source)
+    scanner.finish()
+    let tokens: Vec<xml.Token> = []
+    let elements: Vec<Layout> = []
+    let stack: Vec<u64> = []
+    let projection = std.bytes.Bytes.new()
+    let roots = 0u64
+    let doctype = false
+    loop {
+        let .Token(token) = next(mut scanner)? else { break }
+        if tokens.len() >= MAX_TOKENS { fail data.codec.Error.TooLarge }
+        let name = source[token.name_start..token.name_end]
+        let body = source[token.body_start..token.body_end].clone()
+        let masked = false
+        if token.kind == .Declaration {
+            if name != "DOCTYPE" || roots != 0 || !stack.is_empty() || doctype { fail data.codec.Error.InvalidXml(token.start) }
+            read_doctype(source[token.name_end..token.body_end], token.start)?
+            doctype = true
+            masked = true
+        } else if token.kind == .Pi && name == "xml" {
+            if !tokens.is_empty() { fail data.codec.Error.InvalidXml(token.start) }
+            read_declaration(body, token.start)?
+            masked = true
+        }
+        if masked {
+            projection.push_bytes(Vec.filled<u8>(token.end - token.start, 32))
+        } else {
+            projection.push_str(source[token.start..token.end])
+        }
+        if token.kind == .StartTag || token.kind == .EmptyTag {
+            if stack.len() >= 128 { fail data.codec.Error.TooDeep }
+            if stack.is_empty() { roots += 1 }
+            else { elements[stack[stack.len() - 1]].markup = true }
+            let index = elements.len()
+            elements.push(Layout {})
+            if token.kind == .StartTag { stack.push(index) }
+        } else if token.kind == .EndTag {
+            let _ = stack.pop() ?? { fail data.codec.Error.InvalidXml(token.start) }
+        } else if !stack.is_empty() {
+            let parent = stack[stack.len() - 1]
+            if token.kind == .Text || token.kind == .Cdata {
+                let text = if token.kind == .Text { xml.decode(normalise(body)) } else { normalise(body) }
+                if !only_space(text) { elements[parent].text = true }
+            } else { elements[parent].markup = true }
+        }
+        tokens.push(token)
+    }
+    // Keep the existing matching-tag, character-reference, name and document checks.
+    // Only the separately checked declaration and opaque DTD are masked, at equal byte length.
+    data.xml.validate(projection.to_str() ?? { fail data.codec.Error.InvalidUtf8(0) }, .V1_0)?
+    Parsed { tokens: move tokens, elements: move elements }
+}
+
+priv fn read_declaration(body: str, offset: u64) fails { data.codec.Error } {
+    if body.contains("&") { fail data.codec.Error.InvalidXml(offset) }
+    let source = "<declaration ${body}/>"
+    let scanner = xml.Scanner.new()
+    scanner.push(source)
+    scanner.finish()
+    let .Token(token) = next(mut scanner)? else { fail data.codec.Error.InvalidXml(offset) }
+    if token.kind != .EmptyTag || token.end != source.len() || token.attr_count == 0 || token.attr_count > 3 { fail data.codec.Error.InvalidXml(offset) }
+    let attrs = token.attrs(source)
+    let index = 0u64
+    let standalone = false
+    while attrs.next(source) is .Some(attr) {
+        let name = source[attr.name_start..attr.name_end]
+        let value = source[attr.value_start..attr.value_end]
+        if index == 0 {
+            if name != "version" { fail data.codec.Error.InvalidXml(offset) }
+            if value != "1.0" { fail data.codec.Error.UnsupportedXmlVersion(value.clone()) }
+        } else if name == "encoding" && index == 1 && !standalone {
+            if !std.text.eq_ignore_ascii_case(value, "UTF-8") { fail data.codec.Error.UnsupportedXml(offset) }
+        } else if name == "standalone" && !standalone && (value == "yes" || value == "no") {
+            standalone = true
+        } else { fail data.codec.Error.InvalidXml(offset) }
+        index += 1
+    }
+}
+
+priv fn quoted_end(text: str, start: u64, offset: u64) -> u64 fails { data.codec.Error } {
+    if start >= text.len() || text.byte(start) != '\'' && text.byte(start) != '"' { fail data.codec.Error.InvalidXml(offset) }
+    let at = start + 1
+    while at < text.len() && text.byte(at) != text.byte(start) { at += 1 }
+    if at == text.len() { fail data.codec.Error.InvalidXml(offset) }
+    at + 1
+}
+
+priv fn read_doctype(body: str, offset: u64) fails { data.codec.Error } {
+    let at = data.json.skip_space(body, 0)
+    if at == 0 || at == body.len() { fail data.codec.Error.InvalidXml(offset) }
+    let name_start = at
+    while at < body.len() && !std.json.is_ws(body.byte(at)) && body.byte(at) != '[' { at += 1 }
+    let name = body[name_start..at]
+    data.xml.validate("<${name}/>", .V1_0)?
+    let end_name = at
+    at = data.json.skip_space(body, at)
+    if data.highlight.starts(body, at, "SYSTEM") || data.highlight.starts(body, at, "PUBLIC") {
+        if at == end_name { fail data.codec.Error.InvalidXml(offset) }
+        let public_id = data.highlight.starts(body, at, "PUBLIC")
+        at += 6
+        let start = data.json.skip_space(body, at)
+        if start == at { fail data.codec.Error.InvalidXml(offset) }
+        at = quoted_end(body, start, offset)?
+        if public_id {
+            let second = data.json.skip_space(body, at)
+            if second == at { fail data.codec.Error.InvalidXml(offset) }
+            at = quoted_end(body, second, offset)?
+        }
+        at = data.json.skip_space(body, at)
+    }
+    if at < body.len() {
+        if body.byte(at) != '[' { fail data.codec.Error.InvalidXml(offset) }
+        let end = body.len()
+        while end > at && std.json.is_ws(body.byte(end - 1)) { end -= 1 }
+        if end <= at + 1 || body.byte(end - 1) != ']' { fail data.codec.Error.InvalidXml(offset) }
+    }
+}
+
+priv fn put(mut out: std.bytes.Bytes, text: str) fails { data.codec.Error } {
+    if text.len() > MAX_OUTPUT - out.len() { fail data.codec.Error.TooLarge }
+    out.push_str(text)
+}
+
+priv fn indent(mut out: std.bytes.Bytes, depth: u64) fails { data.codec.Error } {
+    put(mut out, "\n")?
+    for i in 0..depth { put(mut out, "  ")? }
+}
+
+priv fn escaped(mut out: std.bytes.Bytes, text: str, attribute: bool) fails { data.codec.Error } {
+    let at = 0u64
+    while at < text.len() {
+        let cp = std.text.decode_char(text, at)
+        let replacement = match cp.c {
+            38 => "&amp;", 60 => "&lt;", 62 => "&gt;", 34 => "&#34;", 39 => "&#39;",
+            9 => "&#x9;", 13 => "&#xD;", 10 if attribute => "&#xA;",
+            _ => text[at..at + cp.len].clone(),
+        }
+        put(mut out, replacement)?
+        at += cp.len
+    }
+}
+
+priv fn before_markup(mut out: std.bytes.Bytes, stack: Vec<u64>, elements: Vec<Layout>, mut top_level: u64) fails { data.codec.Error } {
+    if stack.is_empty() {
+        if top_level > 0 { indent(mut out, 0)? }
+        top_level += 1
+    } else {
+        let parent = elements[stack[stack.len() - 1]]
+        if parent.markup && !parent.text { indent(mut out, stack.len())? }
+    }
+}
+
+priv fn directive(body: str, offset: u64) -> str fails { data.codec.Error } {
+    let out = std.bytes.Bytes.new()
+    let at = 0u64
+    let quote = 0u8
+    while at < body.len() {
+        let c = body.byte(at)
+        if quote == 0 && data.highlight.starts(body, at, "<!--") {
+            // Go RawToken replaces internal DTD comments with one separating space.
+            at = (body.find_from("-->", at + 4) ?? { fail data.codec.Error.InvalidXml(offset + at) }) + 3
+            out.push_byte(' ')
+            continue
+        }
+        if quote == 0 && (c == '\'' || c == '"') { quote = c }
+        else if c == quote { quote = 0 }
+        out.push_byte(c)
+        at += 1
+    }
+    out.to_str() ?? { fail data.codec.Error.InvalidUtf8(0) }
+}
+
+priv fn render(source: str, document: Parsed) -> str fails { data.codec.Error } {
+    let out = std.bytes.Bytes.new()
+    let stack: Vec<u64> = []
+    let element = 0u64
+    let top_level = 0u64
+    for token in document.tokens {
+        let name = source[token.name_start..token.name_end]
+        let body = source[token.body_start..token.body_end].clone()
+        if token.kind == .StartTag || token.kind == .EmptyTag {
+            before_markup(mut out, stack, document.elements, mut top_level)?
+            put(mut out, "<${name}")?
+            let attrs = token.attrs(source)
+            while attrs.next(source) is .Some(attr) {
+                put(mut out, " ${source[attr.name_start..attr.name_end]}=\"")?
+                let raw = source[attr.value_start..attr.value_end].clone()
+                escaped(mut out, xml.decode(normalise(raw)), true)?
+                put(mut out, "\"")?
+            }
+            put(mut out, ">")?
+            if token.kind == .EmptyTag { put(mut out, "</${name}>")? }
+            else { stack.push(element) }
+            element += 1
+        } else if token.kind == .EndTag {
+            let current = document.elements[stack.pop() ?? { fail data.codec.Error.InvalidXml(token.start) }]
+            if current.markup && !current.text { indent(mut out, stack.len())? }
+            put(mut out, "</${name}>")?
+        } else if token.kind == .Text || token.kind == .Cdata {
+            if stack.is_empty() { continue }
+            let text = if token.kind == .Text { xml.decode(normalise(body)) } else { normalise(body) }
+            let current = document.elements[stack[stack.len() - 1]]
+            if current.markup && !current.text && only_space(text) { continue }
+            escaped(mut out, text, false)?
+        } else {
+            before_markup(mut out, stack, document.elements, mut top_level)?
+            if token.kind == .Pi {
+                let start = data.json.skip_space(body, 0)
+                put(mut out, "<?${name}")?
+                if start < body.len() { put(mut out, " ${body[start..body.len()]}")? }
+                put(mut out, "?>")?
+            } else if token.kind == .Declaration {
+                put(mut out, "<!${directive(body, token.body_start)?}>")?
+            } else { put(mut out, source[token.start..token.end])? }
+        }
+    }
+    put(mut out, "\n")?
+    out.to_str() ?? { fail data.codec.Error.InvalidUtf8(0) }
+}

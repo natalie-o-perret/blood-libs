@@ -1,0 +1,12 @@
+Package {
+    name: "data.barcode"
+    version: "0.1.0"
+    caps: []
+    ffi: Ffi {
+        symbols: ["blood_barcode_encode", "blood_barcode_decode"]
+        common: Link {
+            c_sources: ["barcode.c"]
+            libs: ["ZXing"]
+        }
+    }
+}

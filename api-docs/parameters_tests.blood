@@ -1,0 +1,89 @@
+namespace api_docs
+
+priv fn composites() -> Router fails { Error, http.RouteConflict } {
+    let api = Api.new(Info { title: "Composite parameters", version: "1" })
+    api.register(Route {
+        method: .Get, path: "/values/{ids}", operation_id: "values", output: .Some(Schema.any()), bindings: [
+            Binding { name: "ids", location: .Path, shape: .Array, kind: .Integer },
+            Binding { name: "tags", location: .Query, shape: .Array },
+            Binding { name: "many", location: .Query, shape: .Array, explode: true, kind: .Unsigned },
+            Binding { name: "settings", location: .Query, shape: .Object { fields: [ParameterField { name: "limit", kind: .Integer, required: true }, ParameterField { name: "enabled", kind: .Bool }] } },
+            Binding { name: "filter", location: .Query, shape: .Map, deep_object: true },
+            Binding { name: "X-Array", location: .Header, shape: .Array },
+            Binding { name: "X-Object", location: .Header, shape: .Map, explode: true, kind: .Integer },
+            Binding { name: "json", location: .Query, shape: .Json, schema: .Some(Schema.array(Schema.map(Schema.any()))), required: true },
+        ],
+    })
+    api.register(Route { method: .Get, path: "/objects", operation_id: "objects", output: .Some(Schema.any()), bindings: [
+        Binding { name: "form", location: .Query, shape: .Object { fields: [ParameterField { name: "name" }, ParameterField { name: "age", kind: .Unsigned, required: true }] }, explode: true },
+        Binding { name: "deep", location: .Query, shape: .Object { fields: [ParameterField { name: "count", kind: .Unsigned, required: true }] }, deep_object: true },
+    ] })
+    api.compile()?
+}
+
+test "array and object bindings use explicit OpenAPI serialization and preserve escaped delimiters" {
+    let router = composites()?
+    let response = send(router, .Get, "/values/1,2?tags=a%2Cb,c&many=1&many=2&settings=limit,3,enabled,true&filter[a]=x%26y&filter[b]=z&json=%5B%7B%22nested%22%3A%5B1%2Ctrue%5D%7D%5D", "X-Array: a,b\r\nX-Object: a=1,b=2\r\n")
+    assert response.status == 200
+    let decoded = std.json.Value.parse(response_text(response))?
+    assert decoded.get("path")?.get("ids")? == std.json.Value.parse("[1,2]")?
+    assert decoded.get("query")?.get("tags")? == json.strings(["a,b", "c"])
+    assert decoded.get("query")?.get("many")? == std.json.Value.parse("[1,2]")?
+    assert decoded.get("query")?.get("settings")? == std.json.Value.parse(r#"{"limit":3,"enabled":true}"#)?
+    assert decoded.get("query")?.get("filter")?.get("a")?.as_str() == .Some("x&y")
+    assert decoded.get("headers")?.get("X-Object")? == std.json.Value.parse(r#"{"a":1,"b":2}"#)?
+    assert decoded.get("headers")?.get("X-Array")? == json.strings(["a", "b"])
+    assert decoded.get("query")?.get("json")? == std.json.Value.parse(r#"[{"nested":[1,true]}]"#)?
+    let parameters = std.json.Value.parse(router.openapi())?.get("paths")?.get("/values/{ids}")?.get("get")?.get("parameters")?
+    assert parameters.at(0)?.get("schema")?.get("type")?.as_str() == .Some("array")
+    assert parameters.at(0)?.get("style")?.as_str() == .Some("simple")
+    assert parameters.at(3)?.get("schema")?.get("properties")?.get("limit")?.get("type")?.as_str() == .Some("integer")
+    assert parameters.at(4)?.get("style")?.as_str() == .Some("deepObject")
+    assert parameters.at(4)?.get("schema")?.get("additionalProperties")?.get("type")?.as_str() == .Some("string")
+    assert parameters.at(7)?.get("content")?.get("application/json")?.get("schema")?.get("type")?.as_str() == .Some("array")
+    assert (try parameters.at(7)?.get("schema")).is_err()
+}
+
+test "object binding presence, primitive types, duplicate keys and required fields are validated" {
+    let router = composites()?
+    for query in ["settings=limit", "settings=unknown,x", "settings=enabled,true", "settings=limit,1,limit,2", "settings=limit,nope", "many=-1", "filter[x]=a&filter[x]=b"] {
+        assert send(router, .Get, "/values/1?json=null&$query").status == 400
+    }
+    assert send(router, .Get, "/values/1?json=%7B").status == 400
+    assert send(router, .Get, "/values/1?json=null%20true").status == 400
+    assert send(router, .Get, "/values/1?json=null", "X-Object: missing-equals\r\n").status == 400
+    assert send(router, .Get, "/values/1").status == 400
+    let empty = send(router, .Get, "/values/1?json=null&tags=")
+    assert std.json.Value.parse(response_text(empty))?.get("query")?.get("tags")?.len() == 0
+    let object = send(router, .Get, "/objects?name=Alice&age=42&deep[count]=3")
+    assert object.status == 200
+    let decoded = std.json.Value.parse(response_text(object))?
+    assert decoded.get("query")?.get("form")?.get("age")?.as_u64() == .Some(42)
+    assert decoded.get("query")?.get("deep")?.get("count")?.as_u64() == .Some(3)
+    assert send(router, .Get, "/objects?name=Alice").status == 400
+    assert send(router, .Get, "/objects?deep[unknown]=3").status == 400
+}
+
+test "schema map bytes and date-time helpers preserve Go schema shapes" {
+    assert Schema.map(Schema.array(Schema.integer())).value().get("additionalProperties")?.get("type")?.as_str() == .Some("array")
+    assert Schema.bytes().value().get("format")?.as_str() == .Some("byte")
+    assert Schema.date_time().value().get("format")?.as_str() == .Some("date-time")
+    assert Schema.int32().value().get("format")?.as_str() == .Some("int32")
+    assert Schema.int64().value().get("format")?.as_str() == .Some("int64")
+    assert Schema.float32().value().get("format")?.as_str() == .Some("float")
+    assert Schema.float64().value().get("format")?.as_str() == .Some("double")
+    let invalid_api = Api.new(Info { title: "Invalid composite", version: "1" })
+    invalid_api.register(Route { method: .Get, path: "/invalid", operation_id: "invalid", bindings: [Binding { name: "map", location: .Query, shape: .Map, explode: true }] })
+    assert compile_rejected(invalid_api)
+}
+
+test "typed native JSON bindings accept nested array and object parameters and bodies" {
+    let input = Input { path: json.object([]), headers: json.object([]),
+        query: json.object([("values", std.json.Value.parse(r#"[{"a":[1,2]}]"#)?)]),
+        body: std.json.Value.parse(r#"{"list":[{"a":1}],"bytes":"aGk="}"#)?,
+    }
+    let values = input.parameter<Vec<Map<str, Vec<i64>>>>(.Query, "values")?
+    assert values[0].get("a")? == [1, 2]
+    let body = input.decode<std.json.Value>()?
+    assert body.get("list")?.at(0)?.get("a")?.as_i64() == .Some(1)
+}

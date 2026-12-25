@@ -1,0 +1,61 @@
+namespace irc.xdcc
+
+pub struct Bot {
+    packs: Map<u64, Pack> = Map.new<u64, Pack>(), active: Map<u64, u64> = Map.new<u64, u64>(),
+    max_slots: u64 = 5, next_id: u64 = 0,
+}
+pub struct Reservation { id: u64, pack: Pack }
+
+pub fn Bot.add(mut bot: Bot, pack: Pack) fails { irc.Error } {
+    if pack.number == 0 || pack.filename.is_empty() || !irc.safe(pack.filename) || bot.packs.contains(pack.number) { fail irc.Error.InvalidConfig }
+    let _ = irc.line("NOTICE", ["nick", "#${pack.number} ${pack.gets}x [${if pack.size is .Some(n) { format_size(n) } else { "???" }}] ${pack.filename}"])?
+    bot.packs.insert(pack.number, pack.clone())
+}
+
+pub fn Bot.remove(mut bot: Bot, number: u64) -> bool { bot.packs.remove(number).is_some() }
+
+pub fn Bot.list_messages(bot: Bot) -> Vec<str> {
+    let out: Vec<str> = ["Packs: ${bot.packs.len()}  Slots: ${bot.active.len()}/${bot.max_slots}"]
+    for number in bot.packs.keys_view() {
+        if bot.packs.lookup(number) is .Some(pack) {
+            let size = if pack.size is .Some(n) { format_size(n) } else { "???" }
+            out.push("#${number} ${pack.gets}x [${size}] ${pack.filename}")
+        }
+    }
+    out
+}
+
+/// Reserve before opening the DCC listener. Always finish on success or failure.
+pub fn Bot.reserve(mut bot: Bot, number: u64) -> Reservation fails { irc.Error } {
+    if bot.active.len() >= bot.max_slots { fail irc.Error.NoSlots }
+    let pack = try { bot.packs.get(number)? } catch { std.NotFound { .. } => fail irc.Error.PackNotFound }
+    if bot.next_id == 18446744073709551615 { fail irc.Error.SessionLimit }
+    let id = bot.next_id
+    bot.next_id = bot.next_id + 1
+    bot.active.insert(id, number)
+    Reservation { id, pack: move pack }
+}
+
+pub fn Bot.finish(mut bot: Bot, id: u64, success: bool) fails { irc.Error } {
+    let .Some(number) = bot.active.remove(id) else { fail irc.Error.UnknownMember }
+    if success {
+        if bot.packs.lookup(number) is .Some(pack) {
+            let updated = pack.clone()
+            if updated.gets < 18446744073709551615 { updated.gets = updated.gets + 1 }
+            bot.packs.insert(number, move updated)
+        }
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Request { List, Send(u64) }
+pub fn parse_request(text: str) -> Request fails { irc.Error } {
+    let parts = irc.words(irc.upper(text))
+    if parts.len() == 2 && parts[0] == "XDCC" && parts[1] == "LIST" { return .List }
+    if parts.len() == 3 && parts[0] == "XDCC" && parts[1] == "SEND" {
+        let value = parts[2]
+        let number = irc.dcc.uint(if value.starts_with("#") { value[1..value.len()] } else { value })?
+        if number > 0 { return .Send(number) }
+    }
+    fail irc.Error.Malformed
+}

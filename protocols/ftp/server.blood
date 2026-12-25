@@ -1,0 +1,340 @@
+namespace ftp.server
+
+pub struct Account { name: str, password: str, home: str = "" }
+pub struct Config {
+    banner: str = "Blood FTP ready",
+    accounts: Vec<Account> = [],
+    anonymous: bool = false,
+    allow_cleartext_password: bool = false,
+    timeout_ms: u64 = 30000,
+    max_transfer: u64 = 16777216,
+    tls_server: Option<tls.TlsServer> = .None,
+    implicit_tls: bool = false,
+    tls_enabled: bool = false,
+    welcome_message: str = "Login successful",
+    passive_port_start: u16 = 0,
+    passive_port_end: u16 = 0,
+}
+
+pub fn Config.close(move config: Config) {
+    match move config.tls_server { .Some(server) => server.close(), .None => () }
+}
+
+priv struct Session {
+    stream: ftp.io.Stream,
+    buffer: std.bytes.Bytes = std.bytes.Bytes.new(),
+    local: std.sys.SocketAddr,
+    remote: std.sys.SocketAddr,
+    passive: Option<std.os.Fd> = .None,
+    active: Option<std.sys.SocketAddr> = .None,
+    user: str = "",
+    logged: bool = false,
+    identity: ftp.fs.User = ftp.fs.User { name: "" },
+    cwd: str = "/",
+    rename_from: str = "",
+    restart: u64 = 0,
+    binary: bool = false,
+    pbsz: bool = false,
+    protected: bool = false,
+}
+
+/// Bind a non-blocking FTP listener. Tests use loopback and ephemeral ports only.
+pub fn listen(address: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(address, std.sys.ListenOptions {})?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    fd
+}
+
+/// Serve exactly one accepted session. The caller owns concurrency, shutdown and listener lifetime.
+pub fn serve_one(listener: std.os.Fd, config: Config, mut store: ftp.store.Store)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.os.Libc } fails { ftp.Error, std.sys.IoError, tls.Error, std.os.Errno } {
+    let memory = std.sync.Shared.new_mutex(store.clone())
+    defer restore_memory(mut store, move memory)
+    let shared = memory.share()
+    provide { ftp.fs.MemoryBackend(move shared), StaticAuth, NoTls } { serve_backend(listener, config)? }
+}
+
+priv fn restore_memory(mut store: ftp.store.Store, move memory: std.sync.Shared<std.sync.Mutex<ftp.store.Store>>) {
+    store = memory.with_mutex { mut fs => fs.clone() }
+    ftp.fs.release_memory(move memory)
+}
+
+pub fn serve_backend(listener: std.os.Fd, config: Config)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.os.Libc, ftp.fs.Backend, Auth, Tls } fails { ftp.Error, std.sys.IoError, tls.Error, std.os.Errno } {
+    let _checked = ftp.Reply.new(220, config.banner).format()?
+    let until = ftp.io.deadline(config.timeout_ms)?
+    let fd = accept(listener, until)?
+    serve_connection(move fd, config)?
+}
+
+pub fn serve_connection(move fd: std.os.Fd, config: Config)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.os.Libc, ftp.fs.Backend, Auth, Tls } fails { ftp.Error, std.sys.IoError, tls.Error, std.os.Errno } {
+    let session = Session.new(move fd)?
+    defer session.close()
+    if config.implicit_tls {
+        upgrade(mut session.stream, config)?
+    }
+    session.reply(ftp.Reply.new(220, config.banner), config)?
+    loop {
+        let command: Option<ftp.Command> = try { .Some(session.read_command(config)?) } catch { ftp.Error.Closed => .None, _ => ? }
+        if command is .Some(value) { if !session.dispatch(value, config)? { break } }
+        else { break }
+    }
+}
+
+priv fn Session.new(move fd: std.os.Fd) -> Session needs { std.sys.Net, std.os.Libc } fails { std.os.Errno } {
+    errdefer std.sys.Net.close_quiet(move fd)
+    let local = ftp.io.socket_address(fd, false)?
+    let remote = ftp.io.socket_address(fd, true)?
+    Session { stream: ftp.io.Stream.new(move fd), local, remote }
+}
+
+priv fn Session.close(move session: Session) needs { std.sys.Net } {
+    session.stream.close()
+    match move session.passive { .Some(fd) => std.sys.Net.close_quiet(move fd), .None => () }
+}
+
+priv fn Session.reply(mut session: Session, reply: ftp.Reply, config: Config)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ftp.Error, std.sys.IoError, tls.Error } {
+    let raw = reply.format()?
+    session.stream.send(std.bytes.of_str(raw), ftp.io.deadline(config.timeout_ms)?)?
+}
+
+priv fn Session.read_command(mut session: Session, config: Config) -> ftp.Command
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ftp.Error, std.sys.IoError, tls.Error } {
+    let until = ftp.io.deadline(config.timeout_ms)?
+    loop {
+        let at: u64 = 0
+        let text: Option<str> = try { .Some(ftp.line(session.buffer, mut at)?) } catch { ftp.Error.Incomplete => .None, _ => ? }
+        if text is .Some(value) { session.buffer.consume(at); return ftp.parse(value)? }
+        if session.buffer.len() >= 65536 { fail .TooLarge }
+        let room = 65536 - session.buffer.len()
+        if session.stream.read_some(mut session.buffer, room, until)? == 0 {
+            if !session.buffer.is_empty() { fail .Malformed }
+            fail .Closed
+        }
+    }
+}
+
+priv fn Session.dispatch(mut session: Session, command: ftp.Command, config: Config) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.os.Libc, ftp.fs.Backend, Auth, Tls } fails { ftp.Error, std.sys.IoError, tls.Error, std.os.Errno } {
+    let name = command.name
+    let arg = command.arg
+    let reply = ftp.Reply.new(502, "Command not implemented")
+    if name == "QUIT" { session.reply(ftp.Reply.new(221, "Goodbye"), config)?; return false }
+    if name == "USER" {
+        session.clear_data()
+        session.user = arg.clone()
+        session.logged = false
+        session.cwd = "/"
+        session.rename_from = ""
+        session.restart = 0
+        reply = ftp.Reply.new(331, "Password required")
+    } else if name == "PASS" {
+        if session.user.is_empty() { reply = ftp.Reply.new(503, "Send USER first") }
+        else if !config.allow_cleartext_password && !session.stream.is_secure() { reply = ftp.Reply.new(534, "TLS required") }
+        else {
+            let user = Auth.authenticate(config, session.user, arg)?
+            session.logged = user.is_some()
+            if user is .Some(identity) { session.identity = identity.clone() }
+            reply = ftp.Reply.new(if session.logged { 230 } else { 530 }, if session.logged { config.welcome_message.clone() } else { "Login incorrect" })
+        }
+    } else if name == "NOOP" { reply = ftp.Reply.new(200, "NOOP ok") }
+    else if name == "SYST" { reply = ftp.Reply.new(215, "UNIX Type: L8") }
+    else if name == "FEAT" {
+        let features: Vec<str> = ["Features:", " EPSV", " UTF8", " SIZE", " MDTM", " REST STREAM"]
+        if config.tls_enabled || config.tls_server.is_some() { features.push(" AUTH TLS"); features.push(" PBSZ"); features.push(" PROT") }
+        features.push("End")
+        reply = ftp.Reply { code: 211, lines: move features }
+    }
+    else if name == "AUTH" && std.text.eq_ignore_ascii_case(arg, "TLS") {
+        if session.stream.is_secure() || !session.buffer.is_empty() { reply = ftp.Reply.new(503, "Invalid TLS upgrade state") }
+        else if config.tls_enabled || config.tls_server.is_some() {
+            session.reply(ftp.Reply.new(234, "Begin TLS"), config)?
+            upgrade(mut session.stream, config)?
+            session.clear_data()
+            session.logged = false
+            session.user = ""
+            return true
+        }
+    } else if name == "PBSZ" {
+        if session.stream.is_secure() && arg == "0" { session.pbsz = true; reply = ftp.Reply.new(200, "PBSZ 0") }
+        else { reply = ftp.Reply.new(503, "TLS and PBSZ 0 required") }
+    } else if name == "PROT" {
+        if session.stream.is_secure() && session.pbsz && (std.text.eq_ignore_ascii_case(arg, "P") || std.text.eq_ignore_ascii_case(arg, "C")) { session.protected = std.text.eq_ignore_ascii_case(arg, "P"); reply = ftp.Reply.new(200, "Protection set") }
+        else { reply = ftp.Reply.new(503, "TLS and PBSZ 0 required") }
+    } else if !session.logged { reply = ftp.Reply.new(530, "Login required") }
+    else if name == "PWD" { reply = ftp.Reply.new(257, quote(session.cwd)) }
+    else if name == "TYPE" {
+        if std.text.eq_ignore_ascii_case(arg, "I") || std.text.eq_ignore_ascii_case(arg, "A") { session.binary = std.text.eq_ignore_ascii_case(arg, "I"); reply = ftp.Reply.new(200, "Type set") }
+        else { reply = ftp.Reply.new(504, "Unsupported representation") }
+    } else if name == "OPTS" && std.text.eq_ignore_ascii_case(arg, "UTF8 ON") { reply = ftp.Reply.new(200, "UTF8 enabled") }
+    else if name == "EPSV" || name == "PASV" { session.passive_reply(name, config)?; return true }
+    else if name == "PORT" || name == "EPRT" {
+        let target: Option<std.sys.SocketAddr> = try {
+            let address = if name == "EPRT" { ftp.passive.parse_eprt(arg)? }
+                else {
+                    let parsed = ftp.passive.parse_port(arg)?
+                    try { std.sys.SocketAddr.parse_ip(parsed.host, parsed.port)? } catch { std.Malformed { .. } => fail ftp.Error.Malformed }
+                }
+            if address.ip() != session.remote.ip() || address.port() < 1024 { fail ftp.Error.State }
+            .Some(address)
+        } catch { ftp.Error.Malformed | ftp.Error.State => .None, _ => ? }
+        if target is .Some(address) { session.clear_data(); session.active = .Some(address); reply = ftp.Reply.new(200, "Active endpoint set") }
+        else { reply = ftp.Reply.new(501, "Active endpoint must be the control peer on an unprivileged port") }
+    }
+    else if name == "LIST" || name == "NLST" || name == "RETR" || name == "STOR" || name == "APPE" {
+        if !session.binary && session.restart != 0 { session.restart = 0; reply = ftp.Reply.new(504, "REST requires TYPE I") }
+        else {
+            try { session.transfer(name, arg, config)? } catch {
+                ftp.Error.Limit => session.reply(ftp.Reply.new(552, "Storage unavailable or transfer exceeds limits"), config)?,
+                ftp.Error.State | ftp.Error.Malformed => session.reply(ftp.Reply.new(550, "File unavailable"), config)?,
+                _ => session.reply(ftp.Reply.new(426, "Transfer failed"), config)?,
+            }
+            return true
+        }
+    } else {
+        let result: Option<ftp.Reply> = try { .Some(session.file_command(name, arg)?) } catch {
+            ftp.Error.State | ftp.Error.Malformed | ftp.Error.Limit | std.sys.IoError { .. } | std.os.Errno { .. } => .None, _ => ?,
+        }
+        reply = result ?? ftp.Reply.new(550, "File unavailable")
+    }
+    session.reply(reply, config)?
+    true
+}
+
+priv fn Session.file_command(mut session: Session, name: str, arg: str) -> ftp.Reply needs { std.sys.Clock, ftp.fs.Backend } fails { ftp.Error, std.sys.IoError, std.os.Errno } {
+    if name == "REST" {
+        let offset = try { std.num.parse_u64(arg)? } catch { std.Malformed { .. } | std.Overflow { .. } => fail .Malformed }
+        session.restart = offset
+        return ftp.Reply.new(350, "Restart offset set")
+    }
+    let path = ftp.store.resolve(session.cwd, if name == "CDUP" { ".." } else { arg })?
+    if name == "CWD" || name == "CDUP" {
+        if !ftp.fs.Backend.stat(session.identity, path)?.directory { fail .State }
+        session.cwd = path.clone()
+    } else if name == "MKD" { ftp.fs.Backend.mkdir(session.identity, path, std.sys.Clock.wall())?; return ftp.Reply.new(257, "${quote(path)} created") }
+    else if name == "RMD" { ftp.fs.Backend.remove(session.identity, path, true)? }
+    else if name == "DELE" { ftp.fs.Backend.remove(session.identity, path, false)? }
+    else if name == "RNFR" { let _found = ftp.fs.Backend.stat(session.identity, path)?; session.rename_from = path.clone(); return ftp.Reply.new(350, "Send RNTO") }
+    else if name == "RNTO" {
+        if session.rename_from.is_empty() { return ftp.Reply.new(503, "Send RNFR first") }
+        let from = session.rename_from.clone()
+        session.rename_from = ""
+        ftp.fs.Backend.rename(session.identity, from, path)?
+    } else if name == "SIZE" {
+        let entry = ftp.fs.Backend.stat(session.identity, path)?
+        if entry.directory { fail .State }
+        return ftp.Reply.new(213, "${entry.size}")
+    } else if name == "MDTM" { return ftp.Reply.new(213, std.time.format_civil(std.time.utc(ftp.fs.Backend.stat(session.identity, path)?.modified), "%Y%m%d%H%M%S")) }
+    else { return ftp.Reply.new(502, "Command not implemented") }
+    ftp.Reply.new(250, "Requested action completed")
+}
+
+priv fn Session.passive_reply(mut session: Session, name: str, config: Config)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ftp.Error, std.sys.IoError, tls.Error } {
+    if name == "PASV" && !session.local.is_v4() { session.reply(ftp.Reply.new(522, "Use EPSV for IPv6"), config)?; return }
+    let listener = passive_listener(session.local, config)?
+    errdefer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let text = if name == "EPSV" { "Entering Extended Passive Mode (|||${port}|)" }
+        else { "Entering Passive Mode (${ftp.passive.format_port(session.local.ip().text(), port)?})" }
+    session.reply(ftp.Reply.new(if name == "EPSV" { 229 } else { 227 }, text), config)?
+    let old = move session.passive
+    match move old { .Some(fd) => std.sys.Net.close_quiet(move fd), .None => () }
+    session.passive = .Some(move listener)
+    session.active = .None
+}
+
+priv fn Session.transfer(mut session: Session, name: str, arg: str, config: Config)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.os.Libc, ftp.fs.Backend, Tls } fails { ftp.Error, std.sys.IoError, tls.Error, std.os.Errno } {
+    let path = ftp.store.resolve(session.cwd, arg)?
+    let offset = session.restart
+    session.restart = 0
+    let outbound = std.bytes.Bytes.new()
+    if name == "RETR" {
+        let file = try { ftp.fs.Backend.read(session.identity, path, config.max_transfer)? }
+            catch { std.sys.IoError { .. } | std.os.Errno { .. } => fail .State, _ => ? }
+        if offset > file.len() { fail .State }
+        if session.binary { outbound.push_bytes(file[offset..file.len()]) }
+        else { outbound.push_bytes(ftp.ascii.encode(file, config.max_transfer)?) }
+    } else if name == "LIST" || name == "NLST" {
+        let entries = try { ftp.fs.Backend.list(session.identity, path)? }
+            catch { std.sys.IoError { .. } | std.os.Errno { .. } => fail .State, _ => ? }
+        for entry in entries {
+            let basename = entry.path[(entry.path.rfind("/") ?? 0) + 1..entry.path.len()]
+            if name == "NLST" { outbound.push_str("${basename}\r\n") }
+            else { outbound.push_str("${if entry.directory { "drwxr-xr-x" } else { "-rw-r--r--" }} 1 ftp ftp ${entry.size} ${std.time.format_civil(std.time.utc(entry.modified), "%b %e %H:%M")} ${basename}\r\n") }
+        }
+    }
+    if outbound.len() > config.max_transfer { fail .Limit }
+    let until = ftp.io.deadline(config.timeout_ms)?
+    let active = session.active
+    session.active = .None
+    let data = if active is .Some(address) { ftp.io.connect(address, config.timeout_ms)? }
+        else {
+            let passive = move session.passive
+            session.passive = .None
+            let .Some(listener) = move passive else { session.reply(ftp.Reply.new(425, "Use EPSV first"), config)?; return }
+            defer std.sys.Net.close_quiet(move listener)
+            accept_data(listener, session.remote, until)?
+        }
+    defer data.close()
+    session.reply(ftp.Reply.new(150, "Opening binary data connection"), config)?
+    if session.protected {
+        upgrade(mut data, config)?
+    }
+    if name == "STOR" || name == "APPE" {
+        let body = std.bytes.Bytes.new()
+        loop {
+            let n = data.read_some(mut body, 16384, until)?
+            if body.len() > config.max_transfer { fail .Limit }
+            if n == 0 { break }
+        }
+        data.finish(until)?
+        let bytes = if session.binary { body.into_vec() } else { ftp.ascii.decode(body)? }
+        try { ftp.fs.Backend.put(session.identity, path, bytes, name == "APPE", std.sys.Clock.wall())? }
+            catch { _ => fail ftp.Error.Limit }
+    } else {
+        data.send(outbound, until)?
+        data.finish(until)?
+    }
+    session.reply(ftp.Reply.new(226, "Transfer complete"), config)?
+}
+
+priv fn passive_listener(local: std.sys.SocketAddr, config: Config) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError, ftp.Error } {
+    if config.passive_port_start == 0 && config.passive_port_end == 0 { return listen(local.with_port(0))? }
+    if config.passive_port_start < 1024 || config.passive_port_end < config.passive_port_start { fail .Malformed }
+    for port in config.passive_port_start.to_u64()..=config.passive_port_end.to_u64() {
+        let result: Option<std.os.Fd> = try listen(local.with_port(port.to_u16()))
+        match move result { .Some(fd) => return move fd, .None => () }
+    }
+    fail std.sys.io(.WouldBlock, "no passive port available")
+}
+
+priv fn accept(listener: std.os.Fd, until: u64) -> std.os.Fd needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    loop {
+        ftp.io.wait(listener.borrow(), false, until)?
+        let accepted: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(listener)?) } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => .None, _ => ?,
+        }
+        match move accepted { .Some(fd) => return move fd, .None => () }
+    }
+}
+
+priv fn accept_data(listener: std.os.Fd, remote: std.sys.SocketAddr, until: u64) -> ftp.io.Stream
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } fails { ftp.Error, std.sys.IoError, std.os.Errno } {
+    let fd = accept(listener, until)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    if ftp.io.socket_address(fd, true)?.ip() != remote.ip() { fail .State }
+    ftp.io.Stream.new(move fd)
+}
+
+priv fn Session.clear_data(mut session: Session) needs { std.sys.Net } {
+    let old = move session.passive
+    match move old { .Some(fd) => std.sys.Net.close_quiet(move fd), .None => () }
+    session.passive = .None
+    session.active = .None
+}
+priv fn quote(path: str) -> str { "\"${path.replace("\"", "\"\"")}\"" }

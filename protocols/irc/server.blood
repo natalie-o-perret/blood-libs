@@ -1,0 +1,90 @@
+namespace irc.server
+
+@derive(Copy, Eq)
+pub enum Auth { Unverified, Pending, Verified }
+@derive(Eq)
+pub enum AuthRequest { NoAuth, Verify(str), VerifyPlain { authzid: str, user: str, password: str } }
+@derive(Eq)
+pub struct State {
+    server: str, nick: str = "", user: str = "", phase: irc.client.Phase = .Registering,
+    auth: Auth = .Unverified, cap_pending: bool = false,
+    full_commands: bool = false,
+    advertised: Map<str, str> = Map.new<str, str>(), capabilities: Set<str> = Set.new<str>(), cap_version: u64 = 0,
+    secure: bool = false, account: str = "", sasl_pending: bool = false, sasl_buffer: str = "",
+}
+@derive(Eq)
+pub struct Output { state: State, send: Vec<str> = [], forward: Vec<str> = [], auth: AuthRequest = .NoAuth }
+
+pub fn start(server: str) -> State fails { irc.Error } {
+    if server.is_empty() || server.len() > 63 { fail irc.Error.InvalidConfig }
+    for b in std.bytes.of_str(server) {
+        if !(b >= 65 && b <= 90 || b >= 97 && b <= 122 || b >= 48 && b <= 57 || b == 46 || b == 45) { fail irc.Error.InvalidConfig }
+    }
+    State { server: server.clone() }
+}
+
+pub fn reply(state: State, command: str, params: Vec<str>) -> str fails { irc.Error } {
+    let all: Vec<str> = [if state.nick.is_empty() { "*" } else { state.nick.clone() }]
+    for p in params { all.push(p.clone()) }
+    irc.sourced(state.server, command, all)?
+}
+
+priv fn finish(state: State) -> Output fails { irc.Error } {
+    let out = Output { state: state.clone() }
+    if state.phase == .Registering && state.auth == .Verified && !state.nick.is_empty() && !state.user.is_empty() && !state.cap_pending {
+        out.state.phase = .Ready
+        out.send = [reply(state, "001", ["Welcome to the session"])?, reply(state, "376", ["End of /MOTD command"])?]
+    }
+    out
+}
+
+pub fn authorise(state: State, accepted: bool) -> Output fails { irc.Error } {
+    if state.auth != .Pending || state.phase != .Registering { fail irc.Error.InvalidPhase }
+    let next = state.clone()
+    next.auth = if accepted { .Verified } else { .Unverified }
+    if accepted { finish(next)? } else { next.phase = .Closed; Output { state: move next, send: ["ERROR :Access denied"] } }
+}
+
+pub fn receive(state: State, raw: str) -> Output fails { irc.Error } {
+    if state.phase == .Closed { fail irc.Error.Closed }
+    let msg = irc.read(raw)?
+    if msg.prefix.is_some() { fail irc.Error.InvalidLine }
+    let out = Output { state: state.clone() }
+    match msg.command {
+        "QUIT" => out.state.phase = .Closed,
+        "PING" => {
+            if msg.params.len() != 1 || msg.param(0).is_empty() { fail irc.Error.InvalidLine }
+            if state.full_commands && state.phase == .Ready { out.forward.push(irc.line("PING", msg.params)?) }
+            else { out.send.push(irc.line("PONG", msg.params)?) }
+        },
+        "PONG" => {},
+        "CAP" => return cap(state, msg.params)?,
+        "AUTHENTICATE" => return authenticate(state, msg.params)?,
+        "PASS" | "USER" if state.phase == .Ready => out.send.push(reply(state, "462", ["Already registered"])?),
+        "PASS" => {
+            if msg.params.len() != 1 || state.auth == .Pending { fail irc.Error.InvalidLine }
+            out.state.auth = .Pending
+            out.auth = .Verify(msg.param(0))
+        },
+        "NICK" => {
+            if msg.params.len() != 1 { fail irc.Error.InvalidLine }
+            if !irc.valid_nick(msg.param(0)) { out.send.push(reply(state, "432", [msg.param(0), "Erroneous nickname"])?) }
+            else if state.phase != .Ready { out.state.nick = msg.param(0); return finish(out.state)? }
+            else { out.forward.push(irc.line("NICK", msg.params)?) }
+        },
+        "USER" if msg.params.len() == 4 && !msg.param(0).is_empty() => { out.state.user = msg.param(0); return finish(out.state)? },
+        _ if state.phase != .Ready => out.send.push(reply(state, "451", ["Not registered"])?),
+        "JOIN" | "PART" | "PRIVMSG" | "NOTICE" | "TOPIC" | "NAMES" | "WHO" | "WHOIS" | "MODE" | "AWAY" | "LOGOUT" => out.forward.push(irc.line(msg.command, msg.params)?),
+        "INVITE" | "KICK" | "LIST" | "WHOWAS" | "OPER" | "KILL" | "WALLOPS" | "CHATHISTORY" | "TAGMSG" | "SETNAME" | "MONITOR" | "USERHOST" | "ISON" | "MOTD" | "LUSERS" | "VERSION" | "TIME" | "ADMIN" | "INFO" | "STATS" if state.full_commands => out.forward.push(irc.line(msg.command, msg.params)?),
+        _ => out.send.push(reply(state, "421", [msg.command.clone(), "Unknown command"])?),
+    }
+    if state.full_commands && !out.forward.is_empty() {
+        let forwarded = msg.clone()
+        forwarded.tags.clear()
+        for key in msg.tags.keys_view() {
+            if key.starts_with("+") && state.capabilities.contains("message-tags") || key == "label" && state.capabilities.contains("labeled-response") { forwarded.tags.insert(key.clone(), msg.tags.get(key) ?? "") }
+        }
+        out.forward = [irc.format(forwarded)]
+    }
+    out
+}

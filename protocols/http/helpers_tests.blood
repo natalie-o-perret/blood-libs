@@ -1,0 +1,71 @@
+namespace http_helpers
+
+test "forms preserve order, repeated fields and UTF-8" {
+    let pairs: Vec<(str, str)> = [("q", "a b+é"), ("q", ""), ("", "=")]
+    assert form.encode(pairs) == "q=a+b%2B%C3%A9&q=&=%3D"
+    assert form.decode(form.encode(pairs))? == pairs
+    assert form.decode("x=1&x=2&flag&empty=&=x&&")? == [("x", "1"), ("x", "2"), ("flag", ""), ("empty", ""), ("", "x")]
+    assert form.decode("x=%c3%a9+%2B")? == [("x", "é +")]
+    let binary: Vec<(str, str)> = [("a&b", "c=d?#/\u{0}"), ("emoji", "🙂"), ("q", "雪")]
+    assert form.decode(form.encode(binary))? == binary
+}
+
+test "forms reject malformed escapes, UTF-8 and excessive input" {
+    for value in ["x=%", "x=%0", "x=%GG", "x=%ff", "x=%C0%AF"] {
+        assert (try form.decode(value)).is_err()
+    }
+    assert (try form.decode(std.text.repeat("x", 65537))).is_err()
+}
+
+test "Link fields keep quoted delimiters and relation order" {
+    let items = links.parse("</pets?page=2>; rel=\"next\", </pets?page=9>; rel=last")?
+    assert items[0].relations == ["next"]
+    assert items[1].relations == ["last"]
+    let quoted = links.parse("<https://example.test/a,b>; title=\"one,two; rel=ignored\"; rel=\"next last\"")?
+    assert quoted[0] == links.Link { uri: "https://example.test/a,b", relations: ["next", "last"] }
+    assert links.parse("")?.is_empty()
+    assert links.parse("</x>; title=\"escaped \\\" quote\"; rel=prev")?[0].relations == ["prev"]
+}
+
+test "Link fields reject malformed or injected input" {
+    for value in ["broken", "</x", "</x>; title=\"open", "</x>; rel=next; rel=last", "</x>; rel=\"\"; rel=last", "</x>junk", "</x>\r\nX: bad"] {
+        assert (try links.parse(value)).is_err()
+    }
+    assert (try links.parse(std.text.repeat("x", 65537))).is_err()
+}
+
+test "retry is safe, deterministic and saturates delays" {
+    assert retry.method("get", false) && !retry.method("POST", false) && retry.method("POST", true)
+    for code in [408u16, 429, 500, 502, 503, 504] { assert retry.status(code) }
+    assert !retry.status(501) && !retry.status(404)
+    assert retry.delay([("Retry-After", "999")], 0, 300000, 0) == 300000
+    assert retry.delay([("Retry-After", "0")], 0, 300000, 0) == 0
+    assert retry.delay([("X-Retry-In", "2")], 0, 300000, 0) == 2000
+    assert retry.delay([], 1000000, 300000, 0) == 15000
+    assert retry.delay([("Retry-After", "18446744073709551615")], 0, 300000, 0) == 300000
+    assert retry.delay([], 0, 0, 99) == 0
+}
+
+test "OpenAPI path styles and dot-segment safety" {
+    assert parameters.path("id", "simple", false, .Scalar("a/b +é"))? == "a%2Fb%20+%C3%A9"
+    assert parameters.path("id", "label", true, .Array(["a", "b"]))? == ".a.b"
+    assert parameters.path("id", "matrix", true, .Array(["a/b", "c"]))? == ";id=a%2Fb;id=c"
+    assert parameters.path("id", "simple", true, .Object([("x", "a/b"), ("y", "2")]))? == "x=a%2Fb,y=2"
+    assert (try parameters.path("id", "simple", false, .Scalar(".."))).is_err()
+    assert (try parameters.path("id", "label", false, .Scalar("."))).is_err()
+    assert (try parameters.path("id", "broken", false, .Scalar("x"))).is_err()
+}
+
+test "OpenAPI query, header, cookies and escaped arrays" {
+    assert parameters.query("tag", "form", true, .Array(["a b", "c"]))? == [("tag", "a b"), ("tag", "c")]
+    assert parameters.query("q", "deepObject", false, .Object([("a", "1")]))? == [("q[a]", "1")]
+    assert parameters.query("tag", "pipeDelimited", false, .Array(["a", "b"]))? == [("tag", "a|b")]
+    assert parameters.query("x", "deepObject", true, .Array(["1", "2"]))? == [("x[]", "1"), ("x[]", "2")]
+    assert parameters.header(true, .Object([("a", "1"), ("b", "2")]))? == "a=1,b=2"
+    assert parameters.cookies("tag", true, .Array(["a b", "c"]))? == ["tag=a+b", "tag=c"]
+    assert parameters.array(["a\\,b, c"]) == ["a,b", "c"]
+    assert parameters.array(["a,b", "c"]) == ["a,b", "c"]
+    assert parameters.array(["a\\b"]) == ["a\\b"]
+    assert (try parameters.query("x", "broken", false, .Scalar("x"))).is_err()
+    assert (try parameters.header(false, .Scalar("x\r\nInjected: yes"))).is_err()
+}

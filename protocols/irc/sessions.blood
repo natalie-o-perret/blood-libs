@@ -1,0 +1,91 @@
+namespace irc.sessions
+
+// shortcut: replay has no delivery cursor, add acknowledgements before promising exactly-once delivery.
+
+@derive(Eq)
+pub enum Owner { Transient, Account(str) }
+@derive(Eq)
+pub struct State {
+    room: irc.room.State = irc.room.State {}, accounts: Map<str, u64> = Map.new<str, u64>(),
+    connections: Map<u64, u64> = Map.new<u64, u64>(), history: Map<u64, Vec<str>> = Map.new<u64, Vec<str>>(), next_id: u64 = 0,
+}
+@derive(Eq)
+pub struct Output { state: State, deliveries: Vec<irc.room.Delivery> = [] }
+pub struct Attachment { state: State, nick: str, replay: Vec<str> }
+
+pub fn replay(state: State, member: u64) -> Vec<str> fails { irc.Error } {
+    let stored = try { state.room.members.get(member)? } catch { std.NotFound { .. } => fail irc.Error.UnknownMember }
+    let out: Vec<str> = []
+    if stored.joined {
+        out.push(irc.sourced(irc.room.source(stored.nick), "JOIN", ["#roc"])?)
+        for item in irc.room.names(state.room, member)? { out.push(item.line.clone()) }
+        for item in irc.room.receive(state.room, member, "TOPIC #roc")?.deliveries { out.push(item.line.clone()) }
+    }
+    for text in state.history.get(member) ?? [] { out.push(text.clone()) }
+    out
+}
+
+/// Call only after authenticating the owner outside this core.
+pub fn attach(state: State, connection: u64, owner: Owner, requested: str) -> Attachment fails { irc.Error } {
+    if state.connections.contains(connection) { fail irc.Error.AlreadyAttached }
+    let out = state.clone()
+    if owner is .Account(name) {
+        if name.is_empty() || name.len() > 128 || !irc.safe(name) { fail irc.Error.InvalidAccount }
+        if state.accounts.lookup(name) is .Some(member) {
+            for id in state.connections.keys_view() { if (state.connections.get(id) ?? 18446744073709551615) == member { fail irc.Error.AlreadyAttached } }
+            let stored = try { state.room.members.get(member)? } catch { std.NotFound { .. } => fail irc.Error.UnknownMember }
+            out.connections.insert(connection, member)
+            return Attachment { state: move out, nick: stored.nick.clone(), replay: replay(state, member)? }
+        }
+    }
+    if state.next_id == 18446744073709551615 { fail irc.Error.SessionLimit }
+    out.room = irc.room.add(state.room, state.next_id, requested)?
+    out.connections.insert(connection, state.next_id)
+    if owner is .Account(name) { out.accounts.insert(name.clone(), state.next_id) }
+    out.next_id = state.next_id + 1
+    Attachment { state: move out, nick: requested.clone(), replay: [] }
+}
+
+priv fn persistent(state: State, member: u64) -> bool {
+    for name in state.accounts.keys_view() { if (state.accounts.get(name) ?? 18446744073709551615) == member { return true } }
+    false
+}
+
+priv fn emit(state: State, result: irc.room.Output) -> Output fails { irc.Error } {
+    let out = Output { state: state.clone() }
+    out.state.room = result.state.clone()
+    for item in result.deliveries {
+        let msg = irc.read(item.line)?
+        if (msg.command == "PRIVMSG" || msg.command == "NOTICE") && persistent(state, item.id) {
+            let history = out.state.history.get(item.id) ?? []
+            history.push(item.line.clone())
+            out.state.history.insert(item.id, history.slice(if history.len() > 100 { history.len() - 100 } else { 0 }, history.len()))
+        }
+        for connection in state.connections.keys_view() {
+            if (state.connections.get(connection) ?? 18446744073709551615) == item.id { out.deliveries.push(irc.room.Delivery { id: connection, line: item.line.clone() }) }
+        }
+    }
+    out
+}
+
+pub fn receive(state: State, connection: u64, raw: str) -> Output fails { irc.Error } {
+    let member = try { state.connections.get(connection)? } catch { std.NotFound { .. } => fail irc.Error.NoConnection }
+    emit(state, irc.room.receive(state.room, member, raw)?)?
+}
+
+pub fn logout(state: State, connection: u64) -> Output fails { irc.Error } {
+    let member = try { state.connections.get(connection)? } catch { std.NotFound { .. } => fail irc.Error.NoConnection }
+    let out = state.clone()
+    let _ = out.connections.remove(connection)
+    let _ = out.history.remove(member)
+    for name in state.accounts.keys_view() { if (state.accounts.get(name) ?? 18446744073709551615) == member { let _ = out.accounts.remove(name) } }
+    emit(out, irc.room.remove(state.room, member)?)?
+}
+
+pub fn detach(state: State, connection: u64) -> Output fails { irc.Error } {
+    let .Some(member) = state.connections.lookup(connection) else { return Output { state: state.clone() } }
+    if !persistent(state, member) { return logout(state, connection)? }
+    let out = state.clone()
+    let _ = out.connections.remove(connection)
+    Output { state: move out }
+}

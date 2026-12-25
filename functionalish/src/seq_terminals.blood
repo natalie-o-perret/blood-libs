@@ -1,0 +1,138 @@
+namespace functionalish.seq;
+
+pub fn drain<T, I: std.Iter<T>>(mut source: I) -> Vec<T> {
+    let values: Vec<T> = []
+    loop { match std.Iter.next(mut source) { .None => break, .Some(x) => values.push(move x) } }
+    values
+}
+pub fn length<T, I: std.Iter<T>>(mut source: I) -> u64 {
+    let count: u64 = 0
+    while std.Iter.next(mut source).is_some() { count += 1 }
+    count
+}
+pub fn contains<T: std.Eq, I: std.Iter<T>>(mut source: I, value: T) -> bool {
+    loop { match std.Iter.next(mut source) { .None => return false, .Some(x) => if x == value { return true } } }
+}
+pub fn iteri<T, I: std.Iter<T>>(mut source: I, f: (u64, T) -> ()) {
+    let index: u64 = 0
+    loop { match std.Iter.next(mut source) { .None => break, .Some(x) => { f(index, x); index += 1 } } }
+}
+pub fn last<T, I: std.Iter<T>>(mut source: I) -> Option<T> {
+    let result: Option<T> = .None
+    loop { match std.Iter.next(mut source) { .None => break, .Some(x) => result = .Some(move x) } }
+    result
+}
+pub fn find_back<T, I: std.Iter<T>>(mut source: I, keep: T -> bool) -> Option<T> {
+    let result: Option<T> = .None
+    loop { match std.Iter.next(mut source) { .None => break, .Some(x) => if keep(x) { result = .Some(move x) } } }
+    result
+}
+pub fn find_index<T, I: std.Iter<T>>(mut source: I, keep: T -> bool) -> Option<u64> {
+    let index: u64 = 0
+    loop { match std.Iter.next(mut source) { .None => return .None, .Some(x) => { if keep(x) { return .Some(index) }; index += 1 } } }
+}
+pub fn find_index_back<T, I: std.Iter<T>>(mut source: I, keep: T -> bool) -> Option<u64> {
+    let result: Option<u64> = .None
+    let index: u64 = 0
+    loop { match std.Iter.next(mut source) { .None => break, .Some(x) => { if keep(x) { result = .Some(index) }; index += 1 } } }
+    result
+}
+pub fn reduce<T, I: std.Iter<T>>(mut source: I, f: (move T, move T) -> T) -> Option<T> {
+    let .Some(acc) = std.Iter.next(mut source) else { return .None }
+    loop { match std.Iter.next(mut source) { .None => break, .Some(x) => acc = f(move acc, move x) } }
+    .Some(move acc)
+}
+pub fn reduce_back<T: std.Clone, I: std.Iter<T>>(mut source: I, f: (T, T) -> T) -> Option<T> {
+    functionalish.vec.reduce_back(drain(mut source), f)
+}
+pub fn fold_back<T, S, I: std.Iter<T>>(mut source: I, move initial: S, f: (T, S) -> S) -> S {
+    functionalish.vec.fold_back(drain(mut source), move initial, f)
+}
+pub fn map_fold<T, S, U, I: std.Iter<T>>(mut source: I, move initial: S, f: (move S, move T) -> (U, S)) -> (Vec<U>, S) {
+    let state = move initial
+    let values: Vec<U> = []
+    loop {
+        match std.Iter.next(mut source) {
+            .None => break,
+            .Some(x) => { let (value, next) = f(move state, move x); values.push(move value); state = move next },
+        }
+    }
+    (move values, move state)
+}
+pub fn group_by<T, K: std.Eq + std.Hash, I: std.Iter<T>>(mut source: I, key: |T| -> K from { key }) -> Map<K, Vec<T>> {
+    let groups: Map<K, Vec<T>> = Map.new()
+    loop {
+        match std.Iter.next(mut source) {
+            .None => break,
+            .Some(x) => {
+                let k = key(x)
+                let group = groups.remove(k).unwrap_or([])
+                group.push(move x)
+                groups.insert(move k, move group)
+            },
+        }
+    }
+    groups
+}
+pub fn count_by_key<T, K: std.Eq + std.Hash, I: std.Iter<T>>(mut source: I, key: |T| -> K from { key }) -> Map<K, u64> {
+    let counts: Map<K, u64> = Map.new()
+    loop {
+        match std.Iter.next(mut source) {
+            .None => break,
+            .Some(x) => { let k = key(x); let n = counts.lookup(k).unwrap_or(0); counts.insert(move k, n + 1) },
+        }
+    }
+    counts
+}
+pub fn partition<T, I: std.Iter<T>>(mut source: I, keep: T -> bool) -> (Vec<T>, Vec<T>) {
+    let yes: Vec<T> = []
+    let no: Vec<T> = []
+    loop { match std.Iter.next(mut source) { .None => break, .Some(x) => if keep(x) { yes.push(move x) } else { no.push(move x) } } }
+    (move yes, move no)
+}
+pub fn unzip<T, U, I: std.Iter<(T, U)>>(mut source: I) -> (Vec<T>, Vec<U>) {
+    let left: Vec<T> = []
+    let right: Vec<U> = []
+    loop { match std.Iter.next(mut source) { .None => break, .Some(pair) => { left.push(move pair.0); right.push(move pair.1) } } }
+    (move left, move right)
+}
+pub fn to_map<K: std.Eq + std.Hash, V, I: std.Iter<(K, V)>>(mut source: I) -> Map<K, V> {
+    let map: Map<K, V> = Map.new()
+    loop { match std.Iter.next(mut source) { .None => break, .Some(pair) => map.insert(move pair.0, move pair.1) } }
+    map
+}
+pub fn to_map_by<T, K: std.Eq + std.Hash, V, I: std.Iter<T>>(mut source: I, key: |T| -> K from { key }, value: |T| -> V from { value }) -> Map<K, V> {
+    let map: Map<K, V> = Map.new()
+    loop { match std.Iter.next(mut source) { .None => break, .Some(x) => map.insert(key(x), value(x)) } }
+    map
+}
+pub fn min_by<T, K: std.Ord, I: std.Iter<T>>(mut source: I, key: |T| -> K from { key }) -> Option<T> {
+    let .Some(best) = std.Iter.next(mut source) else { return .None }
+    let best_key = key(best)
+    loop { match std.Iter.next(mut source) { .None => break, .Some(x) => { let k = key(x); if k < best_key { best = move x; best_key = move k } } } }
+    .Some(move best)
+}
+pub fn max_by<T, K: std.Ord, I: std.Iter<T>>(mut source: I, key: |T| -> K from { key }) -> Option<T> {
+    let .Some(best) = std.Iter.next(mut source) else { return .None }
+    let best_key = key(best)
+    loop { match std.Iter.next(mut source) { .None => break, .Some(x) => { let k = key(x); if k > best_key { best = move x; best_key = move k } } } }
+    .Some(move best)
+}
+pub fn min<T: std.Ord, I: std.Iter<T>>(mut source: I) -> Option<T> {
+    let .Some(best) = std.Iter.next(mut source) else { return .None }
+    loop { match std.Iter.next(mut source) { .None => break, .Some(x) => if x < best { best = move x } } }
+    .Some(move best)
+}
+pub fn max<T: std.Ord, I: std.Iter<T>>(mut source: I) -> Option<T> {
+    let .Some(best) = std.Iter.next(mut source) else { return .None }
+    loop { match std.Iter.next(mut source) { .None => break, .Some(x) => if x > best { best = move x } } }
+    .Some(move best)
+}
+pub fn compare_with<T, I: std.Iter<T>, J: std.Iter<T>>(mut left: I, mut right: J, cmp: (T, T) -> std.Ordering) -> std.Ordering {
+    loop {
+        match std.Iter.next(mut left) {
+            .None => return if std.Iter.next(mut right).is_none() { .Equal } else { .Less },
+            .Some(x) => match std.Iter.next(mut right) { .None => return .Greater, .Some(y) => { let order = cmp(x, y); if order != .Equal { return order } } },
+        }
+    }
+}

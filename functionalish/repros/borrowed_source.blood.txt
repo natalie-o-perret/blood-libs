@@ -1,0 +1,18 @@
+namespace repro;
+
+trait Source {
+    fn pull(mut s: Self) -> Option<u64> from {};
+}
+struct Rows { count: view std.sync.Atomic<u64> }
+impl Source for Rows {
+    fn pull(mut s: Self) -> Option<u64> {
+        let _ = s.count.fetch_add(1, .Relaxed)
+        .Some(1u64)
+    }
+}
+test "borrowed source" {
+    let count = std.sync.Atomic.new(0u64)
+    let rows = Rows { count }
+    assert rows.pull() == .Some(1u64)
+    assert count.load(.Relaxed) == 1
+}

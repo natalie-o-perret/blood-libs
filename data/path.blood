@@ -7,7 +7,19 @@ pub fn get(value: std.json.Value, pointer: str) -> std.json.Value fails { data.E
 
 /// Replaces an existing node without modifying the input or creating parents.
 pub fn set(value: std.json.Value, pointer: str, replacement: std.json.Value) -> std.json.Value fails { data.Error } {
-    set_at(value, data.pointer.decode(pointer)?, 0, replacement)?
+    let path = data.pointer.decode(pointer)?
+    try {
+        data.core.check_depth(value)?
+        data.core.check_depth(replacement)?
+    } catch { data.traversal.Error.TooDeep => fail data.Error.TooDeep }
+    let result = set_at(value, path, 0, replacement)?
+    try { data.core.check_depth(result)? } catch {
+        data.traversal.Error.TooDeep => {
+            data.core.discard(move result)
+            fail data.Error.TooDeep
+        },
+    }
+    result
 }
 
 priv fn child_index(value: std.json.Value, key: str) -> u64 fails { data.Error } {
@@ -30,7 +42,12 @@ priv fn child_index(value: std.json.Value, key: str) -> u64 fails { data.Error }
 }
 
 priv fn get_at(value: std.json.Value, path: Vec<str>, depth: u64) -> std.json.Value fails { data.Error } {
-    if depth == path.len() { return value.clone() }
+    if depth == path.len() {
+        try { data.core.check_depth(value)? } catch {
+            data.traversal.Error.TooDeep => fail data.Error.TooDeep,
+        }
+        return value.clone()
+    }
     let at = child_index(value, path[depth])?
     match value {
         .Object { values, .. } => get_at(values[at], path, depth + 1)?,

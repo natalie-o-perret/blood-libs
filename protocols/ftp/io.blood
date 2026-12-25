@@ -1,0 +1,231 @@
+namespace ftp.io
+
+/// Owns one non-blocking socket. TLS uses Blood's experimental, unaudited TLS package.
+priv enum Channel { Plain(std.os.Fd), Secure(tls.io.Stream), Closed }
+pub struct Stream { priv channel: Channel }
+
+pub fn Stream.new(move fd: std.os.Fd) -> Stream { Stream { channel: .Plain(move fd) } }
+pub fn Stream.is_secure(stream: Stream) -> bool { stream.channel is .Secure(_) }
+
+pub fn deadline(timeout_ms: u64) -> u64 needs { std.sys.Clock } fails { ftp.Error } {
+    if timeout_ms == 0 || timeout_ms > 86400000 { fail .Limit }
+    let now = std.sys.Clock.now()
+    let span = timeout_ms * 1000000
+    if span > std.u64.MAX - now { std.u64.MAX } else { now + span }
+}
+
+pub fn connect(address: std.sys.SocketAddr, timeout_ms: u64) -> Stream needs { std.sys.Net } fails { std.sys.IoError, ftp.Error } {
+    if timeout_ms == 0 || timeout_ms > 86400000 { fail .Limit }
+    let fd = std.sys.Net.connect(address, .Some(std.os.Timespec { sec: (timeout_ms / 1000).to_i64(), nsec: ((timeout_ms % 1000) * 1000000).to_i64() }))?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    Stream.new(move fd)
+}
+
+pub fn Stream.close(move stream: Stream) needs { std.sys.Net } {
+    let inner = move stream.channel
+    match move inner { .Plain(fd) => std.sys.Net.close_quiet(move fd), .Secure(s) => s.close(), .Closed => () }
+}
+
+pub fn Stream.wait(stream: Stream, write: bool, until: u64) needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, ftp.Error } {
+    match stream.channel {
+        .Plain(fd) => ftp.io.wait(fd.borrow(), write, until)?,
+        .Secure(s) => {
+            let interest = std.sys.Interest.of(if write { .Writable } else { .Readable })
+            if !write && s.wants_write() { interest = interest.with(.Writable) }
+            wait_interest(s.borrow_fd(), interest, until)?
+        },
+        .Closed => fail .Closed,
+    }
+}
+
+pub fn wait(fd: std.os.BorrowedFd, write: bool, until: u64) needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    wait_interest(fd, std.sys.Interest.of(if write { .Writable } else { .Readable }), until)?
+}
+
+priv fn wait_interest(fd: std.os.BorrowedFd, interest: std.sys.Interest, until: u64) needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer close_poll(mut poll)
+    std.sys.Poll.register_fd(mut poll, fd, std.sys.Token { raw: 1 }, interest)?
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= until { fail std.sys.io(.TimedOut, "ftp operation timed out") }
+        check_time(until)?
+        let count = std.sys.Poll.wait(mut poll, mut events, .Some(std.num.min(until - now, 100000000)))?
+        if count > 0 { return }
+    }
+}
+
+pub fn Stream.read_some(mut stream: Stream, mut out: std.bytes.Bytes, max: u64, until: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, ftp.Error, tls.Error } {
+    if max == 0 { fail .Limit }
+    loop {
+        check_time(until)?
+        let inner = move stream.channel
+        match move inner {
+            .Plain(fd) => {
+                let result = try std.sys.Net.recv_upto(fd, mut out, max)
+                stream.channel = .Plain(move fd)
+                match move result {
+                    .Ok(n) => return n,
+                    .Err(err) => if err.kind != .WouldBlock { fail err },
+                }
+            },
+            .Secure(s) => {
+                let plain = std.bytes.Bytes.new()
+                let (next, flow) = s.read(mut plain)
+                stream.channel = .Secure(move next)
+                match move flow {
+                    .Moved { n } => {
+                        if n > max { fail .Limit }
+                        out.push_bytes(plain)
+                        return n
+                    },
+                    .Ended => return 0,
+                    .Failed(err) => fail err,
+                    .Blocked => (),
+                }
+            },
+            .Closed => { stream.channel = .Closed; fail .Closed },
+        }
+        stream.wait(false, until)?
+    }
+}
+
+pub fn Stream.send(mut stream: Stream, bytes: [u8], until: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, ftp.Error, tls.Error } {
+    let tx = std.bytes.Bytes.new()
+    tx.push_bytes(bytes)
+    let at: u64 = 0
+    while at < tx.len() {
+        check_time(until)?
+        let inner = move stream.channel
+        let sent: u64 = 0
+        match move inner {
+            .Plain(fd) => {
+                let result = try std.sys.Net.send_from(fd, tx, at)
+                stream.channel = .Plain(move fd)
+                match move result { .Ok(n) => sent = n, .Err(err) => if err.kind != .WouldBlock { fail err } }
+            },
+            .Secure(s) => {
+                let end = std.num.min(at + 16384, tx.len())
+                let (next, flow) = s.write(tx.view_range(at, end))
+                stream.channel = .Secure(move next)
+                match move flow { .Moved { n } => sent = n, .Blocked => (), .Ended => fail .Closed, .Failed(err) => fail err }
+            },
+            .Closed => { stream.channel = .Closed; fail .Closed },
+        }
+        at = at + sent
+        if sent == 0 { stream.wait(true, until)? }
+    }
+    loop {
+        let inner = move stream.channel
+        let pending = false
+        match move inner {
+            .Plain(fd) => stream.channel = .Plain(move fd),
+            .Secure(s) => {
+                let result = s.flush()
+                stream.channel = .Secure(move s)
+                match move result { .Done => (), .Pending => pending = true, .Failed(err) => fail err }
+            },
+            .Closed => { stream.channel = .Closed; fail .Closed },
+        }
+        if !pending { break }
+        stream.wait(true, until)?
+    }
+}
+
+pub fn Stream.upgrade_client(mut stream: Stream, config: tls.ClientConfig, timeout_ms: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ftp.Error, tls.Error, std.os.Errno } {
+    let until = deadline(timeout_ms)?
+    let seed = random_seed()?
+    let inner = move stream.channel
+    match move inner {
+        .Plain(fd) => {
+            let hs = tls.io.Handshake.client_manual(config, move fd, seed, std.sys.Clock.wall())
+            let result = try drive(move hs, until)
+            match move result {
+                .Ok(established) => stream.channel = .Secure(move established),
+                .Err(err) => { stream.channel = .Closed; fail err },
+            }
+        },
+        .Secure(s) => { stream.channel = .Secure(move s); fail .State },
+        .Closed => { stream.channel = .Closed; fail .Closed },
+    }
+}
+
+pub fn Stream.upgrade_server(mut stream: Stream, server: tls.TlsServer, timeout_ms: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ftp.Error, tls.Error, std.os.Errno } {
+    let until = deadline(timeout_ms)?
+    let seed = random_seed()?
+    let inner = move stream.channel
+    match move inner {
+        .Plain(fd) => {
+            let hs = tls.io.Handshake.server_manual(server, move fd, seed)
+            let result = try drive(move hs, until)
+            match move result {
+                .Ok(established) => stream.channel = .Secure(move established),
+                .Err(err) => { stream.channel = .Closed; fail err },
+            }
+        },
+        .Secure(s) => { stream.channel = .Secure(move s); fail .State },
+        .Closed => { stream.channel = .Closed; fail .Closed },
+    }
+}
+
+priv fn drive(move handshake: tls.io.Handshake, until: u64) -> tls.io.Stream
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { tls.Error } {
+    loop (hs: tls.io.Handshake = handshake) {
+        match move hs.advance()? {
+            .Open(stream) => break stream,
+            .Waiting(next) => {
+                let result = try wait(next.borrow_fd(), next.wants_write(), until)
+                if result is .Err(err) { next.close(); fail tls.Error.Io(err) }
+                continue(next)
+            },
+        }
+    }
+}
+
+priv fn random_seed() -> [u8; 32] needs { std.sys.Random } fails { std.os.Errno } {
+    let bytes = std.sys.Random.bytes(32)?
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 { out[i] = bytes[i] }
+    out
+}
+
+priv fn close_poll(mut poll: std.sys.Poller) needs { std.sys.Poll } { let _result = try std.sys.Poll.close(mut poll) }
+
+pub fn check_time(until: u64) needs { std.sys.Clock } fails { std.sys.IoError } {
+    if std.tasks.scope_cancelled() { fail std.sys.io(.Other { code: std.os.EINTR }, "ftp operation cancelled") }
+    if std.sys.Clock.now() >= until { fail std.sys.io(.TimedOut, "ftp operation timed out") }
+}
+
+/// Send TLS close_notify before closing a successful data transfer.
+pub fn Stream.finish(mut stream: Stream, until: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { tls.Error } {
+    let inner = move stream.channel
+    stream.channel = .Closed
+    match move inner {
+        .Plain(fd) => std.sys.Net.close_quiet(move fd),
+        .Closed => (),
+        .Secure(s) => {
+            let peer_closed = s.peer_closed()
+            loop (state: tls.io.Shutdown = s.shutdown_write()) {
+                match move state {
+                    .Done => break,
+                    .Failed(err) => {
+                        // The authenticated EOF is complete even if the peer closed before our reply alert.
+                        if peer_closed && err is .Io(_) { break }
+                        fail err
+                    },
+                    .Pending(closing) => {
+                        let result = try ftp.io.wait(closing.borrow(), true, until)
+                        if result is .Err(err) { closing.close(); fail tls.Error.Io(err) }
+                        continue(closing.finish())
+                    },
+                }
+            }
+        },
+    }
+}

@@ -1,0 +1,214 @@
+namespace sftp
+
+priv struct LoopState { server: Server = Server {}, bytes: std.bytes.Bytes = std.bytes.Bytes.new() }
+
+priv fn loop_state() -> std.sync.Shared<std.sync.Mutex<LoopState>> { std.sync.Shared.new_mutex<LoopState>(LoopState {}) }
+priv fn release_loop(move state: std.sync.Shared<std.sync.Mutex<LoopState>>) { std.sync.Shared.release_mutex(move state) }
+
+pub layer LoopChannel: Channel needs { Backend } {
+    let state: std.sync.Shared<std.sync.Mutex<LoopState>> = loop_state()
+    defer release_loop(move state)
+    fn write(bytes: [u8]) fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<LoopState, ()>(state) { mut state =>
+            let frame = try { decode(bytes)? } catch { _ => fail std.sys.io(.Invalid, "") }
+            if frame.consumed != bytes.len() || !state.bytes.is_empty() { fail std.sys.io(.Invalid, "") }
+            let response = try { state.server.handle(frame.packet)? } catch { _ => fail std.sys.io(.Invalid, "") }
+            let encoded = try { encode(response)? } catch { _ => fail std.sys.io(.Invalid, "") }
+            state.bytes.push_bytes(encoded)
+        }
+    }
+    fn read(max: u64) -> Vec<u8> {
+        std.sync.Shared.with_mutex<LoopState, Vec<u8>>(state) { mut state =>
+            let n = std.num.min(std.num.min(max, 3u64), state.bytes.len())
+            let out = copy_bytes(state.bytes.view_of()[0..n])
+            state.bytes.consume(n)
+            out
+        }
+    }
+}
+
+test "client server filesystem roundtrip uses fragmented local byte stream" {
+    provide { std.sys.MemFs, FsBackend, LoopChannel } {
+        std.sys.Fs.make_dir_all("/files")?
+        let client = Client.connect()?
+        let file = client.create(b"/files/a")?
+        assert file.write(mut client, b"abc\x00\xff")? == 5
+        assert file.offset == 5
+        assert client.fstat(file.handle)?.size == .Some(5)
+        client.fsetstat(file.handle, Attributes { size: .Some(3) })?
+        assert client.fstat(file.handle)?.size == .Some(3)
+        file.close(mut client)?
+        file.close(mut client)?
+        assert (try { let _ = file.write(mut client, b"x")?; false } catch { Error.Closed => true, _ => ? })
+        assert std.sys.Fs.read("/files/a")? == b"abc"
+        let file = client.append(b"/files/a")?
+        assert file.write(mut client, b"d")? == 1
+        file.close(mut client)?
+        let file = client.open(b"/files/a")?
+        assert file.read(mut client, 3)? == .Some(std.bytes.of_str("abc"))
+        assert file.read(mut client, 3)? == .Some(std.bytes.of_str("d"))
+        assert file.read(mut client, 3)?.is_none()
+        assert file.offset == 4
+        file.close(mut client)?
+        assert client.stat(b"/files/a")?.size == .Some(4)
+        assert client.lstat(b"/files/a")?.size == .Some(4)
+        assert (try { client.rename(b"/files/a", b"/files/b")?; false } catch { StatusError { status } => status.code == 8, _ => ? })
+        client.posix_rename(b"/files/a", b"/files/b")?
+        assert !std.sys.Fs.exists("/files/a")?
+        let entries = client.read_dir(b"/files")?
+        assert entries.len() == 1
+        assert entries[0].filename == b"b"
+        client.mkdir(b"/files/empty", Attributes {})?
+        assert client.read_dir(b"/files/empty")?.is_empty()
+        client.rmdir(b"/files/empty")?
+        client.remove(b"/files/b")?
+        assert client.read_dir(b"/files")?.is_empty()
+        client.close()
+        assert (try { client.prepare(.Stat([]))? }) == .Err(Error.Closed)
+    }
+}
+
+test "client correlation accepts out of order and rejects unknown duplicate oversized or wrong replies" {
+    let client = Client.new()
+    assert (try { client.prepare(.Stat([]))? }) == .Err(Error.NotReady)
+    client.negotiate(encode_version(Version {}, 2)?)?
+    let read = client.prepare(.Read { handle: [1], offset: 0, length: 1 })?
+    let stat = client.prepare(.Stat([1]))?
+    assert read.id == 1
+    assert stat.id == 2
+    assert client.accept(Response { id: stat.id, body: .Attrs(Attributes {}) })? == .Attrs(Attributes {})
+    assert client.pending_count() == 1
+    assert (try { client.accept(Response { id: read.id, body: .Data([1, 2]) })? }) == .Err(Error.UnexpectedReply)
+    assert client.pending_count() == 1
+    assert (try { client.accept(Response { id: read.id, body: .Handle([1]) })? }) == .Err(Error.UnexpectedReply)
+    assert client.accept(Response { id: read.id, body: .Data([1]) })? == .Data([1])
+    assert (try { client.accept(Response { id: read.id, body: .Data([1]) })? }) == .Err(Error.UnknownRequest { id: read.id })
+    let cancelled = client.prepare(.Stat([]))?
+    client.cancel(cancelled.id)?
+    assert client.pending_count() == 0
+    assert (try { client.accept(status(cancelled.id, 2, "gone"))? }) == .Err(Error.UnknownRequest { id: cancelled.id })
+    client.next = 4294967295
+    assert client.prepare(.Stat([]))?.id == 4294967295
+    assert (try { client.prepare(.Stat([]))? }) == .Err(Error.IdsExhausted)
+    assert (try { validate_response(.Realpath([]), .Names([]))?; false } catch { Error.UnexpectedReply => true, _ => ? })
+    assert (try { validate_response(.Readlink([]), .Names([Entry { filename: [] }, Entry { filename: [] }]))?; false } catch { Error.UnexpectedReply => true, _ => ? })
+    assert (try { validate_response(.Open { path: [], flags: 1, attrs: Attributes {} }, .Status(Status { code: 0 }))?; false } catch { Error.UnexpectedReply => true, _ => ? })
+}
+
+test "server rejects malformed requests without successful side effects" {
+    provide { std.sys.MemFs, FsBackend } {
+        let server = Server {}
+        assert (try { server.handle(Packet { kind: 17, payload: [0, 0, 0, 1] })? }) == .Err(Error.NotReady)
+        assert (try { server.handle(encode_version(Version { version: 4 }, 1)?)? }) == .Err(Error.UnsupportedVersion { version: 4 })
+        let _ = server.handle(encode_version(Version {}, 1)?)?
+        assert (try { server.handle(encode_version(Version {}, 1)?)? }) == .Err(Error.UnexpectedReply)
+        let malformed = server.handle(Packet { kind: 3, payload: [0, 0, 0, 8, 255, 255, 255, 255] })?
+        assert decode_response(malformed)? == status(8, 5, "malformed request")
+        let unsupported = server.handle(Packet { kind: 250, payload: [0, 0, 0, 9] })?
+        assert decode_response(unsupported)? == status(9, 8, "unsupported request")
+        let short = Packet { kind: 17, payload: [0, 0, 0] }
+        assert (try { server.handle(short)? }).is_err()
+        server.close()?
+        server.close()?
+        assert (try { server.handle(Packet { kind: 17, payload: [] })? }) == .Err(Error.Closed)
+    }
+}
+
+test "backend checks permissions handle kinds EOF and unsupported metadata" {
+    provide { std.sys.MemFs, FsBackend, LoopChannel } {
+        std.sys.Fs.make_dir_all("/d")?
+        std.sys.Fs.write("/d/a", [1, 2, 3])?
+        let client = Client.connect()?
+        let read = client.open(b"/d/a")?
+        assert (try { let _ = client.write(read.handle, 0, b"x")?; false } catch { StatusError { status } => status.code == 3, _ => ? })
+        assert std.sys.Fs.read("/d/a")? == [1, 2, 3]
+        assert client.read(read.handle, 0, 0)? == .Some([])
+        assert client.read(read.handle, 3, 1)?.is_none()
+        assert (try { let _ = client.readdir(read.handle)?; false } catch { StatusError { status } => status.code == 4, _ => ? })
+        assert (try { client.fsetstat(read.handle, Attributes { size: .Some(0) })?; false } catch { StatusError { status } => status.code == 3, _ => ? })
+        assert (try { client.setstat(b"/d/a", Attributes { size: .Some(0), owner: .Some(Owner { uid: 0, gid: 0 }) })?; false } catch { StatusError { status } => status.code == 8, _ => ? })
+        assert std.sys.Fs.read("/d/a")? == [1, 2, 3]
+        assert (try { let _ = client.open(b"/missing")?; false } catch { StatusError { status } => status.code == 2, _ => ? })
+        assert (try { let _ = client.open_file(b"/d/a", OPEN_WRITE | OPEN_CREATE | OPEN_EXCLUSIVE, Attributes {})?; false } catch { StatusError { status } => status.code == 4, _ => ? })
+        assert (try { client.remove(b"/d")?; false } catch { StatusError { status } => status.code == 4, _ => ? })
+        assert (try { client.rmdir(b"/d/a")?; false } catch { StatusError { status } => status.code == 4, _ => ? })
+        assert (try { client.rmdir(b"/d")?; false } catch { StatusError { status } => status.code == 4, _ => ? })
+        assert (try { client.mkdir(b"/d/new", Attributes { size: .Some(1) })?; false } catch { StatusError { status } => status.code == 8, _ => ? })
+        assert !std.sys.Fs.exists("/d/new")?
+        read.close(mut client)?
+        assert (try { let _ = client.read(read.handle, 0, 1)?; false } catch { StatusError { status } => status.code == 4, _ => ? })
+        let dir = client.opendir(b"/d")?
+        assert (try { let _ = client.read(dir, 0, 1)?; false } catch { StatusError { status } => status.code == 4, _ => ? })
+        assert client.readdir(dir)?.is_some()
+        assert client.readdir(dir)?.is_none()
+        client.close_handle(dir)?
+        assert (try { let _ = client.readdir(dir)?; false } catch { StatusError { status } => status.code == 4, _ => ? })
+        assert (try { let _ = client.stat(b"bad\x00path")?; false } catch { StatusError { status } => status.code == 5, _ => ? })
+        let readonly = client.open_file(b"/d/readonly", OPEN_READ | OPEN_CREATE | OPEN_EXCLUSIVE, Attributes { size: .Some(1) })?
+        assert readonly.read(mut client, 2)? == .Some([0])
+        assert (try { let _ = readonly.write(mut client, b"x")?; false } catch { StatusError { status } => status.code == 3, _ => ? })
+        readonly.close(mut client)?
+        let existing = client.open_file(b"/d/a", OPEN_WRITE | OPEN_CREATE, Attributes { size: .Some(0) })?
+        existing.close(mut client)?
+        assert std.sys.Fs.read("/d/a")? == [1, 2, 3]
+        assert (try { let _ = client.append(b"/d/missing")?; false } catch { StatusError { status } => status.code == 2, _ => ? })
+        assert !std.sys.Fs.exists("/d/missing")?
+    }
+}
+
+test "directory snapshots paginate and symlink operations retain v3 meanings" {
+    provide { std.sys.MemFs, FsBackend, LoopChannel } {
+        std.sys.Fs.make_dir_all("/d")?
+        for i in 0u64..130u64 { std.sys.Fs.write("/d/$i", [])? }
+        let client = Client.connect()?
+        let handle = client.opendir(b"/d")?
+        let first = client.readdir(handle)? ?? []
+        let second = client.readdir(handle)? ?? []
+        let third = client.readdir(handle)? ?? []
+        assert first.len() == 64
+        assert second.len() == 64
+        assert third.len() == 2
+        assert client.readdir(handle)?.is_none()
+        client.close_handle(handle)?
+        client.symlink(b"/d/link", b"/d/0")?
+        assert client.readlink(b"/d/link")?[0].filename == b"/d/0"
+        assert client.realpath(b"/d/link")?[0].filename == b"/d/0"
+        assert client.stat(b"/d/link")?.size == .Some(0)
+        client.remove(b"/d/link")?
+        assert std.sys.Fs.exists("/d/0")?
+    }
+}
+
+priv fn input_state(input: [u8]) -> std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> {
+    std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.from_vec(copy_bytes(input)))
+}
+priv fn release_input(move state: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>>) { std.sync.Shared.release_mutex(move state) }
+
+pub layer InputChannel(input: [u8]): Channel {
+    let bytes: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = input_state(input)
+    defer release_input(move bytes)
+    fn read(max: u64) -> Vec<u8> {
+        std.sync.Shared.with_mutex<std.bytes.Bytes, Vec<u8>>(bytes) { mut b =>
+            let n = std.num.min(1u64, std.num.min(max, b.len()))
+            let out = copy_bytes(b.view_of()[0..n])
+            b.consume(n)
+            out
+        }
+    }
+    fn write(_bytes: [u8]) fails { std.sys.IoError } { fail std.sys.io(.BrokenPipe, "") }
+}
+
+test "stream detects clean EOF truncated headers bodies and excessive lengths" {
+    provide { InputChannel(b"") } { assert read_packet()?.is_none() }
+    provide { InputChannel(b"\x00\x00") } { assert (try { let _ = read_packet()?; false } catch { Error.Malformed => true, _ => ? }) }
+    provide { InputChannel(b"\x00\x00\x00\x05\x01\x00") } { assert (try { let _ = read_packet()?; false } catch { Error.Malformed => true, _ => ? }) }
+    provide { InputChannel(b"\x01\x00\x00\x01") } {
+        let rejected: Option<Option<Packet>> = try { read_packet()? }
+        assert rejected.is_none()
+    }
+    provide { InputChannel(b"\x00\x00\x00\x01\xfa\x00\x00\x00\x01\xfb") } {
+        assert read_packet()? == .Some(Packet { kind: 250, payload: [] })
+        assert read_packet()? == .Some(Packet { kind: 251, payload: [] })
+        assert read_packet()?.is_none()
+    }
+}

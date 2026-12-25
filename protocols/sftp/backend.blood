@@ -1,0 +1,269 @@
+namespace sftp
+
+priv linear struct OpenFile { token: Vec<u8>, fd: std.os.Fd, flags: u32 }
+priv struct OpenDir { token: Vec<u8>, entries: Vec<Entry>, at: u64 = 0 }
+priv linear struct FsState { files: Vec<OpenFile>, dirs: Vec<OpenDir>, next: u64 = 0 }
+
+/// Uses the provided filesystem authority. This is not a chroot or path sandbox.
+pub layer FsBackend: Backend needs { std.sys.Fs } {
+    let state: std.sync.Shared<std.sync.Mutex<FsState>> = std.sync.Shared.new_mutex<FsState>(FsState { files: [], dirs: [] })
+    defer release_state(move state)
+    fn extensions() -> Vec<Pair> { [Pair { name: std.bytes.of_str("posix-rename@openssh.com"), data: [49] }] }
+    fn execute(request: RequestBody) -> ResponseBody fails { StatusError } {
+        std.sync.Shared.with_mutex<FsState, ResponseBody>(state) { mut fs =>
+            try { execute_fs(mut fs, request)? } catch { std.sys.IoError { kind, .. } => fail StatusError { status: Status { code: io_code(kind), message: kind.message() } }, _ => ? }
+        }
+    }
+    fn close() fails { StatusError } {
+        std.sync.Shared.with_mutex<FsState, ()>(state) { mut fs =>
+            try { close_files(mut fs)? } catch { std.sys.IoError { kind, .. } => fail StatusError { status: Status { code: io_code(kind), message: kind.message() } } }
+        }
+    }
+}
+
+priv fn io_code(kind: std.sys.IoKind) -> u32 {
+    match kind { .NotFound | .NotDir => 2, .Denied => 3, .Invalid => 5, _ => 4 }
+}
+
+priv fn close_files(mut state: FsState) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let first: Option<std.sys.IoError> = .None
+    while state.files.len() > 0 {
+        let file = try { state.files.pop_linear()? } catch { std.NotFound { .. } => break }
+        let result = try { close_checked(move file)? }
+        if result is .Err(error) { if first.is_none() { first = .Some(error.clone()) } }
+    }
+    state.dirs.clear()
+    if first is .Some(error) { fail error.clone() }
+}
+
+priv fn cleanup(move state: FsState) -> () needs { std.sys.Fs } {
+    let FsState { files, .. } = move state
+    std.Vec.drain_with(move files) { move file => close_file(move file) }
+}
+
+priv fn close_file(move file: OpenFile) -> () needs { std.sys.Fs } {
+    let OpenFile { fd, .. } = move file
+    std.sys.Fs.close_quiet(move fd)
+}
+
+priv fn release_state(move state: std.sync.Shared<std.sync.Mutex<FsState>>) -> () needs { std.sys.Fs } {
+    std.sync.Shared.release_with(move state) { move lock => cleanup(move std.sync.Mutex.into_inner(move lock)) }
+}
+
+priv fn execute_fs(mut state: FsState, request: RequestBody) -> ResponseBody needs { std.sys.Fs } fails { StatusError, std.sys.IoError } {
+    match request {
+        .Open { path, flags, attrs } => {
+            check_settable(attrs, true)?
+            let path = os_path(path)?
+            let writable = flags & OPEN_WRITE != 0
+            if flags & (OPEN_READ | OPEN_WRITE) == 0 { return rejected(5, "OPEN needs read or write access") }
+            if flags & OPEN_APPEND != 0 && !writable { return rejected(5, "append needs write access") }
+            if !writable && flags & OPEN_TRUNCATE != 0 { return rejected(3, "truncate needs write access") }
+            let create = flags & OPEN_CREATE != 0
+            let exclusive = flags & OPEN_EXCLUSIVE != 0
+            let truncate = flags & OPEN_TRUNCATE != 0
+            let existing: std.sys.OpenHow = if writable {
+                if flags & OPEN_READ != 0 { .ReadWrite } else { .WriteOnly }
+            } else { .ReadNonBlock }
+            let mode = attrs.permissions ?? 420u32
+            if std.sys.Fs.exists_os(path)? {
+                if std.sys.Fs.stat_follow_os(path)?.kind != .File { return rejected(4, "not a regular file") }
+            }
+            let created: bool = false
+            let fd = if create {
+                let new: std.sys.OpenHow = if flags & OPEN_READ != 0 { .ReadWriteCreateNew } else { .CreateNew }
+                try {
+                    let fd = std.sys.Fs.open_mode_os(path, new, mode & 4095)?
+                    created = true
+                    move fd
+                } catch {
+                    std.sys.IoError { kind: .Exists, .. } if !exclusive => std.sys.Fs.open_mode_os(path, existing, mode & 4095)?,
+                    _ => ?,
+                }
+            } else { std.sys.Fs.open_mode_os(path, existing, mode & 4095)? }
+            errdefer std.sys.Fs.close_quiet(move fd)
+            let metadata = std.sys.Fs.stat_fd(fd)?
+            if metadata.kind != .File { fail StatusError { status: Status { code: 4, message: "not a regular file" } } }
+            if truncate { std.sys.Fs.truncate(fd, 0)? }
+            if created { apply_attrs(fd, attrs)? }
+            let token = token(mut state)?
+            state.files.push_linear(OpenFile { token: token.clone(), fd: move fd, flags })
+            .Handle(move token)
+        },
+        .Close(token) => {
+            if dir_index(state, token) is .Some(at) {
+                let _ = state.dirs.try_remove(at)
+                return ok()
+            }
+            let at = file_index(state, token)?
+            let file = state.files.remove(at) ?? fail StatusError { status: Status { code: 4, message: "invalid handle" } }
+            close_checked(move file)?
+            ok()
+        },
+        .Read { handle, offset, length } => {
+            let at = file_index(state, handle)?
+            let file = state.files[at]
+            if file.flags & OPEN_READ == 0 { return rejected(3, "handle is not readable") }
+            let out = std.bytes.Bytes.new()
+            let n = std.sys.Fs.read_at(file.fd, offset, length.to_u64(), mut out)?
+            if n == 0 && length != 0 { rejected(1, "") } else { .Data(out.into_vec()) }
+        },
+        .Write { handle, offset, data } => {
+            let at = file_index(state, handle)?
+            let file = state.files[at]
+            if file.flags & OPEN_WRITE == 0 { return rejected(3, "handle is not writable") }
+            // shortcut: append is serialised in this backend, use a custom backend for external concurrent appenders.
+            let offset = if file.flags & OPEN_APPEND != 0 { std.sys.Fs.size(file.fd)? } else { offset }
+            let n = std.sys.Fs.write_at(file.fd, offset, data)?
+            if n != data.len() { return rejected(4, "short backend write") }
+            ok()
+        },
+        .Stat(path) => .Attrs(metadata(std.sys.Fs.stat_follow_os(os_path(path)?)?)),
+        .Lstat(path) => .Attrs(metadata(std.sys.Fs.stat_os(os_path(path)?)?)),
+        .Fstat(handle) => { let at = file_index(state, handle)?; .Attrs(metadata(std.sys.Fs.stat_fd(state.files[at].fd)?)) },
+        .Setstat { path, attrs } => {
+            check_settable(attrs, false)?
+            let how: std.sys.OpenHow = if attrs.size.is_some() { .ReadWrite } else { .Read }
+            let fd = std.sys.Fs.open_mode_os(os_path(path)?, how, 0)?
+            defer std.sys.Fs.close(move fd)?
+            apply_attrs(fd, attrs)?
+            ok()
+        },
+        .Fsetstat { handle, attrs } => {
+            check_settable(attrs, false)?
+            let at = file_index(state, handle)?
+            if attrs.size.is_some() && state.files[at].flags & OPEN_WRITE == 0 { return rejected(3, "handle is not writable") }
+            apply_attrs(state.files[at].fd, attrs)?
+            ok()
+        },
+        .Opendir(path) => {
+            let path = path_text(path)?
+            let entries: Vec<Entry> = []
+            let listing = std.sys.Fs.list_lossless(path)?
+            for entry in listing.entries {
+                let child = std.path.OsPath.from_str(path).join_str(entry.name)
+                entries.push(Entry { filename: std.bytes.of_str(entry.name), attrs: metadata(std.sys.Fs.stat_os(child)?) })
+            }
+            for name in listing.invalid {
+                let child = std.path.OsPath.from_str(path).join(name)
+                entries.push(Entry { filename: copy_bytes(name), attrs: metadata(std.sys.Fs.stat_os(child)?) })
+            }
+            let token = token(mut state)?
+            state.dirs.push(OpenDir { token: token.clone(), entries: move entries })
+            .Handle(move token)
+        },
+        .Readdir(handle) => {
+            let .Some(index) = dir_index(state, handle) else { return rejected(4, "invalid directory handle") }
+            let dir = state.dirs[index]
+            if dir.at == dir.entries.len() { return rejected(1, "") }
+            let entries: Vec<Entry> = []
+            let at = dir.at
+            let size: u64 = 9
+            while at < dir.entries.len() && entries.len() < 64 {
+                let entry = dir.entries[at]
+                let encoded_attrs: Option<Vec<u8>> = try { encode_attributes(entry.attrs)? }
+                let .Some(attrs) = encoded_attrs else { return rejected(4, "attributes too large") }
+                let n = entry.filename.len() + entry.longname.len() + 8 + attrs.len()
+                if n > MAX_PACKET - 9 { return rejected(4, "directory entry too large") }
+                if n > MAX_PACKET - size { break }
+                entries.push(entry.clone())
+                at = at + 1
+                size = size + n
+            }
+            state.dirs[index].at = at
+            .Names(move entries)
+        },
+        .Mkdir { path, attrs } => {
+            if attrs.size.is_some() || attrs.owner.is_some() || attrs.times.is_some() || attrs.extended.is_some() { return rejected(8, "mkdir supports only permissions") }
+            std.sys.Fs.create_dir_mode_os(os_path(path)?, (attrs.permissions ?? 493u32) & 4095)?
+            ok()
+        },
+        .Remove(path) | .Rmdir(path) => {
+            let p = os_path(path)?
+            let stat = std.sys.Fs.stat_os(p)?
+            if request is .Rmdir(_) {
+                if stat.kind != .Dir { return rejected(4, "not a directory") }
+            } else if stat.kind == .Dir { return rejected(4, "is a directory") }
+            std.sys.Fs.remove_os(p)?
+            ok()
+        },
+        .Rename { .. } => rejected(8, "atomic no-replace rename is unavailable, use posix-rename@openssh.com for replacement"),
+        .Realpath(path) => {
+            let resolved = std.sys.Fs.resolve(path_text(path)?)?
+            .Names([Entry { filename: std.bytes.of_str(resolved) }])
+        },
+        .Readlink(path) => .Names([Entry { filename: std.bytes.of_str(std.sys.Fs.read_link(path_text(path)?)?) }]),
+        .Symlink { linkpath, targetpath } => { std.sys.Fs.symlink(path_text(targetpath)?, path_text(linkpath)?)?; ok() },
+        .Extended { name, data } => {
+            if name != b"posix-rename@openssh.com" { return rejected(8, "unsupported extension") }
+            let paths: Option<(Vec<u8>, Vec<u8>)> = try { rename_paths(data)? }
+            let .Some(paths) = paths else { return rejected(5, "malformed rename extension") }
+            std.sys.Fs.rename_os(os_path(paths.0)?, os_path(paths.1)?)?
+            ok()
+        },
+    }
+}
+
+priv fn rename_paths(bytes: [u8]) -> (Vec<u8>, Vec<u8>) fails { Error } {
+    let r = std.bytes.Reader.new(bytes)
+    let from = string(mut r)?
+    let to = string(mut r)?
+    finish(r)?
+    (move from, move to)
+}
+
+priv fn token(mut state: FsState) -> Vec<u8> fails { StatusError } {
+    if state.next == 18446744073709551615 { fail StatusError { status: Status { code: 4, message: "handle identifiers exhausted" } } }
+    state.next = state.next + 1
+    std.bytes.of_str("h${state.next}")
+}
+
+priv fn file_index(state: FsState, token: [u8]) -> u64 fails { StatusError } {
+    for i in 0..state.files.len() { if std.bytes.cmp(state.files[i].token, token) == .Equal { return i } }
+    fail StatusError { status: Status { code: 4, message: "invalid file handle" } }
+}
+
+priv fn dir_index(state: FsState, token: [u8]) -> Option<u64> {
+    for i in 0..state.dirs.len() { if std.bytes.cmp(state.dirs[i].token, token) == .Equal { return .Some(i) } }
+    .None
+}
+
+priv fn close_checked(move file: OpenFile) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let OpenFile { fd, .. } = move file
+    std.sys.Fs.close(move fd)?
+}
+
+priv fn ok() -> ResponseBody { .Status(Status { code: 0 }) }
+priv fn rejected(code: u32, message: str) -> ResponseBody { .Status(Status { code, message: message.clone() }) }
+
+priv fn os_path(bytes: [u8]) -> std.path.OsPath fails { StatusError } {
+    let path = std.path.OsPath.from_bytes(bytes)
+    if path.has_nul() { fail StatusError { status: Status { code: 5, message: "NUL in path" } } }
+    path
+}
+
+priv fn path_text(bytes: [u8]) -> str fails { StatusError } {
+    let _ = os_path(bytes)?
+    try { std.text.from_utf8_slice(bytes)? } catch { std.Malformed { .. } => fail StatusError { status: Status { code: 8, message: "this filesystem operation needs a UTF-8 path" } } }
+}
+
+priv fn metadata(stat: std.sys.Stat) -> Attributes {
+    let attrs = Attributes { size: .Some(stat.len) }
+    if stat.mode != 0 { attrs.permissions = .Some(stat.mode.to_u32()) }
+    attrs
+}
+
+priv fn check_settable(attrs: Attributes, creating: bool) -> () fails { StatusError } {
+    if attrs.owner.is_some() || attrs.extended.is_some() || (!creating && attrs.permissions.is_some()) {
+        fail StatusError { status: Status { code: 8, message: "owner, extensions and chmod are unavailable" } }
+    }
+}
+
+priv fn apply_attrs(fd: std.os.Fd, attrs: Attributes) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    if attrs.size is .Some(size) { std.sys.Fs.truncate(fd, size)? }
+    if attrs.times is .Some(times) {
+        std.sys.Fs.set_times_fd(fd,
+            .At { value: std.time.Timestamp { ns: times.atime.to_i64() * 1000000000 } },
+            .At { value: std.time.Timestamp { ns: times.mtime.to_i64() * 1000000000 } })?
+    }
+}

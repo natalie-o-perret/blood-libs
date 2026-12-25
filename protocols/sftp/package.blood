@@ -1,0 +1,7 @@
+Package {
+    name: "sftp"
+    ffi: Ffi {
+        symbols: ["blood_sftp_*"]
+        common: Link { c_sources: ["native.c"], c_flags: ["-std=c11", "-Wall", "-Wextra", "-Werror"] }
+    }
+}

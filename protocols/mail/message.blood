@@ -1,0 +1,113 @@
+namespace mail.message
+
+@derive(Eq)
+pub struct Value { headers: Vec<(str, str)>, body: Vec<u8> }
+
+pub fn read(buffer: [u8]) -> Value fails { mail.Error } {
+    let at: u64 = 0
+    let fields: Vec<(str, str)> = []
+    loop {
+        let line = mail.wire.read(buffer, mut at, 1000)?
+        if at > 65536 { fail .TooLarge }
+        if line.is_empty() {
+            let body = std.bytes.Bytes.new()
+            body.push_bytes(buffer[at..buffer.len()])
+            return Value { headers: move fields, body: body.into_vec() }
+        }
+        let text = mail.wire.text(line)?
+        if text.starts_with(" ") || text.starts_with("\t") {
+            if fields.is_empty() { fail .InvalidHeader }
+            let last = fields.pop() ?? ("", "")
+            fields.push((last.0.clone(), "${last.1}${text}"))
+        } else {
+            let colon = text.find(":") ?? text.len()
+            if colon == text.len() { fail .InvalidHeader }
+            let key = name(text[0..colon].clone())?
+            let start = if text[colon + 1..text.len()].starts_with(" ") { colon + 2 } else { colon + 1 }
+            fields.push((move key, text[start..text.len()].clone()))
+        }
+    }
+}
+
+pub fn write(message: Value) -> Vec<u8> fails { mail.Error } {
+    let out = std.bytes.Bytes.new()
+    for pair in message.headers {
+        let key = name(pair.0)?
+        let line = mail.wire.line("${key}: ${pair.1}", 1000)?
+        if out.len() + line.len() + 2 > 65536 { fail .TooLarge }
+        out.push_str(line)
+    }
+    out.push_str("\r\n")
+    out.push_bytes(message.body)
+    out.into_vec()
+}
+
+/// UTF-8 text/plain encoded as 7-bit-safe Base64 with 76-column wrapping.
+pub fn text(headers: Vec<(str, str)>, body: str) -> Vec<u8> fails { mail.Error } {
+    for pair in headers {
+        if std.text.eq_ignore_ascii_case(pair.0, "mime-version") || std.text.eq_ignore_ascii_case(pair.0, "content-type") || std.text.eq_ignore_ascii_case(pair.0, "content-transfer-encoding") { fail .InvalidHeader }
+    }
+    let fields = headers.clone()
+    fields.push(("MIME-Version", "1.0"))
+    fields.push(("Content-Type", "text/plain; charset=utf-8"))
+    fields.push(("Content-Transfer-Encoding", "base64"))
+    let encoded = std.enc.base64_str(std.bytes.of_str(body), .Standard)
+    let wrapped = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < encoded.len() {
+        let end = std.num.min(at + 76, encoded.len())
+        wrapped.push_str(encoded[at..end])
+        wrapped.push_str("\r\n")
+        at = end
+    }
+    write(Value { headers: move fields, body: wrapped.into_vec() })?
+}
+
+pub fn decode_text(message: Value) -> str fails { mail.Error } {
+    // shortcut: plain UTF-8/ASCII only, add MIME parts and codecs before accepting richer content.
+    let media = lower(field(message.headers, "content-type", "text/plain; charset=us-ascii")?)
+    let parts = media.split(";")
+    if parts[0].trim() != "text/plain" || parts.len() > 2 { fail .UnsupportedContent }
+    let utf8 = false
+    if parts.len() == 2 {
+        let charset = parts[1].trim()
+        utf8 = charset == "charset=utf-8" || charset == "charset=\"utf-8\""
+        if !utf8 && charset != "charset=us-ascii" && charset != "charset=\"us-ascii\"" { fail .UnsupportedContent }
+    }
+    let encoding = lower(field(message.headers, "content-transfer-encoding", "7bit")?)
+    let bytes: Vec<u8> = []
+    if encoding == "base64" {
+        let compact = std.bytes.Bytes.new()
+        for b in message.body { if b != 13 && b != 10 && b != 9 && b != 32 { compact.push_byte(b) } }
+        bytes = try { std.enc.base64_decode_vec_with(compact, .Standard, .Strict)? }
+            catch { std.Malformed { .. } => fail .InvalidText }
+    } else if encoding == "7bit" || encoding == "8bit" {
+        if encoding == "7bit" { for b in message.body { if b == 0 || b > 127 { fail .InvalidText } } }
+        bytes = message.body.clone()
+    } else { fail .UnsupportedContent }
+    if !utf8 { for b in bytes { if b > 127 { fail .InvalidText } } }
+    try { std.bytes.to_str(bytes)? } catch { std.Malformed { .. } => fail .InvalidText }
+}
+
+priv fn name(key: str) -> str fails { mail.Error } {
+    if key.is_empty() { fail .InvalidHeader }
+    for i in 0..key.len() { let b = key.byte(i); if b < 33 || b > 126 || b == 58 { fail .InvalidHeader } }
+    key.clone()
+}
+
+priv fn field(headers: Vec<(str, str)>, key: str, fallback: str) -> str fails { mail.Error } {
+    let value = fallback.clone()
+    let seen = false
+    for pair in headers { if std.text.eq_ignore_ascii_case(pair.0, key) {
+        if seen { fail .InvalidHeader }
+        seen = true
+        value = pair.1.trim()
+    } }
+    value
+}
+
+priv fn lower(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..text.len() { out.push_byte(std.text.ascii_lower(text.byte(i))) }
+    out.to_str() ?? ""
+}

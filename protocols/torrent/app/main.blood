@@ -1,0 +1,55 @@
+namespace torrent.cli
+
+pub fn run(args: Vec<str>, signals: std.sys.SignalWatcher) needs { http.Client, PublishSys, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.Signals, std.tasks.Tasks }
+    fails { torrent.Error, std.sys.IoError, std.os.Errno } {
+    if args.len() < 2 { fail torrent.Error.Invalid { field: "usage: torrent info FILE | torrent download [-o OUTPUT] FILE" } }
+    let command = args[0]
+    let path: str = if command == "download" && args.len() == 4 && args[1] == "-o" { args[3].clone() } else if args.len() == 2 { args[1].clone() } else { fail torrent.Error.Invalid { field: "arguments" } }
+    if command != "info" && command != "download" { fail torrent.Error.Invalid { field: "command" } }
+    let bytes = std.sys.Fs.read_regular_bounded(path, torrent.metainfo.MAX_METAINFO_SIZE)?
+    let meta = torrent.metainfo.read(bytes)?
+    if command == "info" {
+        let lines: Vec<str> = ["Name: ${meta.info.name}", "InfoHash: ${torrent.metainfo.hash_hex(meta.info_hash)}", "PieceLength: ${meta.info.piece_length}", "Pieces: ${meta.info.pieces.len()}", "TotalLength: ${meta.info.total_length()?}"]
+        if !meta.comment.is_empty() { lines.push("Comment: ${meta.comment}") }
+        if !meta.created_by.is_empty() { lines.push("CreatedBy: ${meta.created_by}") }
+        if meta.info.files is .Multi(files) { for file in files { lines.push("File: ${std.text.join(file.path, "/")} (${file.length} bytes)") } }
+        for tracker in meta.trackers() { lines.push("Tracker: $tracker") }
+        std.sys.Stdio.write_out("${std.text.join(lines, "\n")}\n")?
+        return
+    }
+    let destination = if args.len() == 4 { args[2].clone() } else { validate_part(meta.info.name)?; meta.info.name.clone() }
+    {
+        let output = Output.create(meta, destination)?
+        errdefer Output.abort(mut output)
+        download_with_signals(meta, output, signals)?
+        output.publish()?
+    }
+    std.sys.Stdio.write_out("Downloaded ${meta.info.name} to $destination\n")?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, PublishSys, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        try {
+            let args = std.os.args()
+            let signals = std.sys.Signals.open([.Int, .Term])?
+            defer std.sys.Signals.close(move signals)?
+            provide { std.tasks.PoolTasks } { run(args, signals)? }
+            0u8
+        } catch {
+            torrent.Error.Invalid { field } => { std.sys.Stdio.eprintln(field); 1u8 },
+            torrent.Error.DownloadIncomplete { pieces, total, failures } => {
+                std.sys.Stdio.eprintln("downloaded $pieces of $total pieces")
+                for failure in failures { std.sys.Stdio.eprintln(failure) }
+                1u8
+            },
+            torrent.Error.TrackerFailure { reason } => { std.sys.Stdio.eprintln("tracker: $reason"); 1u8 },
+            torrent.Error.Missing { field } => { std.sys.Stdio.eprintln("missing field: $field"); 1u8 },
+            torrent.Error.Bencode { at } => { std.sys.Stdio.eprintln("invalid bencode at byte $at"); 1u8 },
+            torrent.Error.Cancelled => { std.sys.Stdio.eprintln("download cancelled"); 1u8 },
+            std.sys.IoError { kind: .Exists, path } => { std.sys.Stdio.eprintln("output already exists: $path"); 1u8 },
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln(std.text.show(std.sys.IoError { kind, path })); 1u8 },
+            std.os.Errno { code } => { std.sys.Stdio.eprintln("OS error: $code"); 1u8 },
+            error => { std.sys.Stdio.eprintln(std.text.show(error)); 1u8 },
+        }
+    }
+}

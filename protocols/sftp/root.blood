@@ -1,0 +1,316 @@
+namespace sftp
+
+pub extern service NativeFs {
+    fn open(root: i32, path: [u8], flags: u32, mode: u32) -> i32 fails { std.os.Errno } = "blood_sftp_open"
+    fn mkdir(root: i32, path: [u8], mode: u32) -> i32 fails { std.os.Errno } = "blood_sftp_mkdir"
+    fn remove(root: i32, path: [u8], directory: i32) -> i32 fails { std.os.Errno } = "blood_sftp_remove"
+    fn rename(root: i32, from: [u8], to: [u8], replace: i32) -> i32 fails { std.os.Errno } = "blood_sftp_rename"
+    fn symlink(root: i32, path: [u8], target: [u8]) -> i32 fails { std.os.Errno } = "blood_sftp_symlink"
+    fn readlink(root: i32, path: [u8], mut out: [u8]) -> i64 fails { std.os.Errno } = "blood_sftp_readlink"
+    fn realpath(root: i32, path: [u8], mut out: [u8]) -> i64 fails { std.os.Errno } = "blood_sftp_realpath"
+    fn metadata(fd: i32, flags: u32, uid: u32, gid: u32, mode: u32, atime: u32, mtime: u32) -> i32 fails { std.os.Errno } = "blood_sftp_metadata"
+}
+
+priv linear struct RootState { root: std.os.DirFd, files: Vec<OpenFile> = [], dirs: Vec<OpenDir> = [], next: u64 = 0 }
+
+/// Pins a native root. Every lookup is kernel-confined, including symbolic links.
+pub layer RootBackend(root: std.path.OsPath): Backend needs { std.os.Libc, NativeFs } fails { std.os.Errno } {
+    let state: std.sync.Shared<std.sync.Mutex<RootState>> = root_state(root)?
+    defer release_root(move state)
+    fn extensions() -> Vec<Pair> { [Pair { name: std.bytes.of_str("posix-rename@openssh.com"), data: [49] }] }
+    fn execute(request: RequestBody) -> ResponseBody fails { StatusError } {
+        let valid: Option<()> = try { validate_request(request)? }
+        if valid.is_none() { fail StatusError { status: Status { code: 5, message: "invalid request" } } }
+        std.sync.Shared.with_mutex<RootState, ResponseBody>(state) { mut state =>
+            try { root_execute(mut state, request)? } catch {
+                std.os.Errno { code } => fail StatusError { status: Status { code: native_code(code), message: "filesystem error $code" } },
+                _ => ?,
+            }
+        }
+    }
+    fn close() fails { StatusError } {
+        std.sync.Shared.with_mutex<RootState, ()>(state) { mut state =>
+            try { root_close_files(mut state)? } catch { std.os.Errno { code } => fail StatusError { status: Status { code: native_code(code), message: "close error $code" } } }
+        }
+    }
+}
+
+priv fn root_state(path: std.path.OsPath) -> std.sync.Shared<std.sync.Mutex<RootState>> needs { std.os.Libc, NativeFs } fails { std.os.Errno } {
+    if !std.os.linux() { fail std.os.Errno { code: std.os.ENOSYS } }
+    let root = std.os.DirFd.open_dir_nofollow_bytes(path.view_of())?
+    errdefer std.os.DirFd.close_quiet(move root)
+    let probe = std.os.from_raw(NativeFs.open(root.raw_fd(), b".", 256, 0)?)
+    std.os.close(move probe)?
+    std.sync.Shared.new_mutex<RootState>(RootState { root: move root })
+}
+
+priv fn native_code(code: i32) -> u32 {
+    if code == std.os.ENOENT || code == std.os.ENOTDIR { 2 }
+    else if code == std.os.EACCES || code == std.os.EPERM || code == std.os.EXDEV || code == std.os.ELOOP { 3 }
+    else if code == std.os.ENOSYS || code == std.os.ENOTSUP { 8 }
+    else { 4 }
+}
+
+/// POSIX byte paths, absolute paths relative to root, with traversal rejected.
+pub fn confined_path(path: [u8]) -> Vec<u8> fails { StatusError } {
+    if path.len() > 4095 { fail StatusError { status: Status { code: 5, message: "path is too long" } } }
+    let out = std.bytes.Bytes.new()
+    let start: u64 = 0
+    for i in 0..=path.len() {
+        if i < path.len() && path[i] == 0 { fail StatusError { status: Status { code: 5, message: "NUL in path" } } }
+        if i == path.len() || path[i] == 47 {
+            let part = path[start..i]
+            if std.bytes.cmp(part, b"..") == .Equal { fail StatusError { status: Status { code: 3, message: "parent traversal is not allowed" } } }
+            if !part.is_empty() && std.bytes.cmp(part, b".") != .Equal {
+                if !out.is_empty() { out.push_byte(47) }
+                out.push_bytes(part)
+            }
+            start = i + 1
+        }
+    }
+    if out.is_empty() { out.push_byte(46) }
+    out.into_vec()
+}
+
+priv fn root_open(state: RootState, path: [u8], flags: u32, mode: u32) -> std.os.Fd needs { NativeFs } fails { StatusError, std.os.Errno } {
+    std.os.from_raw(NativeFs.open(state.root.raw_fd(), confined_path(path)?, flags, mode)?)
+}
+
+priv fn native_attrs(fd: std.os.Fd) -> Attributes needs { std.os.Libc } fails { std.os.Errno } {
+    stat_attrs(fd.fstat()?)
+}
+
+priv fn native_set(mut fd: std.os.Fd, attrs: Attributes) -> () needs { std.os.Libc, NativeFs } fails { StatusError, std.os.Errno } {
+    if attrs.extended.is_some() { fail StatusError { status: Status { code: 8, message: "extended attributes are unsupported" } } }
+    if attrs.size is .Some(size) { std.os.ftruncate(mut fd, size)? }
+    let owner = attrs.owner ?? Owner { uid: 0, gid: 0 }
+    let times = attrs.times ?? Times { atime: 0, mtime: 0 }
+    let flags: u32 = 0
+    if attrs.owner.is_some() { flags = flags | 2 }
+    if attrs.permissions.is_some() { flags = flags | 4 }
+    if attrs.times.is_some() { flags = flags | 8 }
+    let _ = NativeFs.metadata(fd.borrow().raw_fd(), flags, owner.uid, owner.gid, attrs.permissions ?? 0u32, times.atime, times.mtime)?
+}
+
+priv fn root_close_file(move file: OpenFile) -> () needs { std.os.Libc } fails { std.os.Errno } {
+    let OpenFile { fd, .. } = move file
+    std.os.close(move fd)?
+}
+
+priv fn root_close_files(mut state: RootState) -> () needs { std.os.Libc } fails { std.os.Errno } {
+    let error: Option<std.os.Errno> = .None
+    while state.files.len() > 0 {
+        let file = state.files.pop_linear() ?? break
+        let result = try { root_close_file(move file)? }
+        if result is .Err(e) { if error.is_none() { error = .Some(e) } }
+    }
+    state.dirs.clear()
+    if error is .Some(e) { fail e }
+}
+
+priv fn root_cleanup(move state: RootState) -> () needs { std.os.Libc } {
+    let RootState { root, files, .. } = move state
+    std.Vec.drain_with(move files) { move file =>
+        let _ignored: Option<()> = try { root_close_file(move file)? }
+    }
+    std.os.DirFd.close_quiet(move root)
+}
+
+priv fn release_root(move state: std.sync.Shared<std.sync.Mutex<RootState>>) -> () needs { std.os.Libc } {
+    std.sync.Shared.release_with(move state) { move lock => root_cleanup(move std.sync.Mutex.into_inner(move lock)) }
+}
+
+priv fn root_file(state: RootState, handle: [u8]) -> u64 fails { StatusError } {
+    for i in 0..state.files.len() { if std.bytes.cmp(handle, state.files[i].token) == .Equal { return i } }
+    fail StatusError { status: Status { code: 4, message: "invalid file handle" } }
+}
+
+priv fn root_dir(state: RootState, handle: [u8]) -> Option<u64> {
+    for i in 0..state.dirs.len() { if std.bytes.cmp(handle, state.dirs[i].token) == .Equal { return .Some(i) } }
+    .None
+}
+
+priv fn root_token(mut state: RootState) -> Vec<u8> fails { StatusError } {
+    if state.next == 18446744073709551615 { fail StatusError { status: Status { code: 4, message: "handles exhausted" } } }
+    state.next = state.next + 1
+    std.bytes.of_str("h${state.next}")
+}
+
+priv fn root_execute(mut state: RootState, request: RequestBody) -> ResponseBody needs { std.os.Libc, NativeFs } fails { StatusError, std.os.Errno } {
+    match request {
+        .Open { path, flags, attrs } => {
+            if attrs.extended.is_some() { return rejected(8, "extended attributes are unsupported") }
+            if flags & 3 == 0 || (flags & (OPEN_TRUNCATE | OPEN_APPEND) != 0 && flags & OPEN_WRITE == 0) { return rejected(5, "invalid access flags") }
+            let mode = (attrs.permissions ?? 420u32) & 4095
+            let created = false
+            let fd = if flags & OPEN_CREATE != 0 {
+                try {
+                    let initial_flags = flags | OPEN_EXCLUSIVE | (if attrs.size.is_some() { OPEN_WRITE } else { 0u32 })
+                    let fd = root_open(state, path, initial_flags, mode)?
+                    created = true
+                    move fd
+                } catch {
+                    std.os.Errno { code } if code == std.os.EEXIST && flags & OPEN_EXCLUSIVE == 0 => {
+                        try { root_open(state, path, flags & 4294967255, mode)? }
+                        catch {
+                            std.os.Errno { code } if code == std.os.ENOENT => {
+                                // openat2 cannot report creation through a dangling link without racing.
+                                if attrs.size.is_some() || attrs.owner.is_some() || attrs.times.is_some() {
+                                    fail StatusError { status: Status { code: 8, message: "creation metadata through a dangling link is unsupported" } }
+                                }
+                                root_open(state, path, flags, mode)?
+                            },
+                            _ => ?,
+                        }
+                    },
+                    _ => ?,
+                }
+            } else { root_open(state, path, flags, mode)? }
+            errdefer std.os.close_quiet(move fd)
+            if std.sys.stat_mode(fd.fstat()?).to_u32() & 61440 != 32768 { fail StatusError { status: Status { code: 4, message: "not a regular file" } } }
+            if flags & OPEN_TRUNCATE != 0 { std.os.ftruncate(mut fd, 0)? }
+            if created {
+                let initial = attrs.clone()
+                initial.permissions = .None
+                native_set(mut fd, initial)?
+            }
+            let handle = root_token(mut state)?
+            state.files.push_linear(OpenFile { token: handle.clone(), fd: move fd, flags })
+            .Handle(move handle)
+        },
+        .Close(handle) => {
+            if root_dir(state, handle) is .Some(at) { let _ = state.dirs.try_remove(at); return ok() }
+            let at = root_file(state, handle)?
+            let file = state.files.remove(at) ?? fail StatusError { status: Status { code: 4, message: "invalid file handle" } }
+            root_close_file(move file)?
+            ok()
+        },
+        .Read { handle, offset, length } => {
+            let at = root_file(state, handle)?
+            if state.files[at].flags & OPEN_READ == 0 { return rejected(3, "not readable") }
+            let out = std.bytes.Bytes.zeroed(length.to_u64())
+            let n = state.files[at].fd.pread(mut out.slice_mut(0, out.len()), offset)?
+            if n == 0 && length != 0 { rejected(1, "") } else { out.resize(n, 0); .Data(out.into_vec()) }
+        },
+        .Write { handle, offset, data } => {
+            let at = root_file(state, handle)?
+            let file = state.files[at]
+            if file.flags & OPEN_WRITE == 0 { return rejected(3, "not writable") }
+            if offset > 9223372036854775807 || data.len() > 9223372036854775807 - offset { return rejected(4, "offset is too large") }
+            let written: u64 = 0
+            while written < data.len() {
+                let n = if file.flags & OPEN_APPEND != 0 {
+                    try { std.os.Libc.write(file.fd.borrow().raw_fd(), data.view_of()[written..data.len()])?.to_u64() }
+                    catch { std.os.Errno { code } if code == std.os.EINTR => continue, _ => ? }
+                } else { file.fd.pwrite(data.view_of()[written..data.len()], offset + written)? }
+                if n == 0 { return rejected(4, "short write") }
+                written = written + n
+            }
+            ok()
+        },
+        .Stat(path) | .Lstat(path) => {
+            let flags: u32 = if request is .Lstat(_) { 768 } else { 256 }
+            let fd = root_open(state, path, flags, 0)?
+            defer std.os.close(move fd)?
+            .Attrs(native_attrs(fd)?)
+        },
+        .Fstat(handle) => { let at = root_file(state, handle)?; .Attrs(native_attrs(state.files[at].fd)?) },
+        .Setstat { path, attrs } => {
+            if attrs.extended.is_some() { return rejected(8, "extended attributes are unsupported") }
+            let flags: u32 = if attrs.size.is_some() { OPEN_WRITE } else { 256 }
+            let fd = root_open(state, path, flags, 0)?
+            defer std.os.close(move fd)?
+            native_set(mut fd, attrs)?
+            ok()
+        },
+        .Fsetstat { handle, attrs } => {
+            let at = root_file(state, handle)?
+            if attrs.size.is_some() && state.files[at].flags & OPEN_WRITE == 0 { return rejected(3, "not writable") }
+            native_set(mut state.files[at].fd, attrs)?
+            ok()
+        },
+        .Opendir(path) => {
+            let fd = root_open(state, path, 1024, 0)?
+            let dir = std.os.DirFd.from_raw(std.os.into_raw(move fd))
+            defer std.os.DirFd.close(move dir)?
+            let cursor = std.os.DirCursor.new()
+            let scratch = std.bytes.Bytes.new()
+            let entries: Vec<Entry> = []
+            loop {
+                let .Some(entry) = cursor.next(dir, mut scratch, 65536)? else { break }
+                let name = copy_bytes(scratch.view_of()[entry.name_off..entry.name_off + entry.name_len])
+                let stat = dir.fstatat_bytes(name, std.os.AT_SYMLINK_NOFOLLOW)?
+                entries.push(Entry { filename: move name, attrs: stat_attrs(stat) })
+            }
+            let handle = root_token(mut state)?
+            state.dirs.push(OpenDir { token: handle.clone(), entries: move entries })
+            .Handle(move handle)
+        },
+        .Readdir(handle) => {
+            let .Some(at) = root_dir(state, handle) else { return rejected(4, "invalid directory handle") }
+            let dir = state.dirs[at]
+            if dir.at == dir.entries.len() { return rejected(1, "") }
+            let end = std.num.min(dir.at + 64, dir.entries.len())
+            let entries = dir.entries.slice(dir.at, end)
+            state.dirs[at].at = end
+            .Names(move entries)
+        },
+        .Mkdir { path, attrs } => {
+            if attrs.extended.is_some() || attrs.size.is_some() { return rejected(8, "unsupported directory attributes") }
+            let path = confined_path(path)?
+            let _ = NativeFs.mkdir(state.root.raw_fd(), path, attrs.permissions ?? 493u32)?
+            let fd = root_open(state, path, 256, 0)?
+            defer std.os.close(move fd)?
+            let initial = attrs.clone()
+            initial.permissions = .None
+            native_set(mut fd, initial)?
+            ok()
+        },
+        .Remove(path) | .Rmdir(path) => {
+            let directory: i32 = if request is .Rmdir(_) { 1 } else { 0 }
+            let _ = NativeFs.remove(state.root.raw_fd(), confined_path(path)?, directory)?
+            ok()
+        },
+        .Rename { oldpath, newpath } => {
+            let _ = NativeFs.rename(state.root.raw_fd(), confined_path(oldpath)?, confined_path(newpath)?, 0)?
+            ok()
+        },
+        .Extended { name, data } => {
+            if name != b"posix-rename@openssh.com" { return rejected(8, "unsupported extension") }
+            let paths: Option<(Vec<u8>, Vec<u8>)> = try { rename_paths(data)? }
+            let .Some(paths) = paths else { return rejected(5, "malformed rename extension") }
+            let _ = NativeFs.rename(state.root.raw_fd(), confined_path(paths.0)?, confined_path(paths.1)?, 1)?
+            ok()
+        },
+        .Symlink { linkpath, targetpath } => {
+            let _ = os_path(targetpath)?
+            let _ = NativeFs.symlink(state.root.raw_fd(), confined_path(linkpath)?, targetpath)?
+            ok()
+        },
+        .Readlink(path) => {
+            let out = std.bytes.Bytes.zeroed(4096)
+            let n = NativeFs.readlink(state.root.raw_fd(), confined_path(path)?, mut out.slice_mut(0, 4096))?.to_u64()
+            if n == 4096 { return rejected(4, "link target too long") }
+            out.resize(n, 0)
+            .Names([Entry { filename: out.into_vec() }])
+        },
+        .Realpath(path) => {
+            let out = std.bytes.Bytes.zeroed(4096)
+            let n = NativeFs.realpath(state.root.raw_fd(), confined_path(path)?, mut out.slice_mut(0, 4096))?.to_u64()
+            out.resize(n, 0)
+            .Names([Entry { filename: out.into_vec() }])
+        },
+    }
+}
+
+priv fn stat_attrs(stat: std.sys.CStat) -> Attributes {
+    let attrs = Attributes {
+        size: .Some(std.num.max(std.sys.stat_size(stat), 0i64).to_u64()),
+        owner: .Some(Owner { uid: std.sys.stat_uid(stat), gid: std.sys.stat_gid(stat) }),
+        permissions: .Some(std.sys.stat_mode(stat).to_u32()),
+    }
+    let atime = std.sys.stat_atime(stat).sec
+    let mtime = std.sys.stat_mtime(stat).sec
+    if atime >= 0 && atime <= 4294967295 && mtime >= 0 && mtime <= 4294967295 { attrs.times = .Some(Times { atime: atime.to_u32(), mtime: mtime.to_u32() }) }
+    attrs
+}

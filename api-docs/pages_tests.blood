@@ -1,0 +1,110 @@
+namespace api_docs
+
+test "HTML escaping covers attributes and Unicode without double escaping" {
+    assert escape.html("<a href=\"x\">Tom & 'Jerry' é</a>") == "&lt;a href=&quot;x&quot;&gt;Tom &amp; &#39;Jerry&#39; é&lt;/a&gt;"
+    assert escape.json_string("a\"b\\c\nd") == "\"a\\\"b\\\\c\\nd\""
+    assert escape.json_string("\u{0001}&") == "\"\\u0001\\u0026\""
+    assert escape.json_string("x\u{2028}y\u{2029}") == "\"x\\u2028y\\u2029\""
+    let text = "</ScRiPt><!--<script>alert(1)</script>&é"
+    let encoded = escape.json_string(text)
+    assert !encoded.contains("<")
+    assert !encoded.contains(">")
+    assert !encoded.contains("&")
+    assert std.json.decode<str>(encoded)? == text
+}
+
+test "asset URLs reject script schemes and parser whitespace tricks" {
+    for url in ["javascript:alert(1)", "JaVaScRiPt:alert(1)", "data:text/html,hi", "//host/x.js", " /x", "/x\ny", "https:\\evil", "", "x\u{0000}y"] {
+        assert (try escape.url(url)).is_err()
+    }
+    assert escape.url("/static/x.js?a=1&b=2")? == "/static/x.js?a=1&amp;b=2"
+    assert escape.url("https://example.test/a\"x.js")? == "https://example.test/a&quot;x.js"
+    assert escape.url("assets/x.js")? == "assets/x.js"
+}
+
+test "Scalar retains Roc defaults and all named themes" {
+    let options = scalar.Options {}
+    let config = scalar.config(options)
+    assert config.get("url")?.as_str() == .Some("/openapi.json")
+    assert config.get("darkMode")?.as_bool() == .Some(false)
+    assert config.get("layout")?.as_str() == .Some("modern")
+    assert scalar.page(options)?.contains("@1.52.6/")
+    for pair in [(scalar.Theme.Default, "default"), (.Alternate, "alternate"), (.Moon, "moon"), (.Purple, "purple"),
+        (.Solarized, "solarized"), (.BluePlanet, "bluePlanet"), (.DeepSpace, "deepSpace"), (.Saturn, "saturn"),
+        (.Kepler, "kepler"), (.Mars, "mars"), (.None, "none")] {
+        assert scalar.theme_name(pair.0) == pair.1
+    }
+}
+
+test "Scalar options cover Go configuration, sources and safe arbitrary values" {
+    let extra = Map.new<str, std.json.Value>()
+    extra.insert("custom", json.text("</script><img src=x onerror=alert(1)>"))
+    let options = scalar.Options {
+        title: "Pets <API>", theme: .BluePlanet, layout: .Classic, dark_mode: true, js_url: "/static/scalar.js",
+        sources: [scalar.Source { url: "/v1.json", title: "v1", default: true }, scalar.Source { url: "/v2.json", slug: "v2" }],
+        custom_css: "body {color:red}", show_toolbar: .Localhost, show_developer_tools: .Always,
+        hide_client_button: true, disable_agent: true, disable_mcp: true, proxy: "/proxy", base_server_url: "/api",
+        hide_models: true, hide_download_button: true, hide_search: true, show_operation_id: true, extra: move extra,
+    }
+    let config = scalar.config(options)
+    assert (try config.get("url")).is_err()
+    assert config.get("sources")?.len() == 2
+    assert config.get("theme")?.as_str() == .Some("bluePlanet")
+    assert config.get("layout")?.as_str() == .Some("classic")
+    assert config.get("agent")?.get("disabled")?.as_bool() == .Some(true)
+    assert config.get("mcp")?.get("disabled")?.as_bool() == .Some(true)
+    assert config.get("showToolbar")?.as_str() == .Some("localhost")
+    assert config.get("showDeveloperTools")?.as_str() == .Some("always")
+    assert config.get("servers")?.at(0)?.get("url")?.as_str() == .Some("/api")
+    let html = scalar.page(options)?
+    assert html.contains("<title>Pets &lt;API&gt;</title>")
+    assert html.contains("<script src=\"/static/scalar.js\"></script>")
+    assert !html.contains("<img src=x")
+    assert html.contains("\\u003c/script\\u003e")
+    assert html.contains("background: #09090c")
+}
+
+test "branding and all page insertion points escape malicious markup" {
+    let attack = "\"><script>alert('x')</script>"
+    let brand = Branding { title: attack.clone(), subtitle: attack.clone(), logo_url: "/logo.svg?x=\"&y=1", logo_alt: attack.clone(), favicon_url: "/icon.svg?x=\"", favicon_type: attack.clone() }
+    let scalar_html = scalar.page(scalar.Options { spec_url: attack.clone(), title: attack.clone(), branding: .Some(brand.clone()), env_badge: attack.clone(), custom_css: "</script><script>bad()</script>" })?
+    let swagger_html = swagger.page(swagger.Options { spec_url: attack.clone(), title: attack.clone(), branding: .Some(brand), env_badge: attack.clone(), filter: .Some(attack.clone()) })?
+    for html in [scalar_html, swagger_html] {
+        assert !html.contains("<script>alert")
+        assert !html.contains("<script>bad")
+        assert html.contains("&lt;script&gt;")
+        assert html.contains("\\u003cscript\\u003e")
+        assert html.contains("type=\"application/json\"")
+    }
+    assert (try scalar.page(scalar.Options { js_url: "javascript:alert(1)" })).is_err()
+    assert (try swagger.page(swagger.Options { css_url: "data:text/css,x" })).is_err()
+    assert (try scalar.page(scalar.Options { branding: .Some(Branding { logo_url: "data:image/svg+xml,bad" }) })).is_err()
+}
+
+test "Swagger options retain Roc defaults plus Go display and auth options" {
+    let defaults = swagger.config(swagger.Options {})
+    assert defaults.get("deepLinking")?.as_bool() == .Some(true)
+    assert defaults.get("tryItOutEnabled")?.as_bool() == .Some(false)
+    assert defaults.get("docExpansion")?.as_str() == .Some("list")
+    let headers = Map.new<str, str>()
+    headers.insert("X-Test", "</script><script>alert(1)</script>")
+    let options = swagger.Options { colour_scheme: .Dark, expansion: .Collapsed, try_it_out: true, dist_url: "/static/",
+        filter: .Some(""), persist_authorization: true, display_request_duration: true,
+        default_models_expand_depth: -1, default_model_expand_depth: 2, display_operation_id: true,
+        show_extensions: true, show_common_extensions: true, request_headers: move headers }
+    let config = swagger.config(options)
+    assert config.get("filter")?.as_bool() == .Some(true)
+    assert config.get("persistAuthorization")?.as_bool() == .Some(true)
+    assert config.get("defaultModelsExpandDepth")?.as_i64() == .Some(-1)
+    assert config.get("docExpansion")?.as_str() == .Some("none")
+    let html = swagger.page(options)?
+    assert html.contains("<html lang=\"en\" class=\"dark-mode\">")
+    assert html.contains("src=\"/static/swagger-ui-bundle.js\"")
+    assert html.contains("src=\"/static/swagger-ui-standalone-preset.js\"")
+    assert html.contains("href=\"/static/swagger-ui.css\"")
+    assert !html.contains("<script>alert")
+    assert html.contains("requestInterceptor")
+    assert swagger.page(swagger.Options { colour_scheme: .Light })?.contains("MutationObserver")
+    assert !swagger.page(swagger.Options {})?.contains("MutationObserver")
+    assert swagger.config(swagger.Options { expansion: .Full, filter: .Some("pets") }).get("docExpansion")?.as_str() == .Some("full")
+}

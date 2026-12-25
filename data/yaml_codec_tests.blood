@@ -1,0 +1,60 @@
+namespace data.codec
+
+test "YAML core exact scalar numbers and block collections" {
+    assert data.yaml.decode("")? == .Null
+    assert data.json.encode(data.yaml.decode("[null, ~, TRUE, false, 012, +1, -.5, 1., 1e+02, 0xFF, 0o10]")?)? == "[null,null,true,false,12,1,-0.5,1.0,1e+02,255,8]"
+    assert data.json.encode(data.yaml.decode("users:\n  - name: Alex\n    admin: false\n  - name: Sam\n    admin: true\nempty:\n")?)? == "{\"empty\":null,\"users\":[{\"admin\":false,\"name\":\"Alex\"},{\"admin\":true,\"name\":\"Sam\"}]}"
+    assert data.json.encode(data.yaml.decode("list:\n- one\n- two\nnext: yes")?)? == "{\"list\":[\"one\",\"two\"],\"next\":\"yes\"}"
+    assert data.yaml.format("z: yes\na: null")? == "{\"a\":null,\"z\":\"yes\"}\n"
+    assert data.json.encode(data.yaml.decode("[+.5, 000, -001, 00.20e-01, 123456789012345678901234567890]")?)? == "[0.5,0,-1,0.20e-01,123456789012345678901234567890]"
+    assert data.yaml.decode("'quoted # key': 'not # a comment' # trailing\ntext: 'He said \"hello\"'")? == data.json.decode("{\"quoted # key\":\"not # a comment\",\"text\":\"He said \\\"hello\\\"\"}")?
+    for bad in ["a: 1\na: 2", "a: {b: 1, b: 2}", "a: [1,,2]", "a: [1 2", "a: 1\n  b: 2", "a:\n\tb: 2", "true: value", "{1: value}", "[a: b]", "[\"a\":1]", "a: \"unterminated", "? key\n: value"] { assert (try data.yaml.decode(bad)).is_err() }
+    assert data.yaml.decode("--- # document\na: # nested\n  b: 1 # value\n... # end")? == data.json.decode("{\"a\":{\"b\":1}}")?
+    for unsupported in ["x: &anchor value", "x: *alias", "x: !!str value", "x: |\n  text", "x: >\n  text", "---\nx: 1\n---\nx: 2", "x: .inf", "x: text\n  continuation", "x: {\n y: 1\n}", "x: plain [brackets]", "x: it's plain"] {
+        assert (try data.yaml.decode(unsupported)).is_err()
+    }
+}
+
+test "YAML version profiles legacy booleans octal base60 and directives" {
+    let source = "[yes, NO, on, y, 012, 08, 0b10, 1_000, 1:20, 1e3, 1.0e3]"
+    assert data.json.encode(data.yaml.decode_version(source, .V1_1)?)? == "[true,false,true,true,10,\"08\",2,1000,80,\"1e3\",\"1.0e3\"]"
+    assert data.json.encode(data.yaml.decode_version(source, .V1_2)?)? == "[\"yes\",\"NO\",\"on\",\"y\",12,8,\"0b10\",\"1_000\",\"1:20\",1e3,1.0e3]"
+    data.yaml.validate("%YAML 1.1\n---\nenabled: YES", .V1_1)?
+    assert (try data.yaml.validate("%YAML 1.1\n---\na: 1", .V1_2)).err() == .Some(Error.YamlVersionMismatch { expected: "1.2", declared: "1.1" })
+    assert (try data.yaml.validate("%YAML 1.3\n---\na: 1", .V1_2)).err() == .Some(Error.UnsupportedYamlVersion("1.3"))
+    assert (try data.yaml.validate("2001-12-15", .V1_1)).err() == .Some(Error.UnsupportedYaml(1))
+    assert data.yaml.encode_version(number("1e2")?, .V1_1)? == "1.0e+2\n"
+    for token in ["685230", "+685_230", "02472256", "0x_0A_74_AE", "0b1010_0111_0100_1010_1110", "190:20:30"] { assert data.yaml.scalar(token, 1, .V1_1)? == number("685230")? }
+    assert data.yaml.scalar("+1:02:03.40", 1, .V1_1)? == number("3723.40")?
+    assert (try data.yaml.scalar("18446744073709551615:59", 1, .V1_1)).err() == .Some(Error.UnsupportedYaml(1))
+    assert data.yaml.decode_version("a: 1\u{85}b: 2\u{2028}c: 3\u{2029}", .V1_1)? == data.json.decode("{\"a\":1,\"b\":2,\"c\":3}")?
+    assert (try data.yaml.decode_version("a: 1\u{85}b: 2\u{2028}c: 3", .V1_2)).is_err()
+    for token in ["_.5", "__1:20", "08", "0o10", "1e3", "1.2e3", "190:60:30", "0:20", "1:000", "0b102", "0XFF"] { assert data.yaml.scalar(token, 1, .V1_1)? == .Str(token.clone()) }
+}
+
+test "YAML escapes controls and container depth" {
+    let value = data.json.decode("{\"controls\":\"\\u0000\\u007f\\u0080\\uffff\\n\\t😀\",\"values\":[null,false,-0,[],{}]}")?
+    for version in [data.yaml.Version.V1_1, data.yaml.Version.V1_2] {
+        let encoded = data.yaml.encode_version(value, version)?
+        let result = try data.yaml.decode_version(encoded, version)
+        assert result? == value
+    }
+    data.yaml.validate("\"raw\u{7f}\"", .V1_2)?
+    assert (try data.yaml.validate("\"raw\u{80}\"", .V1_1)).is_err()
+    assert (try data.yaml.validate("x: a\u{7f}", .V1_2)).is_err()
+    for bad in ["\"\\q\"", "\"\\xG0\"", "\"\\ud800\"", "\"\\U00110000\""] { assert (try data.yaml.decode(bad)).is_err() }
+    assert data.yaml.decode("\"\\0\\a\\v\\e\\ \\N\\_\\L\\P\\/\\xE9\"")? == .Str("\u{0}\u{7}\u{b}\u{1b} \u{85}\u{a0}\u{2028}\u{2029}/é")
+    for code in 0..256 {
+        let bytes: [u8; 4] = [0u8; 4]
+        let count = std.bytes.encode_utf8_at(mut bytes, 0, code.to_u32()) ?? 0
+        let text = std.text.from_utf8_slice(bytes[0..count]) ?? ""
+        let object = std.json.object()
+        object.push(text, .Str(text.clone()))
+        let value = object.finish()
+        assert data.yaml.decode(data.yaml.encode(value)?)? == value
+    }
+    let text = "null"
+    for _ in 0..128 { text = "[${text}]" }
+    let _ = data.yaml.decode(text)?
+    assert (try data.yaml.decode("[${text}]")).err() == .Some(Error.TooDeep)
+}

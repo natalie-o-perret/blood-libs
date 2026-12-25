@@ -1,0 +1,81 @@
+namespace ftp.passive
+
+@derive(Eq)
+pub struct Address { host: str, port: u16 }
+
+pub fn parse_pasv(reply: ftp.Reply) -> Address fails { ftp.Error } {
+    expect(reply, 227)?
+    let text = reply.text()
+    let inner = between(text) ?? last_word(text)
+    parse_port(inner)?
+}
+
+pub fn parse_port(text: str) -> Address fails { ftp.Error } {
+    let parts = text.split(",")
+    if parts.len() != 6 { fail .Malformed }
+    let octets: Vec<u64> = []
+    for part in parts { octets.push(decimal(part.trim(), 255)?) }
+    let port = (octets[4] * 256 + octets[5]).to_u16()
+    if port == 0 { fail .Malformed }
+    Address { host: "${octets[0]}.${octets[1]}.${octets[2]}.${octets[3]}", port }
+}
+
+pub fn parse_epsv(reply: ftp.Reply) -> u16 fails { ftp.Error } {
+    expect(reply, 229)?
+    let inner = between(reply.text())?
+    if inner.len() < 5 { fail .Malformed }
+    let delimiter = inner.byte(0)
+    if delimiter < 33 || delimiter > 126 || inner.byte(1) != delimiter || inner.byte(2) != delimiter || inner.byte(inner.len() - 1) != delimiter { fail .Malformed }
+    let port = decimal(inner[3..inner.len() - 1], 65535)?
+    if port == 0 { fail .Malformed }
+    port.to_u16()
+}
+
+pub fn format_port(host: str, port: u16) -> str fails { ftp.Error } {
+    let parts = host.split(".")
+    if parts.len() != 4 || port == 0 { fail .Malformed }
+    let values: Vec<str> = []
+    for part in parts { values.push("${decimal(part, 255)?}") }
+    "${std.text.join(values, ",")},${port / 256},${port % 256}"
+}
+
+pub fn format_eprt(host: str, port: u16) -> str fails { ftp.Error } {
+    let address = try { std.sys.SocketAddr.parse_ip(host, port)? } catch { std.Malformed { .. } => fail .Malformed }
+    if port == 0 { fail .Malformed }
+    let family: u8 = if address.is_v6() { 2 } else { 1 }
+    "|${family}|${address.ip().text()}|${port}|"
+}
+
+pub fn parse_eprt(text: str) -> std.sys.SocketAddr fails { ftp.Error } {
+    if text.is_empty() { fail .Malformed }
+    let delimiter = text.byte(0)
+    if delimiter < 33 || delimiter > 126 { fail .Malformed }
+    let sep = std.bytes.to_str([delimiter]) ?? ""
+    let parts = text.split(sep)
+    if parts.len() != 5 || parts[0] != "" || parts[4] != "" || (parts[1] != "1" && parts[1] != "2") { fail .Malformed }
+    let port = decimal(parts[3], 65535)?
+    if port == 0 { fail .Malformed }
+    let address = try { std.sys.SocketAddr.parse_ip(parts[2], port.to_u16())? } catch { std.Malformed { .. } => fail .Malformed }
+    if (parts[1] == "1") != address.is_v4() { fail .Malformed }
+    address
+}
+
+priv fn decimal(text: str, max: u64) -> u64 fails { ftp.Error } {
+    if text.is_empty() { fail .Malformed }
+    for i in 0..text.len() { if text.byte(i) < 48 || text.byte(i) > 57 { fail .Malformed } }
+    let n = try { std.num.parse_u64(text)? } catch { std.Malformed { .. } | std.Overflow { .. } => fail .Malformed }
+    if n > max { fail .Malformed }
+    n
+}
+priv fn expect(reply: ftp.Reply, code: u16) fails { ftp.Error } { if reply.code != code { fail .WrongCode { code: reply.code } } }
+priv fn between(text: str) -> str fails { ftp.Error } {
+    let open = text.find("(") ?? text.len()
+    if open == text.len() { fail .Malformed }
+    let close = text.find_from(")", open + 1) ?? text.len()
+    if close == text.len() { fail .Malformed }
+    text[open + 1..close].clone()
+}
+priv fn last_word(text: str) -> str {
+    let parts = text.split(" ")
+    parts[parts.len() - 1].clone()
+}

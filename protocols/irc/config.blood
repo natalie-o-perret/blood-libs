@@ -1,0 +1,52 @@
+namespace irc.config
+
+pub enum Credentials { Shared(str), Accounts(Map<str, str>) }
+
+pub fn valid_token(token: str) -> bool { token.len() >= 16 && token.len() <= 128 && irc.safe(token) }
+pub fn valid_account(name: str) -> bool {
+    if name.is_empty() || name.len() > 32 { return false }
+    for b in std.bytes.of_str(name) { if !(b >= 97 && b <= 122 || b >= 48 && b <= 57 || b == 95 || b == 45) { return false } }
+    true
+}
+
+pub fn accounts(text: str) -> Credentials fails { irc.Error } {
+    let out = Map.new<str, str>()
+    for line in text.lines() {
+        let eq = line.find("=") ?? line.len()
+        if eq == line.len() { fail irc.Error.InvalidConfig }
+        let name = line[0..eq]
+        let token = line[eq + 1..line.len()]
+        if !valid_account(name) || !valid_token(token) || name.len() + token.len() + 1 > 128 || out.contains(name) || out.len() >= 12 { fail irc.Error.InvalidConfig }
+        for other in out.keys_view() { if (out.get(other) ?? "") == token { fail irc.Error.InvalidConfig } }
+        out.insert(name.clone(), token.clone())
+    }
+    if out.len() == 0 { fail irc.Error.InvalidConfig }
+    .Accounts(move out)
+}
+
+pub fn from_env() -> Credentials needs { std.sys.Env } fails { irc.Error } {
+    if std.sys.Env.var("IRC_ACCOUNTS") is .Some(text) { return accounts(text)? }
+    let token = std.sys.Env.var("IRC_PASSWORD") ?? ""
+    if !valid_token(token) { fail irc.Error.InvalidConfig }
+    .Shared(move token)
+}
+
+pub fn verify(config: Credentials, input: str) -> Option<irc.sessions.Owner> {
+    match config {
+        .Shared(token) => if std.crypto.ct_eq(std.bytes.of_str(token), std.bytes.of_str(input)) { .Some(.Transient) } else { .None },
+        .Accounts(accounts) => {
+            let colon = input.find(":") ?? input.len()
+            if colon == input.len() { return .None }
+            let name = input[0..colon]
+            let supplied = input[colon + 1..input.len()]
+            let token = accounts.get(name) ?? ""
+            if !token.is_empty() && std.crypto.ct_eq(std.bytes.of_str(token), std.bytes.of_str(supplied)) { .Some(.Account(name.clone())) } else { .None }
+        },
+    }
+}
+
+pub fn port(text: str) -> u16 fails { irc.Error } {
+    let n = irc.dcc.uint(text)?
+    if n > 65535 { fail irc.Error.InvalidPort }
+    n.to_u16()
+}

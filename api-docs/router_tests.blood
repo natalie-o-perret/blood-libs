@@ -1,0 +1,203 @@
+namespace api_docs
+
+priv fn response_text(response: http.Response) -> str {
+    match response.body { .Text(text) => text.clone(), .Empty => "", .Bytes(_) => "binary" }
+}
+
+priv fn echo(operation: str, input: Input) -> Result<std.json.Value, HttpError> {
+    .Ok(json.object([
+        ("operation", json.text(operation)), ("path", input.path.clone()), ("query", input.query.clone()),
+        ("headers", input.headers.clone()), ("body", input.body.clone()),
+    ]))
+}
+
+priv fn send(router: Router, method: http.Method, target: str, headers: str = "", body: str = "") -> http.Response {
+    let wire = "${http.method_name(method)} $target HTTP/1.1\r\nHost: localhost\r\nContent-Length: ${body.len()}\r\n$headers\r\n$body"
+    let rx = std.bytes.of_str(wire)
+    let at: u64 = 0
+    match http.next_request(rx, mut at, 1048576) {
+        .Whole { req } => router.serve(req, rx) { operation, input => echo(operation, input) },
+        .More => http.Response.status(500),
+        .Refused { status, .. } => http.Response.status(status),
+    }
+}
+
+test "docs and local assets have exact paths, safe headers, HEAD support and 405 Allow" {
+    let router = fixture()?
+    let docs = send(router, .Get, "/reference?cache=off")
+    assert docs.status == 200
+    assert docs.content_type == "text/html; charset=utf-8"
+    assert docs.header("Cache-Control") == .Some("no-cache")
+    assert docs.header("X-Content-Type-Options") == .Some("nosniff")
+    assert response_text(docs).contains("scalar-mount")
+    assert response_text(send(router, .Get, "/swagger")).contains("swagger-ui-bundle.js")
+    let js = send(router, .Get, "/assets/scalar.js")
+    assert js.status == 200
+    assert js.content_type == "application/javascript"
+    assert response_text(js) == "/* local asset fixture */"
+    assert js.header("Cache-Control") == .Some("public, max-age=60")
+    assert send(router, .Get, "/not-a-docs-route").status == 404
+    assert send(router, .Get, "/reference/subpath").status == 404
+    let wrong = send(router, .Post, "/reference")
+    assert wrong.status == 405
+    assert wrong.header("Allow") == .Some("GET, HEAD")
+    let head = send(router, .Head, "/reference")
+    assert head.status == 200
+    let tx = std.bytes.Bytes.new()
+    http.write_response(mut tx, move head, b"", false, .HeadOnly)
+    let wire = tx.to_str()?
+    assert wire.contains("Content-Length:")
+    assert !wire.contains("<!DOCTYPE html>")
+    assert send(router, .Get, "/reference", "", "x").status == 413
+    let spec = send(router, .Get, "/openapi.json")
+    assert spec.content_type == "application/json"
+    assert response_text(spec) == router.openapi()
+    assert std.json.Value.parse(response_text(spec))?.get("openapi")?.as_str() == .Some("3.1.0")
+}
+
+test "bindings decode path query headers and body without allowing body shadowing" {
+    let router = fixture()?
+    let response = send(router, .Post, "/tasks/42?notify=t", "x-trace: abc\r\n", r#"{"title":"New","id":999,"X-Trace":"evil"}"#)
+    assert response.status == 201
+    let value = std.json.Value.parse(response_text(response))?
+    assert value.get("operation")?.as_str() == .Some("createTask")
+    assert value.get("path")?.get("id")?.as_i64() == .Some(42)
+    assert value.get("query")?.get("notify")?.as_bool() == .Some(true)
+    assert value.get("headers")?.get("X-Trace")?.as_str() == .Some("abc")
+    assert value.get("body")?.get("id")?.as_i64() == .Some(999)
+    let get = send(router, .Get, "/tasks/42?q=a%26b+c&limit=18446744073709551615&ratio=1.5&q=second", "", r#"{"ignored":true}"#)
+    assert get.status == 200
+    let decoded = std.json.Value.parse(response_text(get))?
+    assert decoded.get("query")?.get("q")?.as_str() == .Some("a&b c")
+    assert decoded.get("query")?.get("limit")?.as_u64() == .Some(18446744073709551615u64)
+    assert decoded.get("query")?.get("ratio")?.as_f64() == .Some(1.5)
+    assert decoded.get("body")?.is_null()
+    assert std.json.Value.parse(response_text(send(router, .Get, "/tasks/new")))?.get("operation")?.as_str() == .Some("newTask")
+}
+
+test "bad input never reaches the handler and error bodies do not echo private raw values" {
+    let router = fixture()?
+    for target in ["/tasks/not-an-integer", "/tasks/9223372036854775808", "/tasks/1?limit=-1", "/tasks/1?limit=18446744073709551616", "/tasks/1?ratio=NaN", "/tasks/1?ratio=Inf", "/tasks/1?q=%GG", "/tasks/1?q=%ff"] {
+        let response = send(router, .Get, target)
+        assert response.status == 400
+        assert !response_text(response).contains("private")
+    }
+    for body in ["", "{", "{} {}", "null trailing", r#"{"title":"private"} trailing"#] {
+        assert send(router, .Post, "/tasks/1", "X-Trace: t\r\n", body).status == 400
+    }
+    assert send(router, .Post, "/tasks/1", "", "{}").status == 400
+    assert send(router, .Post, "/tasks/1?notify=maybe", "X-Trace: t\r\n", "{}").status == 400
+    assert send(router, .Get, "/tasks/a%2fb").status == 404
+    assert send(router, .Get, "/tasks/%GG").status == 400
+    let big = ""
+    for i in 0..257 { big.push("x") }
+    assert send(router, .Post, "/tasks/1", "X-Trace: t\r\n", big).status == 413
+    let removed = send(router, .Delete, "/tasks/1")
+    assert removed.status == 204
+    assert removed.body is .Empty
+    assert send(router, .Options, "/tasks/1").status == 204
+}
+
+test "scalar decoding rejects overflow and non-finite numbers and retains Go boolean spellings" {
+    for value in ["1", "true", "TRUE", "True", "t", "T"] { assert scalar_value(value, .Bool)?.as_bool() == .Some(true) }
+    for value in ["0", "false", "FALSE", "False", "f", "F"] { assert scalar_value(value, .Bool)?.as_bool() == .Some(false) }
+    for value in ["1_0", " 1", "1 ", "0x10", "", "1.0"] {
+        assert (try scalar_value(value, .Integer)).is_err()
+        assert (try scalar_value(value, .Unsigned)).is_err()
+    }
+    assert (try scalar_value("9223372036854775808", .Integer)).is_err()
+    assert (try scalar_value("18446744073709551616", .Unsigned)).is_err()
+    assert (try scalar_value("1e400", .Number)).is_err()
+}
+
+@derive(std.Json)
+priv struct TestBody { title: str }
+
+test "typed native JSON adapters allow application validation and safe HTTP failures" {
+    let router = fixture()?
+    let rx = std.bytes.of_str("POST /tasks/1 HTTP/1.1\r\nHost: localhost\r\nX-Trace: t\r\nContent-Length: 14\r\n\r\n{\"title\":\"ok\"}")
+    let at: u64 = 0
+    let .Whole { req } = http.next_request(rx, mut at, 1048576) else { assert false; return }
+    let response = router.serve(req, rx) { _operation, input =>
+        try {
+            let body = input.decode<TestBody>()?
+            let id = input.parameter<i64>(.Path, "id")?
+            if body.title.is_empty() { fail bad_request("title is required") }
+            json.object([("title", json.text(body.title)), ("id", std.json.Value.from_i64(id))])
+        }
+    }
+    assert response.status == 201
+    assert std.json.Value.parse(response_text(response))?.get("id")?.as_i64() == .Some(1)
+    let error = router.serve(req, rx) { _operation, _input => .Err(unauthorized("sign in")) }
+    assert error.status == 401
+    assert std.json.Value.parse(response_text(error))?.get("code")?.as_str() == .Some("unauthorized")
+    let internal = router.serve(req, rx) { _operation, _input => .Err(.Internal) }
+    assert internal.status == 500
+    assert std.json.Value.parse(response_text(internal))?.get("message")?.as_str() == .Some("internal server error")
+    let owned = std.bytes.Bytes.new()
+    owned.push_bytes(rx)
+    let request = http.Request.from_wire(req, move owned)
+    assert router.handle(request) { operation, input => echo(operation, input) }.status == 201
+}
+
+priv layer TestHandlers: Handlers {
+    fn handle(operation: str, input: Input) -> Result<std.json.Value, HttpError> { echo(operation, input) }
+}
+
+test "the native HTTP App adapter serves the same docs and contract as direct dispatch" {
+    let router = fixture()?
+    provide { App(router), TestHandlers } {
+        assert http.call(.Get, "/reference").status == 200
+        assert response_text(http.call(.Get, "/openapi.json")) == router.openapi()
+        assert http.call(.Get, "/missing").status == 404
+        assert http.call(.Post, "/tasks/1", "X-Trace: t\r\n", r#"{"title":"Native"}"#).status == 201
+        assert http.call(.Post, "/tasks/1", "", "{}").status == 400
+    }
+}
+
+test "optional bodies, required query presence, explicit statuses and empty responses stay in sync" {
+    let api = Api.new(Info { title: "Optional", version: "1" })
+    api.spec_path = "/schema.json"
+    api.register(Route {
+        method: .Patch, path: "/optional", operation_id: "patch", body: .Some(Schema.any()), body_required: false,
+        output: .Some(Schema.any()), status: 202, bindings: [Binding { name: "q", location: .Query, required: true }],
+    })
+    api.register(Route { method: .Put, path: "/reset", operation_id: "reset", status: 205 })
+    api.register(Route { method: .Trace, path: "/trace", operation_id: "trace", output: .Some(Schema.any()) })
+    let router = api.compile()?
+    assert send(router, .Patch, "/optional").status == 400
+    let empty = send(router, .Patch, "/optional?q=")
+    assert empty.status == 202
+    assert std.json.Value.parse(response_text(empty))?.get("body")?.is_null()
+    assert send(router, .Patch, "/optional?q=present", "", "null").status == 202
+    let reset = send(router, .Put, "/reset")
+    assert reset.status == 205
+    assert reset.body.is_empty()
+    assert send(router, .Trace, "/trace").status == 200
+    assert send(router, .Get, "/schema.json").status == 200
+    assert send(router, .Get, "/openapi.json").status == 404
+    let spec = std.json.Value.parse(router.openapi())?
+    assert spec.get("paths")?.get("/optional")?.get("patch")?.get("requestBody")?.get("required")?.as_bool() == .Some(false)
+    assert spec.get("paths")?.get("/optional")?.get("patch")?.get("responses")?.get("202")?.is_object()
+    assert (try spec.get("paths")?.get("/reset")?.get("put")?.get("responses")?.get("205")?.get("content")).is_err()
+}
+
+test "compilation snapshots the mutable API and rejects invalid response declarations" {
+    let api = Api.new(Info { title: "Snapshot", version: "1" })
+    let router = api.compile()?
+    api.register(Route { method: .Get, path: "/later", operation_id: "later" })
+    assert send(router, .Get, "/later").status == 404
+    assert std.json.Value.parse(router.openapi())?.get("paths")?.len() == 0
+    for code in ["", "2000", "600", "2XY", "x00"] {
+        let invalid_api = Api.new(Info { title: "Invalid", version: "1" })
+        let responses = Map.new<str, ResponseSpec>()
+        responses.insert(code.clone(), ResponseSpec { description: "Invalid" })
+        invalid_api.register(Route { method: .Get, path: "/invalid", operation_id: "invalid", responses: move responses })
+        assert compile_rejected(invalid_api)
+    }
+    let responses = Map.new<str, ResponseSpec>()
+    responses.insert("204", ResponseSpec { description: "Invalid content", schema: .Some(Schema.string()) })
+    let invalid_api = Api.new(Info { title: "Invalid", version: "1" })
+    invalid_api.register(Route { method: .Get, path: "/invalid", operation_id: "invalid", responses: move responses })
+    assert compile_rejected(invalid_api)
+}

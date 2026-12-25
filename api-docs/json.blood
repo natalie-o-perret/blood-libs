@@ -1,0 +1,45 @@
+namespace api_docs.json
+
+pub fn text(value: str) -> std.json.Value { .Str { value: value.clone() } }
+
+pub fn object(fields: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let out = std.json.object()
+    for (key, value) in fields { out.push(key, value) }
+    std.json.ObjectBuilder.finish(move out)
+}
+
+pub fn strings(values: Vec<str>) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for value in values { items.push(text(value)) }
+    .List { items: move items }
+}
+
+pub fn array(values: Vec<std.json.Value>) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for value in values { items.push(value.clone()) }
+    .List { items: move items }
+}
+
+pub fn set(mut object: std.json.Value, key: str, value: std.json.Value) {
+    let out = std.json.object()
+    if object is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] != key { out.push(keys[i], values[i]) }
+        }
+    }
+    out.push(key, value)
+    object = std.json.ObjectBuilder.finish(move out)
+}
+
+pub fn map(values: Map<str, std.json.Value>) -> std.json.Value {
+    let out = std.json.object()
+    values.for_each { key, value => out.push(key, value) }
+    std.json.ObjectBuilder.finish(move out)
+}
+
+namespace api_docs
+
+@derive(Eq, Show)
+pub enum Error { Invalid { message: str } }
+
+priv fn invalid(message: str) -> Error { .Invalid { message: message.clone() } }

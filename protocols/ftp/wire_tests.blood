@@ -1,0 +1,39 @@
+namespace ftp
+
+test "FTP commands preserve arguments and reject injection" {
+    assert parse("retr file name.txt\r\n")? == Command { name: "RETR", arg: "file name.txt" }
+    assert parse("PASV\r\n")?.format()? == "PASV\r\n"
+    assert (try parse("\r\n")).is_err()
+    assert (try Command { name: "USER", arg: "x\r\nDELE y" }.format()).is_err()
+    assert (try Command { name: "NOOP\r\nQUIT", arg: "" }.format()).is_err()
+    assert parse("user alice")?.is_prefix(["USER", "PASS"])
+}
+
+test "FTP multiline framing, rest bytes and bounds" {
+    let input = b"211-Features:\r\n UTF8\r\n211-MLST\r\n211 End\r\n150 x\r\n"
+    let parsed = read(input)?
+    assert parsed.reply == Reply { code: 211, lines: ["Features:", " UTF8", "MLST", "End"] }
+    assert std.bytes.eq(input[parsed.consumed..input.len()], b"150 x\r\n")
+    assert Reply { code: 211, lines: ["Features:", "UTF8", "End"] }.format()? == "211-Features:\r\n211-UTF8\r\n211 End\r\n"
+    let reply = b"211-Features:\r\n UTF8\r\n211 End\r\n"
+    for end in 0..reply.len() { assert (try read(reply[0..end])).is_err() }
+    assert (try read(b"hello\r\n")).is_err()
+    assert (try read(std.bytes.of_str(std.text.repeat("211-more\r\n", 129)))).is_err()
+    assert Reply.new(550, "missing").permanent()
+    assert Reply.new(331, "pass").positive()
+    assert Reply.new(150, "open").kind() == .Preliminary
+}
+
+test "FTP passive and active addresses validate every octet and port" {
+    assert passive.parse_pasv(Reply.new(227, "Entering Passive Mode (10,0,0,1,156,64)"))? == passive.Address { host: "10.0.0.1", port: 40000 }
+    assert passive.parse_pasv(Reply.new(227, "Entering Passive Mode 192,168,1,2,4,1"))?.port == 1025
+    assert passive.parse_epsv(Reply.new(229, "Entering Extended Passive Mode (|||6446|)"))? == 6446
+    assert passive.parse_epsv(Reply.new(229, "(!!!6446!)"))? == 6446
+    assert passive.format_port("10.0.0.1", 40000)? == "10,0,0,1,156,64"
+    assert passive.format_eprt("::1", 40000)? == "|2|::1|40000|"
+    assert passive.parse_eprt("|2|::1|40000|")? == std.sys.SocketAddr.localhost_v6(40000)
+    for value in ["1,2,3", "256,0,0,1,1,2", "1,2,3,4,0,0", "1,2,3,4,-1,2"] { assert (try passive.parse_port(value)).is_err() }
+    for value in ["(|||0|)", "(|||65536|)", "(|1|6446|)", "no parens", "(|||abc|)"] { assert (try passive.parse_epsv(Reply.new(229, value))).is_err() }
+    assert (try passive.format_eprt("::1|\r\nQUIT", 20)).is_err()
+    assert (try passive.format_port("::1", 20)).is_err()
+}

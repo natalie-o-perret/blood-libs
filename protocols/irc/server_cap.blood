@@ -1,0 +1,138 @@
+namespace irc.server
+
+priv fn cap_list(mut out: Output, command: str, parts: Vec<str>) fails { irc.Error } {
+    let chunk = ""
+    for part in parts {
+        if chunk.len() + part.len() > 350 && !chunk.is_empty() {
+            out.send.push(reply(out.state, "CAP", [command.clone(), "*", chunk.clone()])?)
+            chunk = ""
+        }
+        if !chunk.is_empty() { chunk.push(" ") }
+        chunk.push(part)
+    }
+    out.send.push(reply(out.state, "CAP", [command.clone(), chunk])?)
+}
+
+pub fn advertise(state: State, supported: Map<str, str>) -> Output fails { irc.Error } {
+    for name in supported.keys_view() {
+        if name.is_empty() || name.starts_with("-") || name.contains("=") || name.contains(":") || !irc.safe(name) || name.contains(" ") { fail irc.Error.InvalidConfig }
+        let _ = irc.line("CAP", ["LS", "${name}=${supported.get(name) ?? ""}"])?
+    }
+    let out = Output { state: state.clone() }
+    out.state.advertised = supported.clone()
+    let added: Vec<str> = []
+    let removed: Vec<str> = []
+    for name in state.advertised.keys_view() { if !supported.contains(name) { removed.push(name.clone()); let _ = out.state.capabilities.remove(name) } }
+    for name in supported.keys_view() {
+        if state.advertised.lookup(name) != supported.lookup(name) {
+            let value = supported.get(name) ?? ""
+            added.push(if value.is_empty() { name.clone() } else { "${name}=${value}" })
+        }
+    }
+    if state.capabilities.contains("cap-notify") {
+        if !added.is_empty() { added.sort(); cap_list(mut out, "NEW", added)? }
+        if !removed.is_empty() { removed.sort(); cap_list(mut out, "DEL", removed)? }
+    }
+    out
+}
+
+priv fn cap(state: State, params: Vec<str>) -> Output fails { irc.Error } {
+    let out = Output { state: state.clone() }
+    let command = irc.upper(params.get(0) ?? "")
+    match command {
+        "LS" => {
+            out.state.cap_pending = state.phase != .Ready
+            if (std.num.parse_u64(params.get(1) ?? "") ?? 0) >= 302 {
+                out.state.cap_version = 302
+                if state.advertised.contains("cap-notify") { let _ = out.state.capabilities.insert("cap-notify") }
+            }
+            let parts: Vec<str> = []
+            for name in state.advertised.keys_view() {
+                let value = state.advertised.get(name) ?? ""
+                parts.push(if out.state.cap_version >= 302 && !value.is_empty() { "${name}=${value}" } else { name.clone() })
+            }
+            parts.sort(); cap_list(mut out, "LS", parts)?
+        },
+        "LIST" if params.len() == 1 => {
+            let parts = state.capabilities.items_view().to_vec()
+            parts.sort(); cap_list(mut out, "LIST", parts)?
+        },
+        "REQ" if params.len() == 2 => {
+            out.state.cap_pending = state.phase != .Ready
+            let wanted = irc.words(params[1])
+            let accepted = true
+            for token in wanted {
+                let name = if token.starts_with("-") { token[1..token.len()].clone() } else { token.clone() }
+                if !state.advertised.contains(name) || name == "sts" { accepted = false }
+            }
+            if accepted {
+                for token in wanted {
+                    if token.starts_with("-") {
+                        let name = token[1..token.len()].clone()
+                        if name != "cap-notify" || state.cap_version < 302 { let _ = out.state.capabilities.remove(name) }
+                    } else { let _ = out.state.capabilities.insert(token.clone()) }
+                }
+            }
+            out.send.push(reply(state, "CAP", [if accepted { "ACK" } else { "NAK" }, params[1].clone()])?)
+        },
+        "END" if params.len() == 1 => {
+            out.state.cap_pending = false
+            if state.sasl_pending {
+                out.state.sasl_pending = false; out.state.sasl_buffer = ""; out.state.auth = .Unverified
+                out.send.push(reply(state, "906", ["SASL authentication aborted"])?)
+                return out
+            }
+            return finish(out.state)?
+        },
+        _ => out.send.push(reply(state, "410", ["Invalid CAP command"])?),
+    }
+    out
+}
+
+priv fn authenticate(state: State, params: Vec<str>) -> Output fails { irc.Error } {
+    let out = Output { state: state.clone() }
+    if !state.secure || !state.capabilities.contains("sasl") || params.len() != 1 || state.phase == .Ready {
+        out.send.push(reply(state, "904", ["SASL authentication failed"])?)
+        return out
+    }
+    if !state.sasl_pending {
+        if params[0] != "PLAIN" { out.send.push(reply(state, "908", ["PLAIN", "Available SASL mechanisms"])?); return out }
+        out.state.sasl_pending = true
+        out.send.push("AUTHENTICATE +")
+        return out
+    }
+    if state.auth == .Pending { fail irc.Error.InvalidPhase }
+    if state.sasl_buffer.len() + params[0].len() > 5464 { out.state.sasl_pending = false; out.state.sasl_buffer = ""; out.send.push(reply(state, "905", ["SASL payload too long"])?); return out }
+    match irc.sasl.read(state.sasl_buffer, params[0]) {
+        .Abort => { out.state.sasl_pending = false; out.state.sasl_buffer = ""; out.send.push(reply(state, "906", ["SASL authentication aborted"])?); },
+        .More(buffer) => out.state.sasl_buffer = buffer.clone(),
+        .Done(bytes) => {
+            let payload = try { std.text.from_utf8(bytes)? } catch { std.Malformed { .. } => fail irc.Error.InvalidAuth }
+            let parts = payload.split("\0")
+            out.state.sasl_buffer = ""
+            if parts.len() != 3 || parts[1].is_empty() || bytes.len() > 4096 { fail irc.Error.InvalidAuth }
+            out.state.auth = .Pending
+            out.auth = .VerifyPlain { authzid: parts[0].clone(), user: parts[1].clone(), password: parts[2].clone() }
+        },
+    }
+    out
+}
+
+/// A trusted external verifier supplies the canonical account, not the client payload.
+pub fn authorise_sasl(state: State, account: Option<str>) -> Output fails { irc.Error } {
+    if state.auth != .Pending || !state.sasl_pending || state.phase != .Registering { fail irc.Error.InvalidPhase }
+    let next = state.clone()
+    next.sasl_pending = false; next.sasl_buffer = ""
+    if account is .Some(name) {
+        if !irc.config.valid_account(name) { fail irc.Error.InvalidAccount }
+        next.account = name.clone(); next.auth = .Verified
+        let out = finish(next)?
+        let lines: Vec<str> = [reply(next, "903", ["SASL authentication successful"])?]
+        for line in out.send { lines.push(line.clone()) }
+        out.send = move lines
+        out
+    } else {
+        next.auth = .Unverified; next.account = ""
+        Output { state: move next, send: [reply(state, "904", ["SASL authentication failed"])?] }
+    }
+}

@@ -1,0 +1,95 @@
+namespace irc.modes
+
+@derive(Eq)
+pub struct Change { add: bool, mode: u8, arg: Option<str> = .None }
+@derive(Eq)
+pub struct Formatted { modes: str, args: Vec<str> }
+
+pub fn takes_arg(mode: u8, add: bool) -> bool {
+    if !(mode >= 65 && mode <= 90 || mode >= 97 && mode <= 122) { return false }
+    "ohvbeIqak".contains(std.text.from_utf8([mode]) ?? "") || mode == 108 && add
+}
+
+pub fn parse(text: str, args: Vec<str>) -> Vec<Change> {
+    let out: Vec<Change> = []
+    let add = true
+    let index: u64 = 0
+    for b in std.bytes.of_str(text) {
+        if b == 43 { add = true } else if b == 45 { add = false } else {
+            let arg: Option<str> = if takes_arg(b, add) && index < args.len() {
+                let value = args[index].clone()
+                index = index + 1
+                .Some(move value)
+            } else { .None }
+            out.push(Change { add, mode: b, arg: move arg })
+        }
+    }
+    out
+}
+
+pub fn format(changes: Vec<Change>) -> Formatted {
+    let modes = std.bytes.Bytes.new()
+    let args: Vec<str> = []
+    let sign: Option<bool> = .None
+    for change in changes {
+        if sign != .Some(change.add) { modes.push_byte(if change.add { 43 } else { 45 }); sign = .Some(change.add) }
+        modes.push_byte(change.mode)
+        if change.arg is .Some(arg) { args.push(arg.clone()) }
+    }
+    Formatted { modes: modes.to_str() ?? "", args: move args }
+}
+
+@derive(Eq)
+pub struct ModeSet {
+    flags: Set<u8> = Set.new<u8>(),
+    args: Map<u8, str> = Map.new<u8, str>(),
+    lists: Map<u8, Vec<str>> = Map.new<u8, Vec<str>>(),
+}
+
+pub fn ModeSet.apply(mut state: ModeSet, changes: Vec<Change>, user: bool) -> Vec<Change> fails { irc.Error } {
+    let applied: Vec<Change> = []
+    for c in changes {
+        if !(c.mode >= 65 && c.mode <= 90 || c.mode >= 97 && c.mode <= 122) { fail irc.Error.InvalidLine }
+        let name = std.text.from_utf8([c.mode]) ?? ""
+        let flag = if user { "iowrxzWgB".contains(name) } else { "imnsptrzcCSGNu fjQKLPOART".replace(" ", "").contains(name) }
+        if flag {
+            let changed = if c.add { state.flags.insert(c.mode) } else { state.flags.remove(c.mode) }
+            if changed { applied.push(c.clone()) }
+        } else if !user && "beIohvaq".contains(name) {
+            if c.arg is .Some(arg) {
+                if arg.is_empty() || !irc.safe(arg) || arg.contains(" ") { fail irc.Error.InvalidLine }
+                let status = "ohvaq".contains(name)
+                if status && !irc.valid_nick(arg) { fail irc.Error.InvalidNick }
+                let canonical = if status { irc.key(arg) } else { arg.clone() }
+                let list = state.lists.get(c.mode) ?? []
+                let next: Vec<str> = []
+                for item in list { if item != canonical || c.add { next.push(item.clone()) } }
+                let changed = if c.add { !list.contains(canonical) } else { list.contains(canonical) }
+                if c.add && changed { next.push(canonical.clone()) }
+                if changed { state.lists.insert(c.mode, move next); applied.push(c.clone()) }
+            }
+        } else if !user && "kl".contains(name) {
+            if c.add {
+                if c.arg is .Some(arg) {
+                    if arg.is_empty() || !irc.safe(arg) || arg.contains(" ") { fail irc.Error.InvalidLine }
+                    if c.mode == 108 && (std.num.parse_u64(arg) ?? 0) == 0 { fail irc.Error.InvalidLimit }
+                    state.args.insert(c.mode, arg.clone())
+                    applied.push(c.clone())
+                }
+            } else if state.args.remove(c.mode).is_some() { applied.push(c.clone()) }
+        }
+    }
+    applied
+}
+
+pub fn ModeSet.format(state: ModeSet) -> str {
+    let flags = state.flags.items_view().to_vec()
+    flags.sort()
+    let changes: Vec<Change> = []
+    for flag in flags { changes.push(Change { add: true, mode: flag }) }
+    let keys = state.args.keys_view().to_vec()
+    keys.sort()
+    for mode in keys { changes.push(Change { add: true, mode, arg: .Some(state.args.get(mode) ?? "") }) }
+    let result = irc.modes.format(changes)
+    if result.modes.is_empty() { "+" } else if result.args.is_empty() { result.modes.clone() } else { "${result.modes} ${std.text.join(result.args, " ")}" }
+}

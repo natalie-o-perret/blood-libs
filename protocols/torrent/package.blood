@@ -1,0 +1,6 @@
+Package {
+    name: "torrent"
+    version: "0.1.0"
+    caps: [.Net, .Clock, .Random, .Fs, .Env, .Stdio, .Process, .Scheduler]
+    deps: [Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }]
+}

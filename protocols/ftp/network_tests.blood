@@ -1,0 +1,202 @@
+namespace ftp
+
+test "bounded memory store keeps failed writes atomic and resolves virtual paths" {
+    let files = store.Store.new(8)
+    files.mkdir("/pub")?
+    files.put("/pub/a", b"hello")?
+    assert files.stat("/pub/a")?.size == 5
+    assert store.resolve("/pub", "../../outside/./file")? == "/outside/file"
+    assert (try store.resolve("/", "bad\r\nname")).is_err()
+    assert (try files.put("/pub/a", b"too large" )).is_err()
+    assert std.bytes.eq(files.stat("/pub/a")?.data, b"hello")
+    files.put("/pub/a", b"!", true)?
+    files.rename("/pub", "/new")?
+    assert std.bytes.eq(files.stat("/new/a")?.data, b"hello!")
+    assert (try files.remove("/new", true)).is_err()
+    assert (try files.rename("/new", "/new/sub")).is_err()
+    files.remove("/new/a", false)?
+    files.remove("/new", true)?
+    assert files.list("/")?.is_empty()
+}
+
+priv fn run_client(address: std.sys.SocketAddr, tls_mode: u8, user: str = "Alice") -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.test.Asserts } {
+    let stage = "connect"
+    try {
+        let connection = if tls_mode == 2 { client.connect_tls(address, client_config()?, 5000)? }
+            else { client.connect(address, 5000)? }
+        defer connection.close()
+        if tls_mode == 1 { connection.auth_tls(client_config()?)? }
+        if tls_mode != 0 { connection.protect()? }
+        connection.login(user, "test-password")?
+        connection.representation("I")?
+        assert connection.execute("PORT", "127,0,0,2,200,1")?.code == 501
+        assert connection.execute("PORT", "127,0,0,1,0,20")?.code == 501
+        let _features = connection.feat()?
+        assert connection.supports("UTF8") && !connection.supports("UTF8X")
+        assert connection.pwd()? == "/"
+        assert connection.mkd("pub")? == "/pub"
+        connection.cwd("pub")?
+        let body = std.bytes.of_str(std.text.repeat("hello ftp\n", 7000))
+        body.push(0)
+        body.push(255)
+        stage = "stor"
+        connection.stor("a", body)?
+        if tls_mode != 0 {
+            // A TLS-truncated upload must fail and leave the existing file unchanged.
+            {
+                let data = io.connect(address.with_port(connection.epsv()?), 5000)?
+                defer data.close()
+                connection.send_command("STOR", "a")?
+                assert connection.read_reply()?.code == 150
+                data.upgrade_client(client_config()?, 5000)?
+                data.send(b"partial replacement", io.deadline(5000)?)?
+            }
+            assert connection.read_reply()?.code == 426
+        }
+        assert connection.size("a")? == body.len()
+        stage = "retr"
+        assert std.bytes.eq(connection.retr("a", 100000)?, body)
+        active_retrieve(mut connection, address, tls_mode != 0, body)?
+        connection.rest(6)?
+        assert std.bytes.eq(connection.retr("a", 100000)?, body[6..body.len()])
+        assert std.bytes.eq(connection.retr("a", 100000)?, body)
+        assert connection.mdtm("a")?.len() == 14
+        let listing = std.bytes.to_str(connection.list("", 4096)?)?
+        assert listing.contains("a\r\n")
+        connection.rename("a", "quoted\"name")?
+        connection.dele("quoted\"name")?
+        connection.cdup()?
+        connection.rmd("pub")?
+        connection.noop()?
+        assert connection.execute("QUIT", "")?.code == 221
+        ""
+    } catch {
+        ftp.Error.WrongCode { code } => "${stage}: unexpected FTP code ${code}",
+        std.sys.IoError { kind, .. } => if kind == .TimedOut { "timeout" } else { "network error" },
+        tls.Error.Protocol { .. } => "TLS protocol error", tls.Error.Cert { .. } => "TLS certificate error",
+        tls.Error.Io { .. } => "TLS network error", tls.Error.Truncated { .. } => "TLS truncated", tls.Error.Alert { .. } => "TLS alert",
+        _ => { dbg("unexpected client failure"); "client failure" },
+    }
+}
+
+priv fn active_retrieve(mut connection: client.Client, address: std.sys.SocketAddr, protected: bool, expected: [u8])
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.test.Asserts }
+    fails { ftp.Error, std.sys.IoError, tls.Error, std.os.Errno, std.Malformed, tls.CertRejected } {
+    for mode in [1u8, 2] {
+        if address.is_v6() && mode == 1 { continue }
+        let listener = server.listen(address.with_port(0))?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        if mode == 1 { connection.port(address.ip().text(), port)? }
+        else { connection.eprt(address.ip().text(), port)? }
+        connection.send_command("RETR", "a")?
+        assert connection.read_reply()?.code == 150
+        let until = io.deadline(5000)?
+        io.wait(listener.borrow(), false, until)?
+        let data = io.Stream.new(std.sys.Net.accept_nonblocking(listener)?)
+        defer data.close()
+        if protected { data.upgrade_client(client_config()?, 5000)? }
+        let out = std.bytes.Bytes.new()
+        while data.read_some(mut out, 16384, until)? > 0 { assert out.len() <= expected.len() }
+        assert std.bytes.eq(out, expected)
+        data.finish(until)?
+        assert connection.read_reply()?.code == 226
+    }
+}
+
+priv fn serve_test(listener: std.os.Fd, mode: u8) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    try {
+        let identity: Option<tls.TlsServer> = if mode == 0 { .None } else { .Some(server_identity()?) }
+        let config = server.Config {
+            accounts: [server.Account { name: "alice", password: "test-password" }],
+            allow_cleartext_password: mode == 0,
+            timeout_ms: 5000,
+            tls_server: move identity,
+            implicit_tls: mode == 2,
+        }
+        defer config.close()
+        let files = store.Store.new()
+        server.serve_one(listener, config, mut files)?
+        ""
+    } catch {
+        std.sys.IoError { kind, .. } => if kind == .TimedOut { "timeout" } else { "network error" },
+        tls.Error.Protocol { .. } => "TLS protocol error", tls.Error.Cert { .. } => "TLS certificate error",
+        tls.Error.Io { .. } => "TLS network error", tls.Error.Truncated { .. } => "TLS truncated", tls.Error.Alert { .. } => "TLS alert",
+        _ => { dbg("unexpected server failure"); "server failure" },
+    }
+}
+
+priv fn exchange(mode: u8, ipv6: bool = false) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts, std.os.Libc }
+    fails { std.sys.IoError } {
+    let bind = if ipv6 { std.sys.SocketAddr.localhost_v6(0) } else { std.sys.SocketAddr.localhost(0) }
+    let listener = server.listen(bind)?
+    defer std.sys.Net.close_quiet(move listener)
+    let address = bind.with_port(std.sys.Net.local_port(listener)?)
+    let result = scope {
+        let task = fork { run_client(address, mode) }
+        let server_error = serve_test(listener, mode)
+        let client_error = std.tasks.Task.join_ok(move task)
+        (server_error, client_error)
+    }
+    if result.0 != "" || result.1 != "" { dbg(result.clone()) }
+    assert result.0 == ""
+    assert result.1 == ""
+}
+
+test "real FTP client and server upload, download, restart, listing and file operations" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } { exchange(0)? }
+}
+
+test "explicit FTPS protects control and data channels" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } { exchange(1)? }
+}
+
+test "implicit FTPS protects control and data channels" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } { exchange(2)? }
+}
+
+test "IPv6 FTP supports EPSV and EPRT data channels" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } { exchange(0, true)? }
+}
+
+test "FTP client greeting timeout" {
+    provide { std.sys.Host } {
+        let listener = server.listen(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move listener)
+        let address = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+        let result: Option<client.Client> = try { .Some(client.connect(address, 10)?) } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => .None, _ => ?,
+        }
+        match move result { .Some(connection) => { connection.close(); assert false }, .None => () }
+    }
+}
+
+test "FTP quoted paths decode embedded quotes and suffix comments" {
+    assert client.quoted_path("\"/a\"\"b\" created")? == "/a\"b"
+    assert (try client.quoted_path("not quoted")).is_err()
+    assert (try client.quoted_path("\"unterminated")).is_err()
+}
+
+// Test-only certificate and key from Blood v0.0.19 tls.io socket fixtures.
+priv const LEAF: str = "308201443081f7a00302010202146445f627b57a94948f3c64131e6e214494fef625300506032b6570301e311c301a06035504030c13426c6f6f6420544c53205465737420526f6f74301e170d3236313231303034353330325a170d3336313230373034353330325a30173115301306035504030c0c6578616d706c652e74657374302a300506032b65700321009da9a7e9e477a5c0f9dda42ba089c15e3c37b6d9fda81bf09f1aa0c904a2c073a34e304c30170603551d110410300e820c6578616d706c652e74657374300c0603551d130101ff04023000300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070301300506032b6570034100d0ca78eaf02afe051646863b2688b30a07a7f6f2eca414957ada67647d2260bea69e1ebbe157661ca9ee736e763d033e3cb9b9db3e589c14c8e47c54714b530a"
+priv const ROOT: str = "3082013f3081f2a003020102021462cd07d49c852b7668efda18059855616aa4603d300506032b6570301e311c301a06035504030c13426c6f6f6420544c53205465737420526f6f74301e170d3236313231303034353330325a170d3336313230373034353330325a301e311c301a06035504030c13426c6f6f6420544c53205465737420526f6f74302a300506032b657003210058c62fda4dfd055e3c2e597f4d5c9c6358c2eb6662cd0d73780363301e285f9aa3423040301d0603551d0e04160414076157fd2fba4741d3bb0cc313d07d5c6c430b4b300f0603551d130101ff040530030101ff300e0603551d0f0101ff040403020106300506032b65700341009bdf2f5288f5744bd3286f127905bed991649367463a4c28f7fb678aedd9bcfc786a69fbcffe4c786514a66b0145b191b19e6642e3830e57f5be43ab44421a0c"
+priv const KEY: str = "fe342124635834258ddf04d2975d9b352672b8546cfa440f384eedfa1ea9c19a"
+
+priv fn server_identity() -> tls.TlsServer fails { std.Malformed, tls.ServerConfigError } {
+    let raw = std.enc.hex_decode_vec(KEY)?
+    let leaf = std.enc.hex_decode_vec(LEAF)?
+    let key = tls.ServerKey.ed25519(tls.array32(raw))
+    std.crypto.Wipe.wipe_in_place(mut raw)
+    tls.TlsServer.from_config(tls.ServerConfig {
+        identities: [tls.ServerIdentity { chain: [move leaf], key: move key, names: ["example.test"] }],
+        fallback: .Some(0),
+    })?
+}
+
+priv fn client_config() -> tls.ClientConfig fails { std.Malformed, tls.CertRejected } {
+    let roots = tls.TrustStore.new()
+    roots.insert_der(std.enc.hex_decode_vec(ROOT)?)?
+    tls.ClientConfig { server_name: .Dns { name: "example.test" }, roots: move roots }
+}

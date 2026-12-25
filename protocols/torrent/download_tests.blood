@@ -1,0 +1,199 @@
+namespace torrent.fixture
+
+pub fn accept(listener: std.os.Fd) -> std.os.Fd needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, torrent.Error } {
+    std.sys.Net.set_nonblocking(listener, true)?
+    let until = torrent.peer.deadline(5000000000)
+    loop {
+        torrent.peer.check_deadline(until)?
+        let fd = try std.sys.Net.accept_nonblocking(listener)
+        match move fd {
+            .Ok(socket) => return move socket,
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => std.sys.Clock.sleep(std.time.millis(1)),
+            .Err(e) => fail e,
+        }
+    }
+}
+
+priv fn serve_peer(listener: std.os.Fd, meta: torrent.metainfo.MetaInfo, data: [u8], corrupt: bool = false, have_only: bool = false)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, torrent.Error } {
+    let fd = accept(listener)?
+    let conn = torrent.peer.Connection.from_fd(move fd)?
+    defer torrent.peer.Connection.close(move conn)
+    let until = torrent.peer.deadline(5000000000)
+    let bytes = conn.read_exact(68, until)?
+    let _remote = torrent.wire.read_handshake(bytes, meta.info_hash)?
+    conn.send_bytes(torrent.wire.handshake(meta.info_hash, [42u8; 20]), until)?
+    if conn.read(until)? != .Interested { fail torrent.Error.Invalid { field: "fake peer expected interested" } }
+    if have_only { conn.send(.Have(0), until)? } else {
+        let field = torrent.bitfield.Bitfield.new(meta.info.pieces.len())
+        for i in 0..meta.info.pieces.len() { field.set(i) }
+        conn.send(.Bitfield(field.bytes()), until)?
+    }
+    conn.send(.KeepAlive, until)?
+    conn.send(.Unchoke, until)?
+    loop {
+        let message = try { conn.read(until)? } catch { torrent.Error.Incomplete => return, _ => ? }
+        if message is .Request(block) {
+            let start = block.index.to_u64() * meta.info.piece_length + block.begin.to_u64()
+            if block.length == 0 || block.length > 16384 { fail torrent.Error.Invalid { field: "fake peer request length" } }
+            if start > data.len() || block.length.to_u64() > data.len() - start { fail torrent.Error.Invalid { field: "fake peer request range" } }
+            let payload = Vec.new<u8>()
+            for i in start..start + block.length.to_u64() { payload.push(data[i]) }
+            if corrupt { payload[0] = payload[0] ^ 255 }
+            conn.send(.Piece { index: block.index, begin: block.begin, data: move payload }, until)?
+        }
+    }
+}
+
+pub fn tracker_config(port: u16) -> http.ClientStubConfig fails { torrent.Error } {
+    let compact = Vec.new<u8>()
+    for byte in [127u8, 0, 0, 1] { compact.push(byte) }
+    compact.push_u16_be(port)
+    let body = torrent.bencode.encode(dict(["interval", "peers"], [.Integer(60), .Bytes(move compact)]))?
+    http.ClientStubConfig { default_reply: .Some(.Ok { status: 200, body: move body }) }
+}
+
+namespace torrent
+
+test "torrent download verifies local fake peer and announces completion" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let data = Vec.zeroed_u8(100003)
+        for i in 0..data.len() { data[i] = (i % 251).to_u8() }
+        let meta = torrent.fixture.meta(data, 81920)?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let config = torrent.fixture.tracker_config(std.sys.Net.local_port(listener)?)?
+        provide { http.Client.Stub(move config) } {
+            scope {
+                let server = fork { let result: Option<()> = try torrent.fixture.serve_peer(listener, meta, data); result.is_some() }
+                let output = Vec.zeroed_u8(data.len())
+                let result: Option<()> = try torrent.download(meta) { offset, bytes => output.copy_from_slice(offset, bytes, 0, bytes.len()) }
+                let served = std.tasks.Task.join_ok(move server)
+                assert result.is_some()
+                assert output == data
+                assert served
+            }
+            let requests = http.ClientStubCtrl.requests()
+            assert requests.len() == 2
+            assert requests[0].url.contains("event=started")
+            assert requests[1].url.contains("event=completed")
+            assert requests[1].url.contains("left=0")
+        }
+    }
+}
+
+test "torrent download corrupt peer never writes unverified data and announces stopped" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let data = std.bytes.of_str("local generated payload")
+        let meta = torrent.fixture.meta(data, 16384)?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let config = torrent.fixture.tracker_config(std.sys.Net.local_port(listener)?)?
+        provide { http.Client.Stub(move config) } {
+            scope {
+                let server = fork { let result: Option<()> = try torrent.fixture.serve_peer(listener, meta, data, true); result.is_some() }
+                let written = 0u64
+                let result: Option<()> = try torrent.download(meta) { _offset, bytes => written = written + bytes.len() }
+                let served = std.tasks.Task.join_ok(move server)
+                assert result.is_none()
+                assert written == 0
+                assert served
+            }
+            let requests = http.ClientStubCtrl.requests()
+            assert requests.len() == 2 && requests[1].url.contains("event=stopped")
+        }
+    }
+}
+
+test "torrent download accepts have without initial bitfield" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let data = std.bytes.of_str("local data")
+        let meta = torrent.fixture.meta(data, 16384)?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let config = torrent.fixture.tracker_config(std.sys.Net.local_port(listener)?)?
+        provide { http.Client.Stub(move config) } {
+            scope {
+                let server = fork { let result: Option<()> = try torrent.fixture.serve_peer(listener, meta, data, false, true); result.is_some() }
+                let written = 0u64
+                let result: Option<()> = try torrent.download(meta) { _offset, bytes => written = written + bytes.len() }
+                let served = std.tasks.Task.join_ok(move server)
+                assert result.is_some()
+                assert written == data.len()
+                assert served
+            }
+        }
+    }
+}
+
+test "torrent download propagates sink errors and stops instead of marking completion" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let data = std.bytes.of_str("local data")
+        let meta = torrent.fixture.meta(data, 16384)?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let config = torrent.fixture.tracker_config(std.sys.Net.local_port(listener)?)?
+        provide { http.Client.Stub(move config) } {
+            scope {
+                let server = fork { let result: Option<()> = try torrent.fixture.serve_peer(listener, meta, data); result.is_some() }
+                errdefer std.tasks.Task.cancel(move server)
+                let denied = try {
+                    torrent.download(meta) { _offset, _bytes => fail std.sys.IoError { kind: .Denied, path: "test sink" } }?
+                    false
+                } catch {
+                    std.sys.IoError { kind: .Denied, .. } => true,
+                    error => fail error,
+                }
+                let served = std.tasks.Task.join_ok(move server)
+                assert denied && served
+            }
+            let requests = http.ClientStubCtrl.requests()
+            assert requests.len() == 2 && requests[1].url.contains("event=stopped")
+        }
+    }
+}
+
+test "torrent download empty input needs no trackers and no peers sends stopped" {
+    provide { std.sys.Host } {
+        let config = http.ClientStubConfig { default_reply: .Some(.Ok { status: 200, body: std.bytes.of_str("d5:peers0:e") }) }
+        provide { http.Client.Stub(move config) } {
+            let empty = torrent.fixture.meta("", 16384)?
+            torrent.download(empty) { _offset, _bytes => assert false }?
+            assert http.ClientStubCtrl.request_count() == 0
+            let meta = torrent.fixture.meta("x", 16384)?
+            let result: Option<()> = try torrent.download(meta) { _offset, _bytes => assert false }
+            assert result.is_none()
+            assert http.ClientStubCtrl.request_count() == 2
+            assert http.ClientStubCtrl.requests()[1].url.contains("event=stopped")
+        }
+    }
+}
+
+test "torrent peer deadlines expire before any network operation" {
+    provide { std.sys.Host } {
+        let result: Option<torrent.peer.Connection> = try torrent.peer.dial(std.sys.SocketAddr.localhost(1), [0u8; 20], [0u8; 20], 0)
+        let expired = result.is_none()
+        match move result {
+            .Some(conn) => { torrent.peer.Connection.close(move conn); assert false },
+            .None => {},
+        }
+        assert expired
+    }
+}
+
+test "torrent peer read timeout is bounded on an idle loopback socket" {
+    provide { std.sys.Host } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?
+        let conn = torrent.peer.Connection.from_fd(move client)?
+        defer torrent.peer.Connection.close(move conn)
+        let accepted = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move accepted)
+        let timed_out = try { let _bytes = conn.read_exact(1, torrent.peer.deadline(5000000))?; false } catch {
+            torrent.Error.TimedOut => true,
+            error => fail error,
+        }
+        assert timed_out
+    }
+}

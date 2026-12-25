@@ -1,0 +1,76 @@
+namespace api_docs
+
+/// Application-authored JavaScript expression. Never construct this from request/spec data.
+pub struct TrustedJs { priv source: str }
+pub fn TrustedJs.from_trusted(source: str) -> TrustedJs { TrustedJs { source: source.clone() } }
+pub fn TrustedJs.function_body(parameter: str, body: str) -> TrustedJs fails { Error } {
+    if parameter != "request" { fail invalid("the interceptor parameter must be request") }
+    TrustedJs.from_trusted("function(request){$body}")
+}
+
+/// Application-authored HTML with explicitly contextualised slots, not a Go template interpreter.
+pub struct TrustedTemplate { priv source: str }
+pub fn TrustedTemplate.from_trusted(source: str) -> TrustedTemplate { TrustedTemplate { source: source.clone() } }
+
+/// A native renderer replaces Go template execution, with Blood loops and conditionals available.
+pub struct PageData {
+    pub page_title: str,
+    pub branding: Option<Branding>,
+    pub env_badge: str,
+    pub js_path: str,
+    pub preset_path: str = "",
+    pub css_path: str = "",
+    pub config: std.json.Value,
+    pub dark_mode: bool,
+    pub default_html: http.SafeHtml,
+}
+
+pub struct TemplateParts {
+    pub head: str,
+    pub body: str,
+    pub scripts: str,
+    pub title: str,
+    pub config: std.json.Value,
+    pub js_url: str,
+    pub preset_url: str = "",
+    pub css_url: str = "",
+}
+
+pub fn template_page(template: Option<TrustedTemplate>, parts: TemplateParts) -> str fails { Error } {
+    let .Some(custom) = template else { return "${parts.head}</head>\n<body>\n${parts.body}${parts.scripts}</body>\n</html>\n" }
+    let slots = Map.new<str, str>()
+    slots.insert("head_html", parts.head.clone())
+    slots.insert("body_html", parts.body.clone())
+    slots.insert("scripts_html", parts.scripts.clone())
+    slots.insert("title_html", escape.html(parts.title))
+    slots.insert("config_json", escape.script(parts.config))
+    slots.insert("js_url_html", escape.url(parts.js_url)?)
+    slots.insert("preset_url_html", if parts.preset_url.is_empty() { "" } else { escape.url(parts.preset_url)? })
+    slots.insert("css_url_html", if parts.css_url.is_empty() { "" } else { escape.url(parts.css_url)? })
+    let out = ""
+    let at: u64 = 0
+    while at < custom.source.len() {
+        let start = custom.source.find_from("{{", at) ?? custom.source.len()
+        out.push(custom.source[at..start])
+        if start == custom.source.len() { break }
+        let end = custom.source.find_from("}}", start + 2) ?? custom.source.len()
+        if end == custom.source.len() { fail invalid("unclosed trusted template slot") }
+        let key = custom.source[start + 2..end].trim()
+        let .Some(value) = slots.lookup(key) else { fail invalid("unknown trusted template slot") }
+        out.push(value)
+        at = end + 2
+    }
+    out
+}
+
+pub fn trusted_config_block(values: Map<str, TrustedJs>, interceptor: Option<TrustedJs> = .None) -> str {
+    let sources = json.object([])
+    values.for_each { key, value => json.set(mut sources, key, json.text(value.source)) }
+    if interceptor is .Some(code) { json.set(mut sources, "requestInterceptor", json.text(code.source)) }
+    "<script id=\"api-docs-trusted\" type=\"application/json\">${escape.script(sources)}</script>\n"
+}
+
+pub fn trusted_bootstrap() -> str {
+    // Code stays JSON-encoded in HTML. Evaluation is confined to the explicit trusted API.
+    "const trusted = JSON.parse(document.getElementById('api-docs-trusted').textContent); for (const [key, source] of Object.entries(trusted)) { Object.defineProperty(config, key, {value: (new Function('return (' + source + ')'))(), enumerable: true, configurable: true, writable: true}); } "
+}

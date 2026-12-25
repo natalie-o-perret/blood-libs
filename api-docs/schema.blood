@@ -1,0 +1,90 @@
+namespace api_docs
+
+/// Explicit JSON Schema, independent of Blood struct layout and JSON derive metadata.
+pub struct Schema { priv value: std.json.Value }
+
+pub fn Schema.from_value(value: std.json.Value) -> Schema fails { Error } {
+    if !value.is_object() && !value.is_bool() { fail invalid("schema must be an object or boolean") }
+    Schema { value: value.clone() }
+}
+
+pub fn Schema.parse(text: str) -> Schema fails { Error } {
+    let value = try { std.json.Value.parse(text)? } catch {
+        std.json.Bad { .. } => fail invalid("invalid schema JSON"),
+    }
+    Schema.from_value(value)?
+}
+
+pub fn Schema.value(schema: Schema) -> std.json.Value { schema.value.clone() }
+pub fn Schema.any() -> Schema { Schema { value: .Bool { value: true } } }
+
+pub fn Schema.typed(kind: str) -> Schema fails { Error } {
+    let kinds: Vec<str> = ["string", "integer", "number", "boolean", "object", "array", "null"]
+    if !kinds.contains(kind) {
+        fail invalid("unknown schema type")
+    }
+    Schema { value: json.object([("type", json.text(kind))]) }
+}
+
+pub fn Schema.string() -> Schema { Schema { value: json.object([("type", json.text("string"))]) } }
+pub fn Schema.integer() -> Schema { Schema { value: json.object([("type", json.text("integer"))]) } }
+pub fn Schema.number() -> Schema { Schema { value: json.object([("type", json.text("number"))]) } }
+pub fn Schema.boolean() -> Schema { Schema { value: json.object([("type", json.text("boolean"))]) } }
+
+/// All JSON Schema 2020-12 keywords and OpenAPI annotations use native JSON values.
+pub fn Schema.with(schema: Schema, keyword: str, value: std.json.Value) -> Schema fails { Error } {
+    if !schema.value.is_object() { fail invalid("cannot add keywords to a boolean schema") }
+    let out = schema.value.clone()
+    json.set(mut out, keyword, value)
+    Schema { value: move out }
+}
+
+pub fn Schema.array(items: Schema) -> Schema {
+    Schema { value: json.object([("type", json.text("array")), ("items", items.value.clone())]) }
+}
+
+pub fn Schema.map(values: Schema) -> Schema {
+    Schema { value: json.object([("type", json.text("object")), ("additionalProperties", values.value())]) }
+}
+
+pub fn Schema.bytes() -> Schema {
+    Schema { value: json.object([("type", json.text("string")), ("format", json.text("byte"))]) }
+}
+
+pub fn Schema.date_time() -> Schema {
+    Schema { value: json.object([("type", json.text("string")), ("format", json.text("date-time"))]) }
+}
+
+pub fn Schema.int32() -> Schema { Schema { value: json.object([("type", json.text("integer")), ("format", json.text("int32"))]) } }
+pub fn Schema.int64() -> Schema { Schema { value: json.object([("type", json.text("integer")), ("format", json.text("int64"))]) } }
+pub fn Schema.float32() -> Schema { Schema { value: json.object([("type", json.text("number")), ("format", json.text("float"))]) } }
+pub fn Schema.float64() -> Schema { Schema { value: json.object([("type", json.text("number")), ("format", json.text("double"))]) } }
+
+pub struct Field { name: str, schema: Schema, required: bool = true }
+
+pub fn Schema.object(fields: Vec<Field>) -> Schema fails { Error } {
+    let properties = std.json.object()
+    let required: Vec<str> = []
+    let names = Set.new<str>()
+    for field in fields {
+        if !names.insert(field.name.clone()) { fail invalid("duplicate schema field") }
+        properties.push(field.name, field.schema.value)
+        if field.required { required.push(field.name.clone()) }
+    }
+    Schema { value: json.object([
+        ("type", json.text("object")),
+        ("properties", std.json.ObjectBuilder.finish(move properties)),
+        ("required", json.strings(required)),
+    ]) }
+}
+
+pub fn Schema.reference(name: str) -> Schema {
+    let escaped = name.replace("~", "~0").replace("/", "~1")
+    Schema { value: json.object([("$$ref", json.text("#/components/schemas/$escaped"))]) }
+}
+
+pub fn Schema.nullable(schema: Schema) -> Schema {
+    Schema { value: json.object([("anyOf", json.array([
+        schema.value.clone(), json.object([("type", json.text("null"))]),
+    ]))]) }
+}

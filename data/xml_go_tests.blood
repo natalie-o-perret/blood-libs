@@ -1,0 +1,142 @@
+namespace data.xml_go
+
+test "Go source formatting fixtures and deterministic output" {
+    let cases = [
+        (r#"<root><group><item id="1">x</item><empty/></group></root>"#,
+            "<root>\n  <group>\n    <item id=\"1\">x</item>\n    <empty></empty>\n  </group>\n</root>\n"),
+        ("<p>Hello <b>world</b> and <i>XML</i>!</p>",
+            "<p>Hello <b>world</b> and <i>XML</i>!</p>\n"),
+        (r#"<?work now?><!DOCTYPE root><root xmlns:p="urn:p" p:id="7" plain="ok"><!-- note --><p:item> x &amp; y </p:item></root>"#,
+            "<?work now?>\n<!DOCTYPE root>\n<root xmlns:p=\"urn:p\" p:id=\"7\" plain=\"ok\">\n  <!-- note -->\n  <p:item> x &amp; y </p:item>\n</root>\n"),
+    ]
+    for row in cases {
+        assert valid(row.0)
+        let got = format(row.0)?
+        assert got == row.1
+        assert format(got)? == got
+        assert valid(got)
+    }
+}
+
+test "Go source valid and invalid document cases" {
+    for source in ["<root/>", " <!--before--><?work now?><root></root><!--after--> "] {
+        assert valid(source)
+    }
+    for source in ["", " \n\t", "<!--none-->", "<a/><b/>", "text<root/>", "<root/>text",
+        " <?xml version=\"1.0\"?><root/>", "<root>", "</root>"] {
+        assert !valid(source)
+        assert (try format(source)).is_err()
+    }
+}
+
+test "captured Go whitespace entity CDATA and declaration layouts" {
+    let cases = [
+        ("<p> \n Hello <b>world</b>\t ! \n</p>", "<p> \n Hello <b>world</b>&#x9; ! \n</p>\n"),
+        ("<r> \t </r>", "<r> &#x9; </r>\n"),
+        ("<r>  <!-- hi -->\t</r>", "<r>\n  <!-- hi -->\n</r>\n"),
+        ("<r><![CDATA[<&\"'\r\n]]></r>", "<r>&lt;&amp;&#34;&#39;\n</r>\n"),
+        ("<r a='&quot;&apos;&amp;&#9;&#10;&#13; \r\n\t'>&quot;&apos;&#13;&#9;</r>",
+            "<r a=\"&#34;&#39;&amp;&#x9;&#xA;&#xD; &#xA;&#x9;\">&#34;&#39;&#xD;&#x9;</r>\n"),
+        (r#"<?xml  version='1.0' standalone="yes"  ?><r/>"#,
+            "<?xml version='1.0' standalone=\"yes\"  ?>\n<r></r>\n"),
+        ("<r>\u{a0}<x/>\u{a0}</r>", "<r>\n  <x></x>\n</r>\n"),
+        (r#"<p:r p:a="1"/>"#, "<p:r p:a=\"1\"></p:r>\n"),
+        ("<?work  a\r\nb  ?><r/>", "<?work a\r\nb  ?>\n<r></r>\n"),
+        ("<!--a\r\nb--><r/>", "<!--a\r\nb-->\n<r></r>\n"),
+    ]
+    for row in cases {
+        assert format(row.0)? == row.1
+        assert format(row.1)? == row.1
+        assert valid(row.0)
+    }
+}
+
+test "keeps lexical namespace prefixes without inventing expanded names" {
+    let source = r#"<a:root xmlns:a="urn:a" xmlns:b="urn:a" a:id="1" b:other="2"><b:item xmlns="urn:default"/></a:root>"#
+    let want = "<a:root xmlns:a=\"urn:a\" xmlns:b=\"urn:a\" a:id=\"1\" b:other=\"2\">\n  <b:item xmlns=\"urn:default\"></b:item>\n</a:root>\n"
+    assert format(source)? == want
+    assert format("<p>A <b><i>x</i></b> Z</p>")? == "<p>A <b>\n    <i>x</i>\n  </b> Z</p>\n"
+}
+
+test "DTDs are retained without opening resources or expanding entities" {
+    let cases = [
+        (r#"<!DOCTYPE r SYSTEM "file:///never"><r/>"#,
+            "<!DOCTYPE r SYSTEM \"file:///never\">\n<r></r>\n"),
+        (r#"<!DOCTYPE r [<!ENTITY x "x">]><r/>"#,
+            "<!DOCTYPE r [<!ENTITY x \"x\">]>\n<r></r>\n"),
+        (r#"<!DOCTYPE r PUBLIC "-//example//DTD test//EN" "https://example.invalid/never.dtd"><r/>"#,
+            "<!DOCTYPE r PUBLIC \"-//example//DTD test//EN\" \"https://example.invalid/never.dtd\">\n<r></r>\n"),
+        (r#"<!DOCTYPE r [<!ENTITY % remote SYSTEM "https://example.invalid/never.dtd">%remote;]><r/>"#,
+            "<!DOCTYPE r [<!ENTITY % remote SYSTEM \"https://example.invalid/never.dtd\">%remote;]>\n<r></r>\n"),
+        (r#"<!DOCTYPE r [<!--note--><!ELEMENT r EMPTY>]><r/>"#,
+            "<!DOCTYPE r [ <!ELEMENT r EMPTY>]>\n<r></r>\n"),
+        (r#"<!DOCTYPE r SYSTEM "urn:<!--literal-->"><r/>"#,
+            "<!DOCTYPE r SYSTEM \"urn:<!--literal-->\">\n<r></r>\n"),
+    ]
+    for row in cases {
+        assert valid(row.0)
+        assert format(row.0)? == row.1
+        assert format(row.1)? == row.1
+    }
+    for source in [
+        r#"<!DOCTYPE r [<!ENTITY x "x">]><r>&x;</r>"#,
+        r#"<!DOCTYPE r [<!ENTITY x SYSTEM "file:///never">]><r>&x;</r>"#,
+        r#"<!DOCTYPE r SYSTEM "https://example.invalid/never.dtd"><r>&external;</r>"#,
+    ] {
+        assert !valid(source)
+        assert (try format(source)).is_err()
+    }
+}
+
+test "strict document validation is not replaced by lexical scanning" {
+    for source in [
+        "<a><b></a></b>", "<a></a></a>", "<r>&bogus;</r>", "<r>&amp</r>", "<r>&#0;</r>",
+        "<r>&#xD800;</r>", "<r>&#x110000;</r>", "<r>&#9999999999999999999999;</r>",
+        "<r>\0</r>", "<r a='<'/>", "<r a='1' a='2'/>", "<r a='1'b='2'/>",
+        "<r><!--bad--comment--></r>", "<r>bad]]></r>", "&#32;<r/>", "<![CDATA[ ]]><r/>",
+        "<r><!DOCTYPE r></r>", "<!DOCTYPE r><!DOCTYPE r><r/>", "<r/><!DOCTYPE r>",
+        "<!DOCTYPE><r/>", "<!DOCTYPE r BAD><r/>", "<!DOCTYPE r PUBLIC 'id'><r/>",
+        "<!DOCTYPE r SYSTEM'uri'><r/>", "<!DOCTYPE r [><r/>", "<!FOO bar><r/>",
+        "<?XML version='1.0'?><r/>", "<?xml?><r/>", "<?xml encoding='UTF-8'?><r/>",
+        "<?xml version='1.0' standalone='maybe'?><r/>", "<?xml version='1.0' x='y'?><r/>",
+        "<?xml version='1.0' encoding='UTF&x;-8'?><r/>", "\u{feff}<r/>",
+    ] {
+        assert !valid(source)
+        assert (try format(source)).is_err()
+    }
+    assert !valid([0xffu8])
+    assert !valid([0xc0u8, 0xafu8])
+    assert !valid([0xedu8, 0xa0u8, 0x80u8])
+    assert !valid("<?xml version='1.1'?><r/>")
+    assert !valid("<?xml version='1.0' encoding='ISO-8859-1'?><r/>")
+}
+
+test "input depth attribute token and output budgets fail explicitly" {
+    let source = "<r/>"
+    for i in 1..128 { source = "<r>${source}</r>" }
+    assert valid(source)
+    assert (try format("<r>${source}</r>")).err() == .Some(data.codec.Error.TooDeep)
+    let oversized = Vec.filled<u8>(MAX_INPUT + 1, 'x')
+    assert !valid(oversized)
+    assert (try format(oversized.to_str()?)).err() == .Some(data.codec.Error.TooLarge)
+    let attributes = "<r"
+    for i in 0..65537 { attributes.push(" a${i}='x'") }
+    attributes.push("/>")
+    assert (try format(attributes)).err() == .Some(data.codec.Error.TooLarge)
+    let tokens = std.bytes.Bytes.new()
+    tokens.push_str("<r>")
+    for i in 0..MAX_TOKENS { tokens.push_str("<a/>") }
+    tokens.push_str("</r>")
+    assert (try format(tokens.to_str()?)).err() == .Some(data.codec.Error.TooLarge)
+    let output = std.bytes.Bytes.new()
+    output.push_bytes(Vec.filled<u8>(MAX_OUTPUT, 'x'))
+    assert (try put(mut output, "y")).err() == .Some(data.codec.Error.TooLarge)
+}
+
+test "Go formatter does not change the compact Roc codec" {
+    let source = "<root><child/></root>"
+    assert data.xml.format(source)? == source
+    assert format(source)? == "<root>\n  <child></child>\n</root>\n"
+    assert (try data.xml.format("<!DOCTYPE root><root/>")).is_err()
+    assert valid("<!DOCTYPE root><root/>")
+}

@@ -1,0 +1,190 @@
+namespace irc.tests
+
+test "message tags prefix and exact canonical bytes" {
+    let msg = irc.parse("@msgid=abc;+client=x;label=hello\\sworld :nick!user@host privmsg #roc :hi there\r\n")?
+    assert msg.command == "PRIVMSG"
+    assert msg.prefix == .Some(irc.Prefix { nick: "nick", user: "user", host: "host" })
+    assert msg.tags.get("label")? == "hello world"
+    assert irc.format(msg) == "@msgid=abc;label=hello\\sworld;+client=x :nick!user@host PRIVMSG #roc :hi there"
+    assert irc.parse(irc.format(msg))? == msg
+    assert irc.parse(":nick!user PRIVMSG #roc :")?.prefix == .Some(irc.Prefix { nick: "nick", user: "user" })
+}
+
+test "tag escapes preserve UTF8 unknown escapes and last duplicate" {
+    assert irc.tags.unescape("hello\\sworld\\:x\\r\\n\\\\\\q\\") == "hello world;x\r\n\\q"
+    let value = "caf\u{e9}; a\r\n\\"
+    assert irc.tags.unescape(irc.tags.escape(value)) == value
+    assert irc.tags.parse("x=old;;flag;x=new").get("x")? == "new"
+    assert irc.tags.parse("flag").contains("flag")
+}
+
+test "strict wire rejects injection malformed commands and ambiguous params" {
+    for raw in ["PING x\r", "PING x\r\n\r\n", "PING x\r\nOPER root", "PING \0", "PR1VMSG #c :x", "@tags", ":nick", ""] {
+        assert (try irc.read(raw)).is_err()
+    }
+    for params in [["#c other", "x"], ["", "x"], ["#c", "x\r\nQUIT"]] {
+        assert (try irc.line("PRIVMSG", params.to_vec())).is_err()
+    }
+    assert (try irc.line("privmsg", ["#c", "x"])).is_err()
+    assert irc.line("PRIVMSG", ["#c", "hello world"])? == "PRIVMSG #c :hello world"
+    assert irc.read("PING x\r\n")?.param(0) == "x"
+    let params: Vec<str> = []
+    for _ in 0..16 { params.push("x") }
+    assert (try irc.read("CMD ${std.text.join(params, " ")}")).is_err()
+}
+
+test "wire limits count bytes separately from tags" {
+    let msg = ""
+    for _ in 0..510 { msg.push("a") }
+    assert !irc.input_too_long(msg)
+    assert irc.input_too_long("${msg}a")
+    let tags = ""
+    for _ in 0..4094 { tags.push("t") }
+    assert !irc.input_too_long("@${tags} ${msg}\r\n")
+    assert irc.input_too_long("@${tags}t ${msg}")
+    assert irc.input_too_long("@${tags} ${msg}a")
+}
+
+test "RFC1459 names are ASCII only" {
+    assert irc.key("NiCK[\\]^ABC") == "nick{|}~abc"
+    assert irc.valid_nick("[name-123]")
+    for name in ["", "1nick", "bad nick", "\u{e9}", "nick:bad"] { assert !irc.valid_nick(name) }
+}
+
+test "mode parse format missing arguments and state sets" {
+    let changes = irc.modes.parse("+o-v+b", ["nick", "other", "*!*@*"])
+    assert changes.len() == 3
+    assert changes[1].arg == .Some("other")
+    assert !changes[1].add
+    let wire = irc.modes.format(changes)
+    assert wire.modes == "+o-v+b"
+    assert wire.args == irc.words("nick other *!*@*")
+    assert irc.modes.parse("+ov", ["nick"])[1].arg == .None
+    let state = irc.modes.ModeSet {}
+    assert state.apply(irc.modes.parse("+imklb", ["secret", "12", "*!*@*"]), false)?.len() == 5
+    assert state.apply(irc.modes.parse("+ib", ["*!*@*"]), false)?.is_empty()
+    assert state.format() == "+imkl secret 12"
+    assert state.apply(irc.modes.parse("-ibl", ["*!*@*"]), false)?.len() == 3
+    assert !state.flags.contains(105)
+    assert (try state.apply(irc.modes.parse("+l", ["0"]), false)).is_err()
+}
+
+test "CTCP DCC quoted names passive tokens resume and ACK byte order" {
+    assert irc.ctcp.encode("ACTION", "waves") == "\x01ACTION waves\x01"
+    assert irc.ctcp.decode("\x01version\x01")?.command == "VERSION"
+    assert (try irc.ctcp.decode("\x01")).is_err()
+    let offer = irc.dcc.parse_send("\"my file.txt\" 3232235777 1234 102400")?
+    assert offer.host == "192.168.1.1"
+    assert offer.filename == "my file.txt"
+    assert offer.mode == .Active
+    assert irc.dcc.format_send(offer)? == "SEND \"my file.txt\" 3232235777 1234 102400"
+    assert irc.dcc.parse_send("f 2130706433 0 42 17")?.mode == .Passive(17)
+    assert irc.dcc.parse_send("f 2001:db8::1 5000")?.size == 0
+    for args in ["f", "f x 1", "f 1 99999", "f 1 1 -1", "f 1 1 1 bad", "\"bad 1 1"] { assert (try irc.dcc.parse_send(args)).is_err() }
+    let resume = irc.dcc.parse_resume("\"my file.txt\" 1234 500 17")?
+    assert irc.dcc.format_resume(resume, false)? == "RESUME \"my file.txt\" 1234 500 17"
+    assert irc.dcc.format_resume(resume, true)? == "ACCEPT \"my file.txt\" 1234 500 17"
+    assert irc.dcc.ack(4294967297) == std.bytes.of_str("\0\0\0\x01")
+    assert irc.dcc.read_ack([1, 2, 3, 4])? == 16909060
+}
+
+test "XDCC pack sizes requests and unknown listings" {
+    let pack = irc.xdcc.parse_pack(" #3  12x  [45.6M]  some.movie.2024.mkv")?
+    assert pack.number == 3 && pack.gets == 12 && pack.size == .Some(47815065)
+    assert irc.xdcc.parse_pack("#10 0x [1.2G] a file.iso")?.size == .Some(1288490188)
+    assert irc.xdcc.parse_pack("#1 5x [ ?? ] x.bin")?.size == .None
+    for line in ["Total offered: 100 packs", "#3 12x [1M]", "3 12 [1M] f"] { assert (try irc.xdcc.parse_pack(line)).is_err() }
+    assert irc.xdcc.request(3) == "XDCC SEND #3"
+    assert irc.xdcc.format_size(47815065) == "45.6M"
+    assert irc.xdcc.format_size(1024) == "1.0K"
+    assert irc.xdcc.format_size(512) == "512B"
+    assert irc.xdcc.parse_size("-1M") == .None
+}
+
+test "XDCC bot reservations enforce global slots and release failed transfers" {
+    let bot = irc.xdcc.Bot { max_slots: 1 }
+    bot.add(irc.xdcc.Pack { number: 3, gets: 0, size: .Some(1024), filename: "file.bin" })?
+    assert irc.xdcc.parse_request("xdcc send #3")? == .Send(3)
+    assert irc.xdcc.parse_request("XDCC LIST")? == .List
+    let slot = bot.reserve(3)?
+    assert (try bot.reserve(3)).is_err()
+    bot.finish(slot.id, false)?
+    let next = bot.reserve(3)?
+    bot.finish(next.id, true)?
+    assert irc.xdcc.parse_pack(bot.list_messages()[1])?.gets == 1
+    assert bot.remove(3)
+    assert (try bot.reserve(3)).is_err()
+}
+
+priv fn entries() -> Vec<irc.history.Entry> {
+    let out: Vec<irc.history.Entry> = []
+    let ids: Vec<str> = ["a", "b", "c", "d", "e"]
+    for i in 0..ids.len() {
+        let tags = Map.new<str, str>()
+        tags.insert("msgid", ids[i].clone())
+        out.push(irc.history.Entry { time: "2026-09-08T12:00:0${i}.000Z", msg: irc.Message { command: "PRIVMSG", tags: move tags } })
+    }
+    out
+}
+priv fn ids(selection: irc.history.Selection) -> str {
+    let out = ""
+    for entry in selection.entries { out.push(entry.msg.tags.get("msgid") ?? "") }
+    out
+}
+
+test "all history selectors retain oldest first ordering and completeness" {
+    let history = entries()
+    assert ids(irc.history.select(history, "latest", ["*"], 2)?) == "de"
+    assert ids(irc.history.select(history, "BEFORE", ["msgid=d"], 2)?) == "bc"
+    assert ids(irc.history.select(history, "AFTER", ["msgid=b"], 2)?) == "cd"
+    assert ids(irc.history.select(history, "AROUND", ["msgid=c"], 4)?) == "abde"
+    assert ids(irc.history.select(history, "BETWEEN", ["msgid=a", "msgid=e"], 5)?) == "bcd"
+    assert ids(irc.history.select(history, "BETWEEN", ["msgid=e", "msgid=a"], 2)?) == "cd"
+    assert ids(irc.history.select(history, "BEFORE", ["timestamp=2026-09-08T12:00:02.000Z"], 10)?) == "ab"
+    assert !irc.history.select(history, "LATEST", ["*"], 2)?.complete
+    assert irc.history.select(history, "LATEST", ["msgid=missing"], 3)?.complete
+    assert (try irc.history.select(history, "LATEST", ["*"], 0)).is_err()
+    assert (try irc.history.select(history, "BETWEEN", ["msgid=a"], 1)).is_err()
+    assert (try irc.history.timestamp("2026-13-08T12:00:02.000Z")).is_err()
+    assert (try irc.history.timestamp("2026-02-30T12:00:02.000Z")).is_err()
+}
+
+test "SASL PLAIN EXTERNAL chunk boundaries and malformed input" {
+    assert irc.sasl.params(irc.sasl.plain("", "jilles", "sesame")?) == irc.words("AGppbGxlcwBzZXNhbWU=")
+    assert irc.sasl.params(irc.sasl.external("")?) == irc.words("+")
+    let payload: Vec<u8> = []
+    for _ in 0..300 { payload.push(0) }
+    let params = irc.sasl.params(payload)
+    assert params.len() == 2 && params[0].len() == 400 && params[1] == "+"
+    assert irc.sasl.read("", params[0]) == .More(params[0].clone())
+    assert irc.sasl.read(params[0], "+") == .Done(payload.clone())
+    assert irc.sasl.read("", "Zm9v") == .Done(std.bytes.of_str("foo"))
+    assert irc.sasl.read("", "!!!!") == .Abort
+    assert irc.sasl.read("", "*") == .Abort
+    assert (try irc.sasl.plain("", "a\0b", "secret")).is_err()
+}
+
+test "SCRAM SHA256 RFC7677 interoperable proof and server verification" {
+    let started = irc.sasl.start_with_nonce(.Sha256, "user", "pencil", "rOprNGfwEbeRWgbNEkqO")?
+    assert std.text.from_utf8(started.response)? == "n,,n=user,r=rOprNGfwEbeRWgbNEkqO"
+    let server = "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"
+    let next = irc.sasl.next(started.state, std.bytes.of_str(server))?
+    assert std.text.from_utf8(next.response)? == "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$$k0,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ="
+    let done = irc.sasl.next(next.state, std.bytes.of_str("v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4="))?
+    assert done.done && done.state.phase == .Complete
+    assert (try irc.sasl.next(next.state, std.bytes.of_str("v=AAAA"))).is_err()
+    assert (try irc.sasl.next(started.state, std.bytes.of_str("r=wrong,s=YQ==,i=1"))).is_err()
+    assert (try irc.sasl.next(started.state, std.bytes.of_str("r=rOprNGfwEbeRWgbNEkqOx,s=YQ==,i=1000001"))).is_err()
+}
+
+test "SCRAM SHA512 independent hashlib vector and malformed attribute rejection" {
+    let started = irc.sasl.start_with_nonce(.Sha512, "user", "pencil", "client-nonce")?
+    let next = irc.sasl.next(started.state, std.bytes.of_str("r=client-nonceSERVER,s=c2FsdA==,i=4096"))?
+    assert std.text.from_utf8(next.response)? == "c=biws,r=client-nonceSERVER,p=vr6glHbSi7UupuDNA0VGa+8RILmD5lvQv5pYMtCtbvEoVOQap5k2ymIyD1s+Kax/t7ezctmjMzfIH7BOQvp+Vg=="
+    assert irc.sasl.next(next.state, std.bytes.of_str("v=+sS/4YBdMFrC2xpfibYRXPxLCEwG4T0Fd44lVF89D39wLoZG6zyuYrnbetRVDoL2TnqzHKoopDfTMtedyRsTUw=="))?.done
+    for challenge in ["r=client-nonceSERVER,r=duplicate,s=c2FsdA==,i=1", "m=required,r=client-nonceSERVER,s=c2FsdA==,i=1", "r=client-nonce,s=c2FsdA==,i=1", "r=client-nonce\0SERVER,s=c2FsdA==,i=1", "r=client-nonceSERVER,s=!!!!,i=1"] {
+        assert (try irc.sasl.next(started.state, std.bytes.of_str(challenge))).is_err()
+    }
+    let escaped = irc.sasl.start_with_nonce(.Sha256, "u,=", "p", "nonce")?
+    assert std.text.from_utf8(escaped.response)? == "n,,n=u=2C=3D,r=nonce"
+}

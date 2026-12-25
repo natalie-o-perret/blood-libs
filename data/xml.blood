@@ -1,0 +1,324 @@
+namespace data.xml
+
+@derive(Copy, Eq)
+pub enum Version { V1_0, V1_1 }
+
+@derive(Eq)
+pub struct Attribute { pub name: str, pub value: str }
+
+@derive(Eq)
+pub enum Node {
+    Element { name: str, attributes: Vec<Attribute>, children: Vec<Node> },
+    Text { text: str },
+    Comment { text: str },
+    Instruction { target: str, data: str },
+}
+
+@derive(Eq)
+pub struct Document {
+    pub declaration: bool,
+    pub before: Vec<Node>,
+    pub root: Node,
+    pub after: Vec<Node>,
+}
+
+priv struct Frame { name: str, attributes: Vec<Attribute>, children: Vec<Node> }
+
+pub fn decode(text: str) -> Document fails { data.codec.Error } { decode_version(text, .V1_0)? }
+
+/// XML well-formedness without DTDs, custom entities or namespace expansion. No I/O.
+pub fn decode_version(input: str, version: Version) -> Document fails { data.codec.Error } {
+    let raw = if input.starts_with("\u{feff}") { input[3..input.len()].clone() } else { input.clone() }
+    if raw.starts_with("<?xml") && raw.len() > 5 && (std.json.is_ws(raw.byte(5)) || data.highlight.starts(raw, 5, "\u{85}") || data.highlight.starts(raw, 5, "\u{2028}")) {
+        let end = raw.find("?>") ?? raw.len()
+        let header = raw[0..end].clone()
+        if header.contains("\u{85}") || header.contains("\u{2028}") { fail data.codec.Error.InvalidXml(0) }
+    }
+    let text = normalise(input, version)
+    let at = 0u64
+    while at < text.len() {
+        let cp = std.text.decode_char(text, at)
+        if !valid(cp.c, version) || version == .V1_1 && restricted(cp.c) { fail data.codec.Error.InvalidXml(at) }
+        at += cp.len
+    }
+    let source = if text.starts_with("\u{feff}") { text[3..text.len()].clone() } else { text.clone() }
+    let bom = text.len() - source.len()
+    if version == .V1_1 && !(source.len() > 5 && source.starts_with("<?xml") && std.json.is_ws(source.byte(5))) { fail data.codec.Error.XmlVersionMismatch { expected: "1.1", declared: "1.0" } }
+    let scanner = xml.Scanner.with_options(xml.Options { max_token_bytes: std.u64.MAX, max_attributes: std.u64.MAX })
+    scanner.push(source)
+    scanner.finish()
+    let frames: Vec<Frame> = []
+    let before: Vec<Node> = []
+    let after: Vec<Node> = []
+    let root: Option<Node> = .None
+    let declaration = false
+    loop {
+        let offset = scanner.offset()
+        if data.highlight.starts(source, offset, "<!") && !data.highlight.starts(source, offset, "<!--") && !data.highlight.starts(source, offset, "<![CDATA[") { fail data.codec.Error.UnsupportedXml(offset + bom) }
+        if frames.len() >= 128 && offset < source.len() && source.byte(offset) == '<' && offset + 1 < source.len() && source.byte(offset + 1) != '/' && source.byte(offset + 1) != '!' && source.byte(offset + 1) != '?' { fail data.codec.Error.TooDeep }
+        let step = try { scanner.next()? } catch {
+            xml.Error.Malformed { at, .. } | xml.Error.Truncated { at } | xml.Error.WrongState { at } => fail data.codec.Error.InvalidXml(at + bom),
+            xml.Error.TooLarge { .. } | xml.Error.TooManyAttributes { .. } => fail data.codec.Error.TooLarge,
+        }
+        let .Token(token) = step else { break }
+        let name = source[token.name_start..token.name_end].clone()
+        let body = source[token.body_start..token.body_end].clone()
+        if token.kind == .Declaration { fail data.codec.Error.UnsupportedXml(token.start + bom) }
+        if token.kind == .Pi && name == "xml" {
+            if token.start != 0 || declaration { fail data.codec.Error.InvalidXml(token.start + bom) }
+            read_declaration(body, version, token.start + bom)?
+            declaration = true
+            continue
+        }
+        if !declaration && version == .V1_1 { fail data.codec.Error.XmlVersionMismatch { expected: "1.1", declared: "1.0" } }
+        if token.kind == .StartTag || token.kind == .EmptyTag {
+            if frames.len() >= 128 { fail data.codec.Error.TooDeep }
+            let attributes: Vec<Attribute> = []
+            let attrs = token.attrs(source)
+            while attrs.next(source) is .Some(attr) {
+                let raw = source[attr.value_start..attr.value_end].clone()
+                attributes.push(Attribute {
+                    name: source[attr.name_start..attr.name_end].clone(),
+                    value: references(raw, attr.value_start + bom, version, true)?,
+                })
+            }
+            if token.kind == .StartTag {
+                if frames.is_empty() && root.is_some() { fail data.codec.Error.InvalidXml(token.start + bom) }
+                frames.push(Frame { name, attributes, children: [] })
+                continue
+            }
+            append(.Element { name, attributes, children: [] }, token.start + bom, mut frames, mut before, mut root, mut after)?
+        } else if token.kind == .EndTag {
+            let frame = frames.pop() ?? { fail data.codec.Error.InvalidXml(token.start + bom) }
+            if frame.name != name { fail data.codec.Error.InvalidXml(token.start + bom) }
+            append(.Element { name: frame.name, attributes: frame.attributes, children: frame.children }, token.start + bom, mut frames, mut before, mut root, mut after)?
+        } else {
+            if frames.is_empty() && token.kind == .Text && !only_space(body) { fail data.codec.Error.InvalidXml(token.start + bom) }
+            let node: Node = match token.kind {
+                .Text => .Text(references(body, token.body_start + bom, version, false)?),
+                .Cdata => {
+                    if frames.is_empty() { fail data.codec.Error.InvalidXml(token.start + bom) }
+                    .Text(body)
+                },
+                .Comment => .Comment(body),
+                .Pi => {
+                    if lower_ascii(name) == "xml" { fail data.codec.Error.InvalidXml(token.start + bom) }
+                    let start = data.json.skip_space(body, 0)
+                    .Instruction { target: name, data: body[start..body.len()].clone() }
+                },
+                _ => fail data.codec.Error.InvalidXml(token.start + bom),
+            }
+            // Outside the root, whitespace must be literal, not a character reference.
+            append(node, token.start + bom, mut frames, mut before, mut root, mut after)?
+        }
+    }
+    if !frames.is_empty() { fail data.codec.Error.InvalidXml(text.len()) }
+    let .Some(root) = root else { fail data.codec.Error.InvalidXml(text.len()) }
+    Document { declaration, before, root, after }
+}
+
+priv fn normalise(text: str, version: Version) -> str {
+    let out = text.replace("\r\n", "\n")
+    if version == .V1_1 { out = out.replace("\r\u{85}", "\n") }
+    out = out.replace("\r", "\n")
+    if version == .V1_1 { out = out.replace("\u{85}", "\n").replace("\u{2028}", "\n") }
+    out
+}
+
+priv fn append(node: Node, at: u64, mut frames: Vec<Frame>, mut before: Vec<Node>, mut root: Option<Node>, mut after: Vec<Node>) fails { data.codec.Error } {
+    if !frames.is_empty() {
+        let last = frames.len() - 1
+        frames[last].children.push(node.clone())
+    } else if node is .Element { .. } {
+        if root.is_some() { fail data.codec.Error.InvalidXml(at) }
+        root = .Some(node.clone())
+    } else if root.is_none() { before.push(node.clone()) }
+    else { after.push(node.clone()) }
+}
+
+priv fn lower_ascii(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        out.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    out.to_str() ?? ""
+}
+
+priv fn read_declaration(body: str, version: Version, start: u64) fails { data.codec.Error } {
+    if body.contains("&") || body.contains("\u{85}") || body.contains("\u{2028}") { fail data.codec.Error.InvalidXml(start) }
+    let at = 0u64
+    let attributes: Vec<Attribute> = []
+    while at < body.len() {
+        at = data.json.skip_space(body, at)
+        if at == body.len() { break }
+        let name_start = at
+        while at < body.len() && body.byte(at) >= 'a' && body.byte(at) <= 'z' { at += 1 }
+        if at == name_start { fail data.codec.Error.InvalidXml(start) }
+        let name = body[name_start..at].clone()
+        at = data.json.skip_space(body, at)
+        if at == body.len() || body.byte(at) != '=' { fail data.codec.Error.InvalidXml(start) }
+        at = data.json.skip_space(body, at + 1)
+        if at == body.len() || body.byte(at) != '\'' && body.byte(at) != '"' { fail data.codec.Error.InvalidXml(start) }
+        let quote = body.byte(at)
+        at += 1
+        let value_start = at
+        while at < body.len() && body.byte(at) != quote { at += 1 }
+        if at == body.len() { fail data.codec.Error.InvalidXml(start) }
+        attributes.push(Attribute { name, value: body[value_start..at].clone() })
+        at += 1
+        if at < body.len() && !std.json.is_ws(body.byte(at)) { fail data.codec.Error.InvalidXml(start) }
+    }
+    if attributes.is_empty() || attributes[0].name != "version" { fail data.codec.Error.InvalidXml(start) }
+    let declared = attributes[0].value.clone()
+    if declared != "1.0" && declared != "1.1" { fail data.codec.Error.UnsupportedXmlVersion(declared) }
+    let expected = if version == .V1_0 { "1.0" } else { "1.1" }
+    if declared != expected { fail data.codec.Error.XmlVersionMismatch { expected, declared } }
+    if attributes.len() > 3 { fail data.codec.Error.InvalidXml(start) }
+    for i in 1..attributes.len() {
+        if attributes[i].name == "standalone" && (attributes[i].value == "yes" || attributes[i].value == "no") { fail data.codec.Error.UnsupportedXml(start) }
+        if i != 1 || attributes[i].name != "encoding" { fail data.codec.Error.InvalidXml(start) }
+        if lower_ascii(attributes[i].value) != "utf-8" { fail data.codec.Error.UnsupportedXml(start) }
+    }
+}
+
+priv fn valid(cp: u32, version: Version) -> bool {
+    if version == .V1_1 { cp >= 1 && cp <= 0xd7ff || cp >= 0xe000 && cp <= 0xfffd || cp >= 0x10000 && cp <= 0x10ffff }
+    else { cp == 9 || cp == 10 || cp == 13 || cp >= 32 && cp <= 0xd7ff || cp >= 0xe000 && cp <= 0xfffd || cp >= 0x10000 && cp <= 0x10ffff }
+}
+
+priv fn restricted(cp: u32) -> bool {
+    cp >= 1 && cp <= 8 || cp == 11 || cp == 12 || cp >= 14 && cp <= 31 || cp >= 127 && cp <= 132 || cp >= 134 && cp <= 159
+}
+
+priv fn references(text: str, offset: u64, version: Version, attribute: bool) -> str fails { data.codec.Error } {
+    let out = std.bytes.Bytes.new()
+    let at = 0u64
+    while at < text.len() {
+        if text.byte(at) != '&' {
+            let c = text.byte(at)
+            out.push_byte(if attribute && (c == 9 || c == 10 || c == 13) { 32 } else { c })
+            at += 1
+            continue
+        }
+        let start = at
+        at += 1
+        let end = text.find_from(";", at) ?? { fail data.codec.Error.InvalidXml(offset + start) }
+        let name = text[at..end].clone()
+        let cp = if name == "amp" { 38u32 } else if name == "lt" { 60u32 } else if name == "gt" { 62u32 } else if name == "quot" { 34u32 } else if name == "apos" { 39u32 }
+        else if name.starts_with("#") {
+            let base = if name.starts_with("#x") { 16u64 } else { 10u64 }
+            let p = if base == 16 { 2u64 } else { 1u64 }
+            if p == name.len() { fail data.codec.Error.InvalidXml(offset + start) }
+            let value = 0u64
+            for i in p..name.len() {
+                let n = (std.enc.hex_nibble(name.byte(i)) ?? 255).to_u64()
+                if n >= base || value > (1114111 - n) / base { fail data.codec.Error.InvalidXml(offset + start) }
+                value = value * base + n
+            }
+            value.to_u32()
+        } else { fail data.codec.Error.UnsupportedXml(offset + start) }
+        if !valid(cp, version) { fail data.codec.Error.InvalidXml(offset + start) }
+        let encoded: [u8; 4] = [0u8; 4]
+        let count = std.bytes.encode_utf8_at(mut encoded, 0, cp) ?? { fail data.codec.Error.InvalidXml(offset + start) }
+        out.push_bytes(encoded[0..count])
+        at = end + 1
+    }
+    out.to_str() ?? ""
+}
+
+pub fn validate(text: str, version: Version) fails { data.codec.Error } { let _ = decode_version(text, version)? }
+pub fn encode(document: Document) -> str fails { data.codec.Error } { encode_version(document, .V1_0)? }
+
+pub fn encode_version(document: Document, version: Version) -> str fails { data.codec.Error } {
+    if version == .V1_1 && !document.declaration { fail data.codec.Error.InvalidXmlValue }
+    if !(document.root is .Element { .. }) { fail data.codec.Error.InvalidXmlValue }
+    let out = std.bytes.Bytes.new()
+    if document.declaration { out.push_str(if version == .V1_1 { "<?xml version=\"1.1\" encoding=\"UTF-8\"?>" } else { "<?xml version=\"1.0\" encoding=\"UTF-8\"?>" }) }
+    for node in document.before { write(node, version, 0, true, mut out)? }
+    write(document.root, version, 0, false, mut out)?
+    for node in document.after { write(node, version, 0, true, mut out)? }
+    let encoded = out.to_str() ?? ""
+    // Let the shared XML scanner validate Unicode names and markup in constructed trees too.
+    try { let _ = decode_version(encoded, version)? } catch {
+        data.codec.Error.TooDeep => fail data.codec.Error.TooDeep,
+        _ => fail data.codec.Error.InvalidXmlValue,
+    }
+    encoded
+}
+
+priv fn escaped(text: str, version: Version, attribute: bool, mut out: std.bytes.Bytes) fails { data.codec.Error } {
+    let at = 0u64
+    while at < text.len() {
+        let decoded = std.text.decode_char(text, at)
+        let cp: u32 = decoded.c
+        if !valid(cp, version) { fail data.codec.Error.InvalidXmlValue }
+        if cp == 13 || attribute && (cp == 9 || cp == 10) || version == .V1_1 && (restricted(cp) || cp == 133 || cp == 8232) { out.push_str("&#${cp};") }
+        else if cp == 38 { out.push_str("&amp;") }
+        else if cp == 60 { out.push_str("&lt;") }
+        else if cp == 62 { out.push_str("&gt;") }
+        else if attribute && cp == 34 { out.push_str("&quot;") }
+        else { out.push_str(text[at..at + decoded.len]) }
+        at += decoded.len
+    }
+}
+
+priv fn write(node: Node, version: Version, depth: u64, outside: bool, mut out: std.bytes.Bytes) fails { data.codec.Error } {
+    match node {
+        .Element { name, attributes, children } => {
+            if outside { fail data.codec.Error.InvalidXmlValue }
+            if depth >= 128 { fail data.codec.Error.TooDeep }
+            if !valid_name(name) { fail data.codec.Error.InvalidXmlValue }
+            out.push_str("<${name}")
+            let seen: Vec<str> = []
+            for attr in attributes {
+                if seen.contains(attr.name) { fail data.codec.Error.InvalidXmlValue }
+                seen.push(attr.name.clone())
+                if !valid_name(attr.name) { fail data.codec.Error.InvalidXmlValue }
+                out.push_str(" ${attr.name}=\"")
+                escaped(attr.value, version, true, mut out)?
+                out.push_byte('"')
+            }
+            if children.is_empty() { out.push_str("/>") }
+            else {
+                out.push_byte('>')
+                for child in children { write(child, version, depth + 1, false, mut out)? }
+                out.push_str("</${name}>")
+            }
+        },
+        .Text(text) => {
+            if outside && !only_space(text) { fail data.codec.Error.InvalidXmlValue }
+            escaped(text, version, false, mut out)?
+        },
+        .Comment(text) => {
+            if text.contains("--") || text.ends_with("-") || text.contains("\r") || version == .V1_1 && (text.contains("\u{85}") || text.contains("\u{2028}")) { fail data.codec.Error.InvalidXmlValue }
+            out.push_str("<!--${text}-->")
+        },
+        .Instruction { target, data: body } => {
+            if lower_ascii(target) == "xml" || !valid_name(target) || body.contains("?>") || body.contains("\r") || version == .V1_1 && (body.contains("\u{85}") || body.contains("\u{2028}")) { fail data.codec.Error.InvalidXmlValue }
+            if !body.is_empty() && std.json.is_ws(body.byte(0)) { fail data.codec.Error.InvalidXmlValue }
+            out.push_str("<?${target}")
+            if !body.is_empty() { out.push_str(" ${body}") }
+            out.push_str("?>")
+        },
+    }
+}
+
+priv fn valid_name(name: str) -> bool {
+    let source = "<${name}/>"
+    let scanner = xml.Scanner.with_options(xml.Options { max_token_bytes: std.u64.MAX, max_attributes: std.u64.MAX })
+    scanner.push(source)
+    scanner.finish()
+    try {
+        let .Token(token) = scanner.next()? else { return false }
+        token.kind == .EmptyTag && token.end == source.len() && source[token.name_start..token.name_end] == name
+    } catch { xml.Error.Malformed { .. } | xml.Error.Truncated { .. } | xml.Error.TooLarge { .. } | xml.Error.TooManyAttributes { .. } | xml.Error.WrongState { .. } => false }
+}
+
+priv fn only_space(text: str) -> bool {
+    for at in 0..text.len() { if !std.json.is_ws(text.byte(at)) { return false } }
+    true
+}
+
+pub fn format(text: str) -> str fails { data.codec.Error } { encode(decode(text)?)? }
+pub fn format_version(text: str, version: Version) -> str fails { data.codec.Error } { encode_version(decode_version(text, version)?, version)? }

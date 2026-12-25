@@ -1,0 +1,209 @@
+namespace ftp.fs
+
+/// A pinned root. All untrusted components are opened one at a time with O_NOFOLLOW.
+pub struct Disk { priv root: std.os.DirFd, priv gate: std.sync.Shared<std.sync.Mutex<()>>, priv limit: u64 }
+
+pub fn Disk.open(path: str, limit: u64 = 16777216) -> Disk needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    if limit > 67108864 { fail std.sys.io(.Invalid, "FTP disk limit exceeds 64 MiB") }
+    let witness = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move witness)
+    if !std.sys.Fs.allow_native_child_mutations(witness) { fail std.sys.io(.Denied, "native FTP filesystem authority required") }
+    let root = std.os.DirFd.open_dir_nofollow(path)?
+    errdefer root.close_quiet()
+    let opened = std.sys.stat_meta(root.borrow().fstat()?)
+    let expected = std.sys.Fs.stat_fd(witness)?
+    if expected.file_id().is_none() || opened.file_id() != expected.file_id() || expected.kind != .Dir { fail std.sys.io(.Denied, "filesystem root changed while opening") }
+    Disk { root: move root, gate: std.sync.Shared.new_mutex(()), limit }
+}
+
+pub fn Disk.duplicate(fs: Disk) -> Disk needs { std.os.Libc } fails { std.os.Errno } {
+    let root = fs.root.open_dir_at_nofollow(".")?
+    Disk { root: move root, gate: fs.gate.share(), limit: fs.limit }
+}
+
+pub fn Disk.close(move fs: Disk) needs { std.os.Libc } {
+    fs.root.close_quiet()
+    std.sync.Shared.release_mutex(move fs.gate)
+}
+
+priv struct Parent { dir: std.os.DirFd, leaf: str }
+priv fn Parent.close(move parent: Parent) needs { std.os.Libc } { parent.dir.close_quiet() }
+
+priv fn directory(fs: Disk, path: str, create: bool = false) -> std.os.DirFd needs { std.os.Libc } fails { ftp.Error, std.os.Errno } {
+    if ftp.store.resolve("/", path)? != path { fail .Malformed }
+    let start = fs.root.open_dir_at_nofollow(".")?
+    loop (dir: std.os.DirFd = start, at: u64 = 1) {
+        if at >= path.len() { break dir }
+        let end = path.find_from("/", at) ?? path.len()
+        let component = path[at..end]
+        let result = try {
+            try { dir.open_dir_at_nofollow(component)? } catch {
+                std.os.Errno { code } if create && code == std.os.ENOENT => {
+                    let _created = try { dir.mkdir_at_bytes(std.bytes.of_str(component), 493)?; true }
+                        catch { std.os.Errno { code } if code == std.os.EEXIST => false, _ => ? }
+                    dir.open_dir_at_nofollow(component)?
+                },
+                _ => ?,
+            }
+        }
+        dir.close_quiet()
+        match move result { .Ok(next) => continue(next, end + 1), .Err(err) => fail err }
+    }
+}
+
+priv fn parent(fs: Disk, path: str) -> Parent needs { std.os.Libc } fails { ftp.Error, std.os.Errno } {
+    if path == "/" || ftp.store.resolve("/", path)? != path { fail .Malformed }
+    let split = path.rfind("/") ?? 0
+    let dir = directory(fs, if split == 0 { "/" } else { path[0..split].clone() })?
+    Parent { dir: move dir, leaf: path[split + 1..path.len()].clone() }
+}
+
+priv fn metadata(path: str, st: std.sys.Stat) -> ftp.store.Entry fails { ftp.Error } {
+    if st.kind != .File && st.kind != .Dir { fail .State }
+    ftp.store.Entry { path: path.clone(), directory: st.kind == .Dir, size: st.len, modified: st.modified }
+}
+
+priv fn read_file(fs: Disk, path: str, limit: u64) -> Vec<u8> needs { std.sys.Fs, std.os.Libc } fails { ftp.Error, std.sys.IoError, std.os.Errno } {
+    let p = parent(fs, path)?
+    defer p.close()
+    let fd = p.dir.open_at_bytes(std.bytes.of_str(p.leaf), std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.O_NONBLOCK | std.os.o_nofollow(), 0)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd)?
+    if stat.kind != .File { fail .State }
+    let cap = std.num.min(limit, fs.limit)
+    if stat.len > cap { fail .Limit }
+    let out = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Fs.read_some_max(fd, mut out, std.num.min(16384, cap - out.len() + 1))?
+        if out.len() > cap { fail .Limit }
+        if n == 0 { break }
+    }
+    out.into_vec()
+}
+
+pub fn Disk.stat(fs: Disk, user: User, path: str) -> ftp.store.Entry needs { std.os.Libc } fails { ftp.Error, std.os.Errno } {
+    let actual = scoped(user, path)?
+    if actual == "/" { return metadata(path, std.sys.stat_meta(fs.root.borrow().fstat()?))? }
+    let p = parent(fs, actual)?
+    defer p.close()
+    metadata(path, std.sys.stat_meta(p.dir.fstatat(p.leaf, std.os.AT_SYMLINK_NOFOLLOW)?))?
+}
+
+pub fn Disk.list(fs: Disk, user: User, path: str) -> Vec<ftp.store.Entry> needs { std.os.Libc } fails { ftp.Error, std.os.Errno } {
+    let dir = directory(fs, scoped(user, path)?)?
+    defer dir.close_quiet()
+    let out: Vec<ftp.store.Entry> = []
+    let cursor = std.os.DirCursor.new()
+    let scratch = std.bytes.Bytes.new()
+    let count: u64 = 0
+    let prefix = if path == "/" { "" } else { path.clone() }
+    loop {
+        let .Some(item) = cursor.next(dir, mut scratch, 16384)? else { break }
+        if count >= 1024 { fail .Limit }
+        count = count + 1
+        let name = try { scratch.to_str_range(item.name_off, item.name_off + item.name_len)? } catch { std.Malformed { .. } => fail .Malformed }
+        let child = ftp.store.resolve(path, name)?
+        if child != "${prefix}/${name}" { fail .Malformed }
+        let st = std.sys.stat_meta(dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)?)
+        if st.kind == .File || st.kind == .Dir { out.push(metadata(child, st)?) }
+    }
+    out
+}
+
+pub fn Disk.read(fs: Disk, user: User, path: str, limit: u64) -> Vec<u8> needs { std.sys.Fs, std.os.Libc } fails { ftp.Error, std.sys.IoError, std.os.Errno } { read_file(fs, scoped(user, path)?, limit)? }
+pub fn Disk.put(fs: Disk, user: User, path: str, data: [u8], append: bool, modified: std.time.Timestamp) needs { std.sys.Fs, std.os.Libc } fails { ftp.Error, std.sys.IoError, std.os.Errno } {
+    let actual = scoped(user, path)?
+    fs.gate.with_mutex { mut _guard => publish(fs, actual, data, append, modified)? }
+}
+
+pub fn Disk.mkdir(fs: Disk, user: User, path: str, modified: std.time.Timestamp) needs { std.os.Libc } fails { ftp.Error, std.os.Errno } {
+    let dir = directory(fs, scoped(user, path)?, true)?
+    dir.close_quiet()
+}
+
+pub fn Disk.remove(fs: Disk, user: User, path: str, directory: bool) needs { std.os.Libc } fails { ftp.Error, std.os.Errno } {
+    if path == "/" { fail .State }
+    let p = parent(fs, scoped(user, path)?)?
+    defer p.close()
+    let st = std.sys.stat_meta(p.dir.fstatat(p.leaf, std.os.AT_SYMLINK_NOFOLLOW)?)
+    if (st.kind == .Dir) != directory { fail .State }
+    p.dir.unlink_at(p.leaf, if directory { std.os.AT_REMOVEDIR } else { 0 })?
+}
+
+pub fn Disk.rename(fs: Disk, user: User, from: str, to: str) needs { std.os.Libc } fails { ftp.Error, std.os.Errno } {
+    if from == "/" || to == "/" { fail .State }
+    let old = parent(fs, scoped(user, from)?)?
+    defer old.close()
+    let new = parent(fs, scoped(user, to)?)?
+    defer new.close()
+    old.dir.rename_at_bytes(std.bytes.of_str(old.leaf), new.dir, std.bytes.of_str(new.leaf))?
+}
+
+pub layer DiskBackend(move state: std.sync.Shared<std.sync.Mutex<Disk>>): Backend needs { std.sys.Fs, std.os.Libc } {
+    defer release_disk(move state)
+    fn stat(user: User, path: str) -> ftp.store.Entry fails { ftp.Error, std.os.Errno } { state.with_mutex { mut disk => disk.stat(user, path)? } }
+    fn list(user: User, path: str) -> Vec<ftp.store.Entry> fails { ftp.Error, std.os.Errno } { state.with_mutex { mut disk => disk.list(user, path)? } }
+    fn read(user: User, path: str, limit: u64) -> Vec<u8> fails { ftp.Error, std.sys.IoError, std.os.Errno } { state.with_mutex { mut disk => disk.read(user, path, limit)? } }
+    fn put(user: User, path: str, data: [u8], append: bool, modified: std.time.Timestamp) fails { ftp.Error, std.sys.IoError, std.os.Errno } { state.with_mutex { mut disk => disk.put(user, path, data, append, modified)? } }
+    fn mkdir(user: User, path: str, modified: std.time.Timestamp) fails { ftp.Error, std.os.Errno } { state.with_mutex { mut disk => disk.mkdir(user, path, modified)? } }
+    fn remove(user: User, path: str, directory: bool) fails { ftp.Error, std.os.Errno } { state.with_mutex { mut disk => disk.remove(user, path, directory)? } }
+    fn rename(user: User, from: str, to: str) fails { ftp.Error, std.os.Errno } { state.with_mutex { mut disk => disk.rename(user, from, to)? } }
+}
+
+pub fn release_disk(move state: std.sync.Shared<std.sync.Mutex<Disk>>) needs { std.os.Libc } {
+    std.sync.Shared.release_with(move state) { move lock => std.sync.Mutex.into_inner(move lock).close() }
+}
+
+priv fn publish(fs: Disk, path: str, data: [u8], append: bool, modified: std.time.Timestamp)
+    needs { std.sys.Fs, std.os.Libc } fails { ftp.Error, std.sys.IoError, std.os.Errno } {
+    if data.len() > fs.limit { fail .Limit }
+    let p = parent(fs, path)?
+    defer p.close()
+    if append { append_file(fs, p, data)?; return }
+    let existing: Option<std.os.Fd> = try { .Some(p.dir.open_at_bytes(std.bytes.of_str(p.leaf), std.os.O_WRONLY | std.os.O_CLOEXEC | std.os.O_NONBLOCK | std.os.o_nofollow(), 0)?) }
+        catch { std.os.Errno { code } if code == std.os.ENOENT => .None, _ => ? }
+    let mode: Option<u32> = match move existing {
+        .Some(fd) => {
+            defer std.sys.Fs.close_quiet(move fd)
+            let st = std.sys.Fs.stat_fd(fd)?
+            if st.kind != .File { fail .State }
+            .Some((st.mode & 511).to_u32())
+        },
+        .None => .None,
+    }
+    let (pid, nonce) = std.sys.Fs.temp_seed(p.leaf)
+    let temporary = ".ftp-${pid}-${nonce}"
+    let fd = p.dir.open_at_bytes(std.bytes.of_str(temporary), std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC | std.os.o_nofollow(), 384)?
+    defer std.sys.Fs.close_quiet(move fd)
+    defer cleanup(p.dir, temporary)
+    std.sys.Fs.write_all(fd, data)?
+    if mode is .Some(bits) { std.sys.set_file_mode(fd, bits)? }
+    std.sys.Fs.set_times_fd(fd, .Omit, .At { value: modified })?
+    p.dir.rename_at_bytes(std.bytes.of_str(temporary), p.dir, std.bytes.of_str(p.leaf))?
+}
+
+priv fn append_file(fs: Disk, p: Parent, data: [u8])
+    needs { std.sys.Fs, std.os.Libc } fails { ftp.Error, std.sys.IoError, std.os.Errno } {
+    check_append_cancelled()?
+    let fd = p.dir.open_at_bytes(std.bytes.of_str(p.leaf), std.os.O_WRONLY | std.os.O_CREAT | std.os.O_APPEND | std.os.O_CLOEXEC | std.os.O_NONBLOCK | std.os.o_nofollow(), 384)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if std.sys.Fs.stat_fd(fd)?.kind != .File { fail .State }
+    // Lock only cooperating appenders for the size check. O_APPEND also preserves unlocked writers.
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+    let size = std.sys.Fs.stat_fd(fd)?.len
+    if size > fs.limit || data.len() > fs.limit - size { fail .Limit }
+    let at: u64 = 0
+    while at < data.len() {
+        check_append_cancelled()?
+        let end = std.num.min(at + 16384, data.len())
+        std.sys.Fs.write_all(fd, data[at..end])?
+        at = end
+    }
+    check_append_cancelled()?
+}
+
+priv fn check_append_cancelled() fails { std.sys.IoError } {
+    if std.tasks.scope_cancelled() { fail std.sys.io(.Other { code: std.os.EINTR }, "FTP append cancelled") }
+}
+
+priv fn cleanup(dir: std.os.DirFd, name: str) needs { std.os.Libc } { let _removed = try dir.unlink_at(name, 0) }

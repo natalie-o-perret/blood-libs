@@ -1,0 +1,373 @@
+namespace functionalish.vec;
+
+pub fn mapi<T, U>(xs: Vec<T>, f: (u64, T) -> U) -> Vec<U> {
+    let out: Vec<U> = []
+    for i in 0..xs.len() { out.push(f(i, xs[i])) }
+    out
+}
+
+pub fn collect<T, U>(xs: Vec<T>, f: T -> Vec<U>) -> Vec<U> {
+    let out: Vec<U> = []
+    for x in xs { for y in move f(x) { out.push(move y) } }
+    out
+}
+
+pub fn choose<T, U>(xs: Vec<T>, f: T -> Option<U>) -> Vec<U> {
+    let out: Vec<U> = []
+    for x in xs { if f(x) is .Some(y) { out.push(move y) } }
+    out
+}
+
+pub fn exclude<T: std.Clone>(xs: Vec<T>, keep: T -> bool) -> Vec<T> {
+    xs.filter { x => !keep(x) }
+}
+
+pub fn append<T: std.Clone>(xs: Vec<T>, ys: Vec<T>) -> Vec<T> {
+    let out = xs.clone()
+    Vec.append_cloned(mut out, ys)
+    out
+}
+
+pub fn concat<T: std.Clone>(xss: Vec<Vec<T>>) -> Vec<T> {
+    let out: Vec<T> = []
+    for xs in xss { for x in xs { out.push(x.clone()) } }
+    out
+}
+
+pub fn truncate<T: std.Clone>(xs: Vec<T>, n: u64) -> Vec<T> {
+    xs.slice(0, std.num.min(n, xs.len()))
+}
+
+pub fn skip<T: std.Clone>(xs: Vec<T>, n: u64) -> Vec<T> {
+    xs.slice(std.num.min(n, xs.len()), xs.len())
+}
+
+pub fn take_while<T: std.Clone>(xs: Vec<T>, keep: T -> bool) -> Vec<T> {
+    let n: u64 = 0
+    while n < xs.len() && keep(xs[n]) { n += 1 }
+    xs.slice(0, n)
+}
+
+pub fn skip_while<T: std.Clone>(xs: Vec<T>, keep: T -> bool) -> Vec<T> {
+    let n: u64 = 0
+    while n < xs.len() && keep(xs[n]) { n += 1 }
+    xs.slice(n, xs.len())
+}
+
+pub fn rev<T: std.Clone>(xs: Vec<T>) -> Vec<T> {
+    let out = xs.clone()
+    out.reverse()
+    out
+}
+
+pub fn sort_with<T: std.Clone>(xs: Vec<T>, cmp: (T, T) -> std.Ordering) -> Vec<T> {
+    let out = xs.clone()
+    out.sort_by(cmp)
+    out
+}
+
+pub fn sort_by<T: std.Clone, K: std.Ord>(xs: Vec<T>, key: T -> K) -> Vec<T> {
+    sort_with(xs) { a, b => key(a).cmp(key(b)) }
+}
+
+pub fn sort_by_descending<T: std.Clone, K: std.Ord>(xs: Vec<T>, key: T -> K) -> Vec<T> {
+    sort_with(xs) { a, b => key(b).cmp(key(a)) }
+}
+
+pub fn insert_at<T: std.Clone>(xs: Vec<T>, at: u64, move value: T) -> Vec<T> fails { std.NotFound } {
+    let out = xs.clone()
+    out.insert(at, move value)?
+    out
+}
+
+pub fn remove_at<T: std.Clone>(xs: Vec<T>, at: u64) -> Vec<T> fails { std.NotFound } {
+    let out = xs.clone()
+    let _ = out.remove(at)?
+    out
+}
+
+pub fn update_at<T: std.Clone>(xs: Vec<T>, at: u64, move value: T) -> Vec<T> fails { std.NotFound } {
+    let out = xs.clone()
+    out.set(at, move value)?
+    out
+}
+
+pub fn iteri<T>(xs: Vec<T>, f: (u64, T) -> ()) {
+    for i in 0..xs.len() { f(i, xs[i]) }
+}
+
+pub fn last<T: std.Clone>(xs: Vec<T>) -> Option<T> {
+    if xs.is_empty() { .None } else { xs.get_cloned(xs.len() - 1) }
+}
+
+pub fn count_by<T>(xs: Vec<T>, keep: T -> bool) -> u64 {
+    let n: u64 = 0
+    for x in xs { if keep(x) { n += 1 } }
+    n
+}
+
+pub fn find<T: std.Clone>(xs: Vec<T>, keep: T -> bool) -> Option<T> {
+    for x in xs { if keep(x) { return .Some(x.clone()) } }
+    .None
+}
+
+pub fn find_index_back<T>(xs: Vec<T>, keep: T -> bool) -> Option<u64> {
+    let i = xs.len()
+    while i > 0 { i -= 1; if keep(xs[i]) { return .Some(i) } }
+    .None
+}
+
+pub fn find_back<T: std.Clone>(xs: Vec<T>, keep: T -> bool) -> Option<T> {
+    match find_index_back(xs, keep) { .Some(i) => xs.get_cloned(i), .None => .None }
+}
+
+pub fn try_pick<T, U>(xs: Vec<T>, f: T -> Option<U>) -> Option<U> {
+    for x in xs { if f(x) is .Some(y) { return .Some(move y) } }
+    .None
+}
+
+pub fn reduce<T: std.Clone>(xs: Vec<T>, f: (T, T) -> T) -> Option<T> {
+    if xs.is_empty() { return .None }
+    let acc = xs[0].clone()
+    for i in 1..xs.len() { acc = f(acc, xs[i]) }
+    .Some(move acc)
+}
+
+pub fn reduce_back<T: std.Clone>(xs: Vec<T>, f: (T, T) -> T) -> Option<T> {
+    if xs.is_empty() { return .None }
+    let i = xs.len() - 1
+    let acc = xs[i].clone()
+    while i > 0 { i -= 1; acc = f(xs[i], acc) }
+    .Some(move acc)
+}
+
+pub fn exactly_one<T: std.Clone>(xs: Vec<T>) -> Option<T> {
+    if xs.len() == 1 { xs.get_cloned(0) } else { .None }
+}
+
+pub fn fold_back<T, S>(xs: Vec<T>, move initial: S, f: (T, S) -> S) -> S {
+    let acc = move initial
+    let i = xs.len()
+    while i > 0 { i -= 1; acc = f(xs[i], acc) }
+    acc
+}
+
+pub fn scan<T, S: std.Clone>(xs: Vec<T>, move initial: S, f: (S, T) -> S) -> Vec<S> {
+    let acc = move initial
+    let out: Vec<S> = [acc.clone()]
+    for x in xs { acc = f(acc, x); out.push(acc.clone()) }
+    out
+}
+
+pub fn scan_back<T, S: std.Clone>(xs: Vec<T>, move initial: S, f: (T, S) -> S) -> Vec<S> {
+    let acc = move initial
+    let out: Vec<S> = [acc.clone()]
+    let i = xs.len()
+    while i > 0 { i -= 1; acc = f(xs[i], acc); out.push(acc.clone()) }
+    out.reverse()
+    out
+}
+
+pub fn map_fold<T, S, U>(xs: Vec<T>, move initial: S, f: (S, T) -> (U, S)) -> (Vec<U>, S) {
+    let acc = move initial
+    let out: Vec<U> = []
+    for x in xs { let (y, next) = f(acc, x); out.push(move y); acc = move next }
+    (move out, move acc)
+}
+
+pub fn group_by<T: std.Clone, K: std.Eq + std.Hash>(xs: Vec<T>, key: T -> K) -> Map<K, Vec<T>> {
+    let out: Map<K, Vec<T>> = Map.new()
+    for x in xs {
+        let k = key(x)
+        let group = out.remove(k).unwrap_or([])
+        group.push(x.clone())
+        out.insert(move k, move group)
+    }
+    out
+}
+
+pub fn count_by_key<T, K: std.Eq + std.Hash>(xs: Vec<T>, key: T -> K) -> Map<K, u64> {
+    let out: Map<K, u64> = Map.new()
+    for x in xs { let k = key(x); let n = out.lookup(k).unwrap_or(0); out.insert(move k, n + 1) }
+    out
+}
+
+pub fn distinct_by<T: std.Clone, K: std.Eq + std.Hash>(xs: Vec<T>, key: |T| -> K from { key }) -> Vec<T> {
+    let seen: std.Set<K> = std.Set.new()
+    let out: Vec<T> = []
+    for x in xs { if seen.insert(key(x)) { out.push(x.clone()) } }
+    out
+}
+
+pub fn distinct<T: std.Clone + std.Eq + std.Hash>(xs: Vec<T>) -> Vec<T> {
+    let seen: std.Set<T> = std.Set.new()
+    let out: Vec<T> = []
+    for x in xs { if seen.insert(x.clone()) { out.push(x.clone()) } }
+    out
+}
+
+pub fn except<T: std.Clone + std.Eq + std.Hash>(xs: Vec<T>, exclusion: Vec<T>) -> Vec<T> {
+    let seen: std.Set<T> = std.Set.new()
+    for x in exclusion { let _ = seen.insert(x.clone()) }
+    xs.filter { x => !seen.contains(x) }
+}
+
+pub fn zip_with<T, U, R>(xs: Vec<T>, ys: Vec<U>, f: (T, U) -> R) -> Vec<R> {
+    let out: Vec<R> = []
+    for i in 0..std.num.min(xs.len(), ys.len()) { out.push(f(xs[i], ys[i])) }
+    out
+}
+
+pub fn zip_with3<T, U, V, R>(xs: Vec<T>, ys: Vec<U>, zs: Vec<V>, f: (T, U, V) -> R) -> Vec<R> {
+    let out: Vec<R> = []
+    for i in 0..std.num.min(xs.len(), std.num.min(ys.len(), zs.len())) { out.push(f(xs[i], ys[i], zs[i])) }
+    out
+}
+
+pub fn zip<T: std.Clone, U: std.Clone>(xs: Vec<T>, ys: Vec<U>) -> Vec<(T, U)> {
+    let out: Vec<(T, U)> = []
+    for i in 0..std.num.min(xs.len(), ys.len()) { out.push((xs[i].clone(), ys[i].clone())) }
+    out
+}
+
+pub fn zip3<T: std.Clone, U: std.Clone, V: std.Clone>(xs: Vec<T>, ys: Vec<U>, zs: Vec<V>) -> Vec<(T, U, V)> {
+    let out: Vec<(T, U, V)> = []
+    for i in 0..std.num.min(xs.len(), std.num.min(ys.len(), zs.len())) {
+        out.push((xs[i].clone(), ys[i].clone(), zs[i].clone()))
+    }
+    out
+}
+
+pub fn partition<T: std.Clone>(xs: Vec<T>, keep: T -> bool) -> (Vec<T>, Vec<T>) {
+    let yes: Vec<T> = []
+    let no: Vec<T> = []
+    for x in xs { if keep(x) { yes.push(x.clone()) } else { no.push(x.clone()) } }
+    (move yes, move no)
+}
+
+pub fn indexed<T: std.Clone>(xs: Vec<T>) -> Vec<(u64, T)> {
+    let out: Vec<(u64, T)> = []
+    for i in 0..xs.len() { out.push((i, xs[i].clone())) }
+    out
+}
+pub fn pairwise<T: std.Clone>(xs: Vec<T>) -> Vec<(T, T)> {
+    let out: Vec<(T, T)> = []
+    if xs.len() > 1 { for i in 1..xs.len() { out.push((xs[i - 1].clone(), xs[i].clone())) } }
+    out
+}
+pub fn windowed<T: std.Clone>(xs: Vec<T>, size: u64) -> Vec<Vec<T>> {
+    let out: Vec<Vec<T>> = []
+    if size > 0 && size <= xs.len() {
+        for i in 0..(xs.len() - size + 1) { out.push(xs.slice(i, i + size)) }
+    }
+    out
+}
+pub fn chunk_by_size<T: std.Clone>(xs: Vec<T>, size: u64) -> Vec<Vec<T>> {
+    let out: Vec<Vec<T>> = []
+    if size == 0 { return out }
+    let i: u64 = 0
+    while i < xs.len() {
+        let end = i + std.num.min(size, xs.len() - i)
+        out.push(xs.slice(i, end))
+        i = end
+    }
+    out
+}
+pub fn split_into<T: std.Clone>(xs: Vec<T>, count: u64) -> Vec<Vec<T>> {
+    let out: Vec<Vec<T>> = []
+    if count == 0 || xs.is_empty() { return out }
+    let base = xs.len() / count
+    let extra = xs.len() % count
+    let at: u64 = 0
+    for i in 0..std.num.min(count, xs.len()) {
+        let n = base + if i < extra { 1u64 } else { 0u64 }
+        out.push(xs.slice(at, at + n))
+        at += n
+    }
+    out
+}
+pub fn unzip<T: std.Clone, U: std.Clone>(xs: Vec<(T, U)>) -> (Vec<T>, Vec<U>) {
+    (functionalish.kv.keys(xs), functionalish.kv.values(xs))
+}
+pub fn all_pairs<T: std.Clone, U: std.Clone>(xs: Vec<T>, ys: Vec<U>) -> Vec<(T, U)> {
+    let out: Vec<(T, U)> = []
+    for x in xs { for y in ys { out.push((x.clone(), y.clone())) } }
+    out
+}
+/// Matches the Go source: an unmatched final left item is included.
+pub fn interleave<T: std.Clone>(xs: Vec<T>, ys: Vec<T>) -> Vec<T> {
+    let out: Vec<T> = []
+    for i in 0..xs.len() {
+        out.push(xs[i].clone())
+        if i >= ys.len() { break }
+        out.push(ys[i].clone())
+    }
+    out
+}
+pub fn intersperse<T: std.Clone>(xs: Vec<T>, separator: T) -> Vec<T> {
+    let out: Vec<T> = []
+    for i in 0..xs.len() {
+        if i > 0 { out.push(separator.clone()) }
+        out.push(xs[i].clone())
+    }
+    out
+}
+pub fn step_by<T: std.Clone>(xs: Vec<T>, step: u64) -> Vec<T> requires step > 0 {
+    let out: Vec<T> = []
+    let i: u64 = 0
+    while i < xs.len() {
+        out.push(xs[i].clone())
+        if step >= xs.len() - i { break }
+        i += step
+    }
+    out
+}
+pub fn compare_with<T>(xs: Vec<T>, ys: Vec<T>, cmp: (T, T) -> std.Ordering) -> std.Ordering {
+    for i in 0..std.num.min(xs.len(), ys.len()) {
+        let order = cmp(xs[i], ys[i])
+        if order != .Equal { return order }
+    }
+    xs.len().cmp(ys.len())
+}
+pub fn transpose<T: std.Clone>(rows: Vec<Vec<T>>) -> Vec<Vec<T>> {
+    let width: u64 = 0
+    for row in rows { width = std.num.max(width, row.len()) }
+    let out: Vec<Vec<T>> = []
+    for col in 0..width {
+        let values: Vec<T> = []
+        for i in 0..rows.len() { if col < rows[i].len() { values.push(rows[i][col].clone()) } }
+        out.push(move values)
+    }
+    out
+}
+/// Destination indices must form a permutation, otherwise NotFound is raised.
+pub fn permute<T: std.Clone>(xs: Vec<T>, destination: u64 -> u64) -> Vec<T> fails { std.NotFound } {
+    let out = xs.clone()
+    let seen: std.Set<u64> = std.Set.new()
+    for i in 0..xs.len() {
+        let at = destination(i)
+        if at >= xs.len() || !seen.insert(at) { fail std.NotFound {} }
+        out.set(at, xs[i].clone())?
+    }
+    out
+}
+pub fn min_by<T: std.Clone, K: std.Ord>(xs: Vec<T>, key: T -> K) -> Option<T> {
+    if xs.is_empty() { return .None }
+    let at: u64 = 0
+    let best = key(xs[0])
+    for i in 1..xs.len() {
+        let k = key(xs[i])
+        if k < best { best = move k; at = i }
+    }
+    .Some(xs[at].clone())
+}
+pub fn max_by<T: std.Clone, K: std.Ord>(xs: Vec<T>, key: T -> K) -> Option<T> {
+    if xs.is_empty() { return .None }
+    let at: u64 = 0
+    let best = key(xs[0])
+    for i in 1..xs.len() {
+        let k = key(xs[i])
+        if k > best { best = move k; at = i }
+    }
+    .Some(xs[at].clone())
+}

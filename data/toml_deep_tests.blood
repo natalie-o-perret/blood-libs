@@ -1,0 +1,25 @@
+namespace data.toml
+
+test "TOML 128-level fallback agrees with native parsing on supported syntax" {
+    for source in ["", "# comment\r\nx = 1\r\n", "x = [true, # comment\n 'hello', 1_000, +2.5e+4,]\n", "x = 0x7fff_ffff_ffff_ffff", "x = \"\\u00e9\\U0001F600\"", "'a.b'.c = { x = 'y' }\n[a]\nx = false", "[a.b]\nx = 1\n[a]\ny = 2", "a.b=1\n[a.c]\nx=2", "x={a.b.c=1,z=0,a.d=2,a.b.e=3}", "x=[{a.b=1},{a.b=2}]", "x={ ''.\"\\u00e9\"='ok', ''.z=2 }", "a = -9223372036854775808\nb=0o755\nc=0b1010\nd=-0.0"] {
+        assert decode_deep(source, .V1_0)? == decode(source)?
+    }
+    for source in ["x=\"\\e\"", "x=\"\\xE9\"", "x={a=1,}", "x={\na=1\n}", "x={a=1, # comment\nb=2,}"] { assert decode_deep(source, .V1_1)? == decode_version(source, .V1_1)? }
+    for source in ["a=1\na=2", "a={b=1}\na.c=2", "[a]\n[a]", "a.b=1\n[a]", "x=01", "x=1__2", "x={a=1,}", "x=[1 2]", "x=\"\\/\"", "x=\"\\ud800\"", "x='a\nb'", "x=1 y=2", "a=1\ra=2", "[a]\na=1\n[a.a]", "x={a.b=1,a.b=2}", "x={a.b=1,'a'.\"b\"=2}", "x={a=1,a.b=2}", "x={a.b=1,a=2}", "x={a={},a.b=2}", "x={a.b={},a.b.c=2}", "x={a.b=1,a={c=2}}", "x={a.b=1,a.b.c=2}", "x={a..b=1}", "x={.a=1}", "x={a.=1}", "x={a.\nb=1}", "x={a.b 1}", "x={a.b=1 c=2}"] { assert (try decode_deep(source, .V1_0)).is_err() }
+}
+
+test "TOML deep dotted paths and inline tables retain the 128-container limit" {
+    let segments: Vec<str> = []
+    for _ in 0..127 { segments.push("a") }
+    let path = std.text.join(segments, ".")
+    let source = "x={${path}=1}"
+    let value = decode(source)?
+    assert decode(encode(value)?)? == value
+    assert data.toml_highlight.render(source, false)? == source
+    assert (try decode("x={${path}=[]}")).err() == .Some(data.codec.Error.TooDeep)
+    assert (try decode("x={a.${path}=1}")).err() == .Some(data.codec.Error.TooDeep)
+    let header = "[${path}]\nx=1"
+    let _ = decode(header)?
+    assert (try decode("[a.${path}]")).err() == .Some(data.codec.Error.TooDeep)
+    assert (try decode("${source}\nx.a={}")).is_err()
+}

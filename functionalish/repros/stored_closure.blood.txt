@@ -1,0 +1,5 @@
+namespace repro;
+
+fn add(offset: i64) -> (i64 -> i64) {
+    { (n: i64) -> i64 => n + offset }
+}

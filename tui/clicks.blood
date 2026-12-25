@@ -1,0 +1,30 @@
+namespace tui.clicks;
+
+@derive(Copy, Eq, std.Show)
+pub enum State { Empty, Previous { event: tui.mouse.Event, at: u64 } }
+@derive(Copy, Eq, std.Show)
+pub enum Click { NoClick, Single, Double }
+@derive(Copy, Eq, std.Show)
+pub struct Result { pub state: State, pub click: Click }
+
+pub fn empty() -> State { .Empty }
+
+pub fn update(state: State, event: tui.mouse.Event, now: u64, interval: u64) -> Result {
+    if event.action == .Press {
+        if event.button is .Primary | .Middle | .Secondary {
+            if state is .Previous { event: last, at } {
+                if interval > 0 && last == event && now >= at && now - at <= interval {
+                    return Result { state: .Empty, click: .Double }
+                }
+            }
+            return Result { state: .Previous { event, at: now }, click: .Single }
+        }
+        return Result { state: .Empty, click: .NoClick }
+    }
+    if state is .Previous { event: last, at: _ } {
+        if last.x == event.x && last.y == event.y && (last.button == event.button || event.button == .NoButton) {
+            return Result { state, click: .NoClick }
+        }
+    }
+    Result { state: .Empty, click: .NoClick }
+}

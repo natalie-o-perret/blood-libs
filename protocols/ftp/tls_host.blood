@@ -1,0 +1,61 @@
+namespace ftp.server
+
+/// Shares the listener identity, never an established session's traffic keys.
+pub shareable service Tls {
+    fn handshake(move fd: std.os.Fd, seed: [u8; 32]) -> tls.io.Handshake fails { ftp.Error }
+}
+
+pub layer NoTls: Tls needs { std.sys.Net } {
+    fn handshake(move fd: std.os.Fd, seed: [u8; 32]) -> tls.io.Handshake fails { ftp.Error } { std.sys.Net.close_quiet(move fd); fail .State }
+}
+
+priv layer SharedTls(move state: std.sync.Shared<std.sync.Mutex<Config>>): Tls needs { std.sys.Net } {
+    defer release_config(move state)
+    fn handshake(move fd: std.os.Fd, seed: [u8; 32]) -> tls.io.Handshake fails { ftp.Error } {
+        let out: Option<tls.io.Handshake> = state.with_mutex { mut config =>
+            if config.tls_server is .Some(server) { .Some(tls.io.Handshake.server_manual(server, move fd, seed)) }
+            else { std.sys.Net.close_quiet(move fd); .None }
+        }
+        match move out { .Some(hs) => hs, .None => fail .State }
+    }
+}
+
+pub fn release_config(move state: std.sync.Shared<std.sync.Mutex<Config>>) {
+    std.sync.Shared.release_with(move state) { move lock => std.sync.Mutex.into_inner(move lock).close() }
+}
+
+priv fn settings(config: Config) -> Config {
+    Config {
+        banner: config.banner.clone(), accounts: config.accounts.clone(), anonymous: config.anonymous,
+        allow_cleartext_password: config.allow_cleartext_password, timeout_ms: config.timeout_ms,
+        max_transfer: config.max_transfer, implicit_tls: config.implicit_tls,
+        tls_enabled: config.tls_server.is_some(), welcome_message: config.welcome_message.clone(),
+        passive_port_start: config.passive_port_start, passive_port_end: config.passive_port_end,
+    }
+}
+
+priv fn upgrade(mut stream: ftp.io.Stream, config: Config)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Tls } fails { ftp.Error, tls.Error, std.os.Errno } {
+    if config.tls_server is .Some(server) { stream.upgrade_server(server, config.timeout_ms)? }
+    else if config.tls_enabled { stream.upgrade_shared(config.timeout_ms)? }
+    else { fail .State }
+}
+
+namespace ftp.io
+
+pub fn Stream.upgrade_shared(mut stream: Stream, timeout_ms: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, ftp.server.Tls } fails { ftp.Error, tls.Error, std.os.Errno } {
+    let until = deadline(timeout_ms)?
+    let seed = random_seed()?
+    let inner = move stream.channel
+    match move inner {
+        .Plain(fd) => {
+            let result = try ftp.server.Tls.handshake(move fd, seed)
+            let hs = match move result { .Ok(hs) => hs, .Err(err) => { stream.channel = .Closed; fail err } }
+            let opened = try drive(move hs, until)
+            match move opened { .Ok(s) => stream.channel = .Secure(move s), .Err(err) => { stream.channel = .Closed; fail err } }
+        },
+        .Secure(s) => { stream.channel = .Secure(move s); fail .State },
+        .Closed => { stream.channel = .Closed; fail .Closed },
+    }
+}

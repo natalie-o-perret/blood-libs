@@ -1,0 +1,63 @@
+namespace tui.editor;
+
+@derive(Eq, std.Show)
+pub struct State { pub text: str = "", pub cursor: u64 = 0 }
+@derive(Eq, std.Show)
+pub struct View { pub text: str, pub cursor: u64 }
+
+pub fn empty() -> State { State {} }
+
+/// Cursor positions and the insertion limit count Unicode scalars, not grapheme clusters.
+pub fn update(state: State, key: tui.keys.Key) -> State {
+    let count = std.text.char_count(state.text)
+    let cursor = std.num.min(state.cursor, count)
+    let at = tui.text.offset(state.text, cursor)
+    match key {
+        .Text { text } => {
+            let insert = ""
+            let added = 0u64
+            let left = if count < 4096 { 4096 - count } else { 0 }
+            let pos = 0u64
+            while pos < text.len() && added < left {
+                let d = std.text.decode_char(text, pos)
+                if d.c >= 32 && (d.c < 127 || d.c > 159) {
+                    insert.push(text[pos..pos + d.len])
+                    added += 1
+                }
+                pos += d.len
+            }
+            State { text: "${state.text[0..at]}$insert${state.text[at..state.text.len()]}", cursor: cursor + added }
+        },
+        .Left => State { text: state.text.clone(), cursor: if cursor > 0 { cursor - 1 } else { 0 } },
+        .Right => State { text: state.text.clone(), cursor: if cursor < count { cursor + 1 } else { count } },
+        .Home => State { text: state.text.clone(), cursor: 0 },
+        .End => State { text: state.text.clone(), cursor: count },
+        .Backspace if cursor > 0 => {
+            let before = tui.text.offset(state.text, cursor - 1)
+            State { text: "${state.text[0..before]}${state.text[at..state.text.len()]}", cursor: cursor - 1 }
+        },
+        .Delete => {
+            let after = if at < state.text.len() { at + std.text.decode_char(state.text, at).len } else { at }
+            State { text: "${state.text[0..at]}${state.text[after..state.text.len()]}", cursor }
+        },
+        _ => State { text: state.text.clone(), cursor },
+    }
+}
+
+pub fn view(state: State, width: u64) -> View {
+    let cells = tui.text.cells(state.text)
+    let cursor = std.num.min(state.cursor, cells.len())
+    let start = if width > 0 && cursor >= width { cursor - width + 1 } else { 0 }
+    let end = start + std.num.min(width, cells.len() - start)
+    let text = ""
+    for i in start..end { text.push(cells[i]) }
+    View { text, cursor: if width == 0 { 0 } else { cursor - start } }
+}
+
+pub fn click(state: State, width: u64, column: u64) -> State {
+    let count = std.text.char_count(state.text)
+    let current = std.num.min(state.cursor, count)
+    let start = current - view(state, width).cursor
+    let col = std.num.min(column, if width > 0 { width - 1 } else { 0 })
+    State { text: state.text.clone(), cursor: start + std.num.min(col, count - start) }
+}

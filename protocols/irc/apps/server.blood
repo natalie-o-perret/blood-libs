@@ -1,0 +1,231 @@
+namespace irc.apps.server
+
+priv linear struct Peer {
+    id: u64, connection: irc.transport.Connection, session: irc.server.State,
+    owner: irc.sessions.Owner = .Transient, accepted: u64, active: u64,
+    ping: bool = false, closing: bool = false, real_name: str = "Name", close_reason: str = "Disconnected",
+    abort: bool = false,
+}
+
+priv struct Router {
+    local: irc.sessions.State = irc.sessions.State {}, network: irc.network.State = irc.network.State {},
+    full: bool, close: Set<u64> = Set.new<u64>(),
+}
+
+priv linear struct Listener { fd: std.os.Fd, secure: bool }
+priv fn close_listener(move listener: Listener) needs { std.sys.Net } {
+    let Listener { fd, .. } = move listener
+    let _ = irc.transport.close_fd(move fd)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let ok: Option<()> = try run(false)
+        if ok.is_some() { 0 } else { std.sys.Stdio.eprintln("IRC server stopped. Check arguments, credentials and listener availability."); 1 }
+    }
+}
+
+priv fn close_peer(move peer: Peer) needs { std.sys.Net } {
+    let Peer { connection, .. } = move peer
+    let _ = irc.transport.close(move connection)
+}
+
+pub fn run(full: bool) needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random }
+    fails { irc.Error, std.sys.IoError, std.os.Errno } {
+    let args = std.os.args()
+    let configured = args.len() == 2 && (args[0] == "--config" || args[0] == "-config")
+    let config = if configured {
+        let .Some(value) = irc.settings.load(args[1])?.server else { fail irc.Error.InvalidConfig }
+        value.clone()
+    } else {
+        if args.len() != 1 { fail irc.Error.InvalidConfig }
+        irc.settings.Server { listen: "127.0.0.1:${irc.config.port(args[0])?}", max_clients: if full { 1024 } else { 12 } }
+    }
+    let full_mode = full || configured
+    let auth = if config.password.is_empty() { irc.config.from_env()? }
+        else { if !irc.config.valid_token(config.password) { fail irc.Error.InvalidConfig }; irc.config.Credentials.Shared(config.password.clone()) }
+    let identities = Vec.new_linear<tls.TlsServer>()
+    defer { Vec.drain_with(move identities) { move identity => identity.close() } }
+    if !config.tls_listen.is_empty() { identities.push_linear(irc.transport.server_config(config.tls_cert_file, config.tls_key_file)?) }
+    let archives = Vec.new_linear<irc.history.Database>()
+    defer { Vec.drain_with(move archives) { move archive => { let _ = archive.close() } } }
+    let history = irc.history.Store { limit: config.history_limit }
+    if !config.history_file.is_empty() {
+        let archive = irc.history.Database.open(config.history_file, config.history_limit)?
+        history = archive.data.clone()
+        archives.push_linear(move archive)
+    }
+    let listeners = Vec.new_linear<Listener>()
+    defer { Vec.drain_with(move listeners) { move listener => close_listener(move listener) } }
+    if !config.listen.is_empty() { listeners.push_linear(Listener { fd: irc.transport.listen(config.listen)?, secure: false }) }
+    if !config.tls_listen.is_empty() { listeners.push_linear(Listener { fd: irc.transport.listen(config.tls_listen)?, secure: true }) }
+    for listener in listeners { std.sys.Stdio.write_out(std.bytes.of_str("${if listener.secure { "TLSLISTEN" } else { "LISTEN" }} ${std.sys.Net.local_port(listener.fd)?}\n"))? }
+    let peers = Vec.new_linear<Peer>()
+    defer { Vec.drain_with(move peers) { move peer => close_peer(move peer) } }
+    let time = irc.history.server_time(std.sys.Clock.wall())
+    let instance = std.enc.hex_str(std.sys.Random.bytes(16)?)
+    let router = Router { full: full_mode, network: irc.network.State { server: config.name.clone(), max_users: config.max_clients,
+        network_name: config.network.clone(), motd: config.motd.clone(), time: time.clone(), started: time.clone(), instance, history: move history } }
+    let next_id: u64 = 0
+    // shortcut: polling targets local development, use std.sys.Poll before Internet-facing scale.
+    while true {
+        for listener in listeners {
+        let accepted: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(listener.fd)?) }
+            catch { std.sys.IoError { kind: .WouldBlock, .. } => .None, _ => ? }
+        if move accepted is .Some(fd) {
+            if peers.len() >= config.max_clients { let _ = irc.transport.close_fd(move fd) }
+            else {
+                let supported = irc.network.capabilities()
+                if !config.caps.is_empty() {
+                    let keys = supported.keys_view().to_vec()
+                    for name in keys { if !config.caps.contains(name) { let _ = supported.remove(name) } }
+                }
+                let session = irc.server.State { server: config.name.clone(), full_commands: full_mode, advertised: if full_mode { supported } else { Map.new<str, str>() } }
+                let connection = if listener.secure { irc.transport.open_server(move fd, identities[0])? } else { irc.transport.open(move fd)? }
+                let now = std.sys.Clock.now()
+                peers.push_linear(Peer { id: next_id, connection: move connection, session: move session, accepted: now, active: now })
+                if next_id == 18446744073709551615 { fail irc.Error.SessionLimit }
+                next_id = next_id + 1
+            }
+        }
+        }
+        router.network.time = irc.history.server_time(std.sys.Clock.wall())
+        let deliveries: Vec<irc.room.Delivery> = []
+        for peer in mut peers {
+            let received: Option<Vec<irc.room.Delivery>> = try tick(mut peer, mut router, auth, config)
+            if received is .Some(items) { for item in items { deliveries.push(item.clone()) } }
+            else { peer.closing = true; peer.abort = true }
+        }
+        for archive in mut archives {
+            let snapshot = irc.network.snapshot(router.network)
+            if archive.data != snapshot { archive.save(snapshot)? }
+        }
+        for item in deliveries {
+            for peer in mut peers {
+                if peer.id == item.id && !peer.closing {
+                    let queued: Option<()> = try peer.connection.queue(item.line)
+                    if queued.is_none() { peer.closing = true; peer.abort = true }
+                }
+            }
+        }
+        for peer in mut peers { if router.close.contains(peer.id) { peer.closing = true } }
+        let index = peers.len()
+        while index > 0 {
+            index = index - 1
+            if peers[index].closing && (peers[index].abort || peers[index].connection.drained()) {
+                let id = peers[index].id
+                let removed = if full_mode {
+                    let result = irc.network.remove(router.network, id, peers[index].close_reason)?
+                    router.network = result.state.clone()
+                    result.deliveries.clone()
+                } else {
+                    let result = irc.sessions.detach(router.local, id)?
+                    router.local = result.state.clone()
+                    result.deliveries.clone()
+                }
+                let _ = router.close.remove(id)
+                let peer = try { peers.swap_remove(index)? } catch { std.NotFound { .. } => fail irc.Error.UnknownMember }
+                close_peer(move peer)
+                for item in removed {
+                    for other in mut peers {
+                        if other.id == item.id {
+                            let queued: Option<()> = try other.connection.queue(item.line)
+                            if queued.is_none() { other.closing = true; other.abort = true }
+                        }
+                    }
+                }
+            }
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 5000000 })
+    }
+}
+
+priv fn tick(mut peer: Peer, mut router: Router, auth: irc.config.Credentials, config: irc.settings.Server) -> Vec<irc.room.Delivery>
+    needs { std.sys.Net, std.sys.Clock } fails { irc.Error, std.sys.IoError } {
+    let now = std.sys.Clock.now()
+    if peer.closing { peer.connection.flush()?; return [] }
+    if peer.session.phase != .Ready && now - peer.accepted >= 10000000000 || now - peer.active >= config.ping_interval_ns + config.ping_timeout_ns { peer.closing = true; return [] }
+    if peer.session.phase == .Ready && !peer.ping && now - peer.active >= config.ping_interval_ns { peer.connection.queue("PING keepalive")?; peer.ping = true }
+    peer.connection.flush()?
+    let received = peer.connection.receive()?
+    if received.eof { peer.closing = true; return [] }
+    let deliveries: Vec<irc.room.Delivery> = []
+    for raw in received.lines {
+        peer.active = now
+        peer.ping = false
+        let before = peer.session.phase
+        let incoming = irc.read(raw)?
+        peer.session.secure = peer.connection.secure()
+        if incoming.command == "USER" && incoming.params.len() == 4 && before != .Ready { peer.real_name = incoming.param(3) }
+        if incoming.command == "QUIT" && router.full { peer.close_reason = if incoming.params.is_empty() { "Client quit" } else { incoming.param(0) } }
+        let result = irc.server.receive(peer.session, raw)?
+        if result.auth is .Verify(password) {
+            let owner = irc.config.verify(auth, password)
+            if owner is .Some(value) { peer.owner = value.clone() }
+            result = irc.server.authorise(result.state, owner.is_some())?
+        }
+        if result.state.phase == .Ready && before != .Ready {
+            let attachment: Option<(str, Vec<str>)> = try {
+                if router.full {
+                    router.network = irc.network.add(router.network, peer.id, result.state.nick, result.state.user, peer.real_name)?
+                    (result.state.nick.clone(), [])
+                } else {
+                    let attached = irc.sessions.attach(router.local, peer.id, peer.owner, result.state.nick)?
+                    router.local = attached.state.clone()
+                    (attached.nick.clone(), attached.replay.clone())
+                }
+            }
+            if attachment is .Some(attached) {
+                result.state.nick = attached.0.clone()
+                if router.full {
+                    let account = if !result.state.account.is_empty() { result.state.account.clone() } else { match peer.owner { .Account(name) => name.clone(), .Transient => "" } }
+                    router.network = irc.network.configure(router.network, peer.id, result.state.capabilities, account)?
+                    if router.network.users.lookup(peer.id) is .Some(stored) { let person = stored.clone(); person.secure = peer.connection.secure(); router.network.users.insert(peer.id, move person) }
+                    let welcomed = irc.network.welcome(router.network, peer.id)?
+                    router.network = welcomed.state.clone()
+                    result.send.clear()
+                    for item in welcomed.deliveries { if item.id == peer.id { result.send.push(item.line.clone()) } else { deliveries.push(item.clone()) } }
+                } else { result.send = [irc.server.reply(result.state, "001", ["Welcome to the session"])?, irc.server.reply(result.state, "376", ["End of /MOTD command"])?] }
+                for line in attached.1 { result.send.push(line.clone()) }
+            } else {
+                result.state.phase = .Closed
+                result.send = ["ERROR :Access denied"]
+            }
+        }
+        peer.session = result.state.clone()
+        if router.full && peer.session.phase == .Ready && router.network.users.contains(peer.id) {
+            let account = if !peer.session.account.is_empty() { peer.session.account.clone() } else { match peer.owner { .Account(name) => name.clone(), .Transient => "" } }
+            router.network = irc.network.configure(router.network, peer.id, peer.session.capabilities, account)?
+            if router.network.users.lookup(peer.id) is .Some(stored) { let person = stored.clone(); person.secure = peer.connection.secure(); router.network.users.insert(peer.id, move person) }
+        }
+        for line in result.send {
+            let msg = irc.read(line)?
+            if peer.session.capabilities.contains("server-time") && !msg.tags.contains("time") { msg.tags.insert("time", router.network.time.clone()) }
+            peer.connection.queue(irc.format(msg))?
+        }
+        for line in result.forward {
+            let msg = irc.read(line)?
+            if router.full {
+                let routed = irc.network.receive(router.network, peer.id, line)?
+                if routed.oper.is_some() { routed = irc.network.authorise_oper(routed.state, peer.id, false)? }
+                router.network = routed.state.clone()
+                for closed in routed.close { let _ = router.close.insert(closed) }
+                if router.network.users.lookup(peer.id) is .Some(stored) { peer.session.nick = stored.nick.clone() }
+                for item in routed.deliveries { deliveries.push(item.clone()) }
+            } else {
+            let routed = if msg.command == "LOGOUT" && msg.params.is_empty() {
+                peer.session.phase = .Closed
+                irc.sessions.logout(router.local, peer.id)?
+            } else { irc.sessions.receive(router.local, peer.id, line)? }
+            router.local = routed.state.clone()
+            if router.local.connections.lookup(peer.id) is .Some(member) {
+                if router.local.room.members.lookup(member) is .Some(stored) { peer.session.nick = stored.nick.clone() }
+            }
+            for item in routed.deliveries { deliveries.push(item.clone()) }
+            }
+        }
+        if peer.session.phase == .Closed { peer.connection.flush()?; peer.closing = true; break }
+    }
+    peer.connection.flush()?
+    deliveries
+}

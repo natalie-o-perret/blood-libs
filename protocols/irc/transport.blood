@@ -1,0 +1,247 @@
+namespace irc.transport
+
+pub struct Decoder { pending: Vec<u8> = [] }
+
+/// A split UTF-8 code point is retained as bytes until the complete line arrives.
+pub fn Decoder.feed(mut decoder: Decoder, bytes: [u8]) -> Vec<str> fails { irc.Error } {
+    let lines: Vec<str> = []
+    for byte in bytes {
+        decoder.pending.push(byte)
+        if decoder.pending.len() > 4608 { fail irc.Error.LineTooLong }
+        if byte == 10 {
+            let raw = try { std.text.from_utf8(decoder.pending)? } catch { std.Malformed { .. } => fail irc.Error.InvalidLine }
+            let _ = irc.read(raw)?
+            let end = if raw.ends_with("\r\n") { raw.len() - 2 } else { raw.len() - 1 }
+            lines.push(raw[0..end].clone())
+            decoder.pending.clear()
+        }
+    }
+    lines
+}
+
+priv enum Socket { Plain(std.os.Fd), Handshake(tls.io.Handshake), Secure(tls.io.Stream), Closed }
+
+pub linear struct Connection {
+    priv socket: Socket, decoder: Decoder = Decoder {},
+    tx: std.bytes.Bytes = std.bytes.Bytes.new(), offset: u64 = 0, write_started: u64 = 0,
+}
+pub struct Received { lines: Vec<str> = [], eof: bool = false }
+
+pub fn open(move fd: std.os.Fd) -> Connection needs { std.sys.Net } fails { std.sys.IoError } {
+    errdefer { let _ = try std.sys.Net.close(move fd) }
+    std.sys.Net.set_nonblocking(fd, true)?
+    Connection { socket: .Plain(move fd) }
+}
+
+pub fn listen(address: str) -> std.os.Fd needs { std.sys.Net } fails { irc.Error, std.sys.IoError } {
+    let fd = std.sys.Net.listen(irc.settings.address(address)?, std.sys.ListenOptions {})?
+    errdefer { let _ = close_fd(move fd) }
+    std.sys.Net.set_nonblocking(fd, true)?
+    fd
+}
+
+pub fn close_fd(move fd: std.os.Fd) -> bool needs { std.sys.Net } {
+    try { std.sys.Net.close(move fd)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Consumes the connection even if the operating system reports a close error.
+pub fn close(move connection: Connection) -> bool needs { std.sys.Net } {
+    let Connection { socket, .. } = move connection
+    retire(move socket)
+}
+
+priv fn retire(move socket: Socket) -> bool needs { std.sys.Net } {
+    match move socket {
+        .Plain(fd) => close_fd(move fd),
+        .Handshake(hs) => { hs.close(); true },
+        .Secure(stream) => match stream.shutdown_write().close() { .Done => true, _ => false },
+        .Closed => true,
+    }
+}
+
+priv fn put(mut connection: Connection, move socket: Socket) needs { std.sys.Net } {
+    let previous = std.mem.replace(mut connection.socket, move socket)
+    let _ = retire(move previous)
+}
+
+priv fn tls_error(error: tls.Error) -> std.sys.IoError {
+    match error {
+        .Io { fault } => fault.clone(),
+        .Truncated { .. } => std.sys.IoError { kind: .UnexpectedEof, path: "TLS truncation" },
+        _ => std.sys.IoError { kind: .Denied, path: "TLS verification or protocol failure" },
+    }
+}
+
+priv fn seed() -> [u8; 32] needs { std.sys.Random } fails { std.os.Errno } {
+    let bytes = std.sys.Random.bytes(32)?
+    defer std.crypto.Wipe.wipe_in_place(mut bytes)
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 { out[i] = bytes[i] }
+    out
+}
+
+pub fn client_config(host: str, ca_file: str) -> tls.ClientConfig needs { std.sys.Fs, std.sys.TlsRoots } fails { irc.Error, std.sys.IoError } {
+    let name = try { tls.ServerName.parse(host)? } catch { tls.BadServerName { .. } => fail irc.Error.InvalidHost }
+    let roots = if ca_file.is_empty() {
+        try { tls.TrustStore.system()? } catch { _ => fail irc.Error.InvalidConfig }
+    } else {
+        let pem = std.sys.Fs.read(ca_file)?
+        try { tls.TrustStore.from_pem(pem)? } catch { _ => fail irc.Error.InvalidConfig }
+    }
+    if roots.len() == 0 { fail irc.Error.InvalidConfig }
+    tls.ClientConfig { server_name: move name, roots: move roots }
+}
+
+pub fn server_config(cert_file: str, key_file: str) -> tls.TlsServer needs { std.sys.Fs } fails { irc.Error, std.sys.IoError } {
+    let cert = std.sys.Fs.read(cert_file)?
+    let key = std.sys.Fs.read(key_file)?
+    defer std.crypto.Wipe.wipe_in_place(mut key)
+    try {
+        let identity = tls.ServerIdentity.from_pem(cert, key, [])?
+        let identities = Vec.new_linear<tls.ServerIdentity>()
+        identities.push_linear(move identity)
+        tls.TlsServer.from_config(tls.ServerConfig { identities: move identities, fallback: .Some(0) })?
+    } catch { _ => fail irc.Error.InvalidConfig }
+}
+
+pub fn open_client(move fd: std.os.Fd, config: tls.ClientConfig) -> Connection needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    errdefer { let _ = close_fd(move fd) }
+    std.sys.Net.set_nonblocking(fd, true)?
+    let random = seed()?
+    defer std.mem.volatile_zero(mut random)
+    Connection { socket: .Handshake(tls.io.Handshake.client(config, move fd, random, std.sys.Clock.wall(), std.sys.Clock.now() / 1000000, 10000)) }
+}
+
+pub fn open_server(move fd: std.os.Fd, server: tls.TlsServer) -> Connection needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    errdefer { let _ = close_fd(move fd) }
+    std.sys.Net.set_nonblocking(fd, true)?
+    let random = seed()?
+    defer std.mem.volatile_zero(mut random)
+    Connection { socket: .Handshake(tls.io.Handshake.server(server, move fd, random, std.sys.Clock.now() / 1000000, 10000)) }
+}
+
+pub fn connect(config: irc.settings.Client) -> Connection
+    needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    fails { irc.Error, std.sys.IoError, std.os.Errno, std.sys.DnsError } {
+    let target = irc.settings.endpoint(config.server)?
+    let secured: Option<tls.ClientConfig> = if config.tls {
+        .Some(client_config(if config.server_name.is_empty() { target.host.clone() } else { config.server_name.clone() }, config.ca_file)?)
+    } else { .None }
+    let addresses = irc.settings.resolve(config.server)?
+    let last = std.sys.IoError { kind: .NotFound, path: "IRC endpoint" }
+    for address in addresses {
+        let attempted = try std.sys.Net.connect(address, .Some(std.os.Timespec { sec: 2, nsec: 0 }))
+        match move attempted {
+            .Ok(fd) => if secured is .Some(cfg) { return open_client(move fd, cfg)? } else { return open(move fd)? },
+            .Err(error) => last = error.clone(),
+        }
+    }
+    fail last
+}
+
+pub fn Connection.established(connection: Connection) -> bool { connection.socket is .Plain | .Secure }
+pub fn Connection.secure(connection: Connection) -> bool { connection.socket is .Secure }
+pub fn Connection.drained(connection: Connection) -> bool {
+    connection.tx.is_empty() && match connection.socket { .Secure(stream) => !stream.wants_write(), .Handshake(_) => false, _ => true }
+}
+
+priv fn handshake(mut connection: Connection) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    if !(connection.socket is .Handshake) { return }
+    let socket = std.mem.replace(mut connection.socket, .Closed)
+    match move socket {
+        .Handshake(hs) => {
+            let next = try { hs.drive(std.sys.Clock.now() / 1000000)? }
+                catch { tls.io.HandshakeError.Timeout => fail std.sys.IoError { kind: .TimedOut, path: "TLS handshake" }, _ => fail std.sys.IoError { kind: .Denied, path: "TLS handshake verification failed" } }
+            match move next {
+                .Waiting { hs } => put(mut connection, .Handshake(move hs)),
+                .Open { stream } => { connection.write_started = std.sys.Clock.now(); put(mut connection, .Secure(move stream)) },
+            }
+        },
+        other => put(mut connection, move other),
+    }
+}
+
+pub fn Connection.queue(mut connection: Connection, line: str) needs { std.sys.Clock } fails { irc.Error } {
+    if !irc.safe(line) { fail irc.Error.InvalidLine }
+    let _ = irc.read(line)?
+    if connection.tx.len() - connection.offset + line.len() + 2 > 65536 { fail irc.Error.InvalidLimit }
+    if connection.offset > 0 {
+        let next = std.bytes.Bytes.new()
+        next.push_bytes(connection.tx.view_of()[connection.offset..connection.tx.len()])
+        connection.tx = move next
+        connection.offset = 0
+    }
+    if connection.drained() { connection.write_started = std.sys.Clock.now() }
+    connection.tx.push_str(line)
+    connection.tx.push_str("\r\n")
+}
+
+/// At most one nonblocking write. A pending queue has a two-second total bound.
+pub fn Connection.flush(mut connection: Connection) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    handshake(mut connection)?
+    if !connection.established() { return }
+    if connection.socket is .Secure {
+        let socket = std.mem.replace(mut connection.socket, .Closed)
+        match move socket {
+            .Secure(stream) => {
+                if (!connection.tx.is_empty() || stream.wants_write()) && std.sys.Clock.now() - connection.write_started > 2000000000 {
+                    stream.close()
+                    fail std.sys.IoError { kind: .TimedOut, path: "IRC TLS write" }
+                }
+                let (next, flow) = stream.write(connection.tx.view_of()[connection.offset..connection.tx.len()])
+                put(mut connection, .Secure(move next))
+                match flow {
+                    .Moved { n } => { connection.offset = connection.offset + n; if connection.offset == connection.tx.len() { connection.tx.clear(); connection.offset = 0 } },
+                    .Blocked => {},
+                    .Failed { error } => fail tls_error(error),
+                    .Ended => fail std.sys.IoError { kind: .BrokenPipe, path: "IRC TLS write" },
+                }
+            },
+            other => put(mut connection, move other),
+        }
+        return
+    }
+    if connection.tx.is_empty() { return }
+    if std.sys.Clock.now() - connection.write_started > 2000000000 { fail std.sys.IoError { kind: .TimedOut, path: "IRC write" } }
+    let .Plain(fd) = connection.socket else { fail std.sys.IoError { kind: .BrokenPipe, path: "IRC closed" } }
+    let n: Option<u64> = try { .Some(std.sys.Net.send_from(fd, connection.tx, connection.offset)?) }
+        catch { std.sys.IoError { kind: .WouldBlock, .. } => .None, _ => ? }
+    if n is .Some(count) {
+        if count == 0 { fail std.sys.IoError { kind: .BrokenPipe, path: "IRC write" } }
+        connection.offset = connection.offset + count
+        if connection.offset == connection.tx.len() { connection.tx.clear(); connection.offset = 0 }
+    }
+}
+
+pub fn Connection.receive(mut connection: Connection) -> Received needs { std.sys.Net, std.sys.Clock } fails { irc.Error, std.sys.IoError } {
+    handshake(mut connection)?
+    if !connection.established() { return Received {} }
+    let bytes = std.bytes.Bytes.new()
+    if connection.socket is .Secure {
+        let socket = std.mem.replace(mut connection.socket, .Closed)
+        match move socket {
+            .Secure(stream) => {
+                let (next, flow) = stream.read(mut bytes)
+                put(mut connection, .Secure(move next))
+                return match flow {
+                    .Moved { .. } => Received { lines: connection.decoder.feed(bytes)? },
+                    .Blocked => Received {},
+                    .Ended => { if !connection.decoder.pending.is_empty() { fail irc.Error.InvalidLine }; Received { eof: true } },
+                    .Failed { error } => fail tls_error(error),
+                }
+            },
+            other => put(mut connection, move other),
+        }
+    }
+    let .Plain(fd) = connection.socket else { fail std.sys.IoError { kind: .BrokenPipe, path: "IRC closed" } }
+    let n: Option<u64> = try { .Some(std.sys.Net.recv_upto(fd, mut bytes, 4096)?) }
+        catch { std.sys.IoError { kind: .WouldBlock, .. } => .None, _ => ? }
+    if n is .Some(count) {
+        if count == 0 {
+            if !connection.decoder.pending.is_empty() { fail irc.Error.InvalidLine }
+            return Received { eof: true }
+        }
+        return Received { lines: connection.decoder.feed(bytes)? }
+    }
+    Received {}
+}

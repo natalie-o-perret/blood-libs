@@ -1,0 +1,58 @@
+namespace tui.mouse;
+
+pub const ENABLE: str = "\u{1b}[?1003h\u{1b}[?1006h";
+pub const DISABLE: str = "\u{1b}[?1003l\u{1b}[?1006l";
+
+@derive(Copy, Eq, std.Show)
+pub enum Button { Primary, Middle, Secondary, NoButton, WheelUp, WheelDown, WheelLeft, WheelRight, Other { code: u8 } }
+@derive(Copy, Eq, std.Show)
+pub enum Action { Press, Release, Move }
+@derive(Copy, Eq, std.Show)
+pub struct Event {
+    pub x: u64, pub y: u64,
+    pub button: Button,
+    pub action: Action,
+    pub shift: bool = false, pub alt: bool = false, pub ctrl: bool = false,
+}
+@derive(Copy, Eq, std.Show)
+pub struct InvalidMouse {}
+@derive(Copy, Eq, std.Show)
+pub struct Report { pub code: u8, pub x: u64, pub y: u64, pub release: bool }
+
+pub fn read_report(bytes: [u8]) -> Report fails { InvalidMouse } {
+    if bytes.len() == 0 { fail InvalidMouse {} }
+    let last = bytes[bytes.len() - 1]
+    if last != 'M' && last != 'm' { fail InvalidMouse {} }
+    let fields = [0u64; 3]
+    let field = 0u64
+    let digits = 0u64
+    for i in 0..bytes.len() - 1 {
+        let b = bytes[i]
+        if b == ';' {
+            if digits == 0 || field == 2 { fail InvalidMouse {} }
+            field += 1
+            digits = 0
+        } else {
+            if b < '0' || b > '9' || digits == 5 { fail InvalidMouse {} }
+            fields[field] = fields[field] * 10 + (b - '0').to_u64()
+            if fields[field] > 65535 { fail InvalidMouse {} }
+            digits += 1
+        }
+    }
+    if field != 2 || digits == 0 || fields[0] > 255 || fields[1] == 0 || fields[2] == 0 { fail InvalidMouse {} }
+    Report { code: fields[0].to_u8(), x: fields[1] - 1, y: fields[2] - 1, release: last == 'm' }
+}
+
+pub fn read(bytes: [u8]) -> Event fails { InvalidMouse } {
+    let report = read_report(bytes)?
+    let code = report.code
+    let button: Button = if (code & 128) != 0 { .Other(code) }
+        else if (code & 64) != 0 {
+            match code & 3 { 0 => .WheelUp, 1 => .WheelDown, 2 => .WheelLeft, _ => .WheelRight }
+        } else {
+            match code & 3 { 0 => .Primary, 1 => .Middle, 2 => .Secondary, _ => .NoButton }
+        }
+    let action: Action = if report.release { .Release } else if (code & 32) != 0 { .Move }
+        else if button == .NoButton { .Release } else { .Press }
+    Event { x: report.x, y: report.y, button, action, shift: (code & 4) != 0, alt: (code & 8) != 0, ctrl: (code & 16) != 0 }
+}

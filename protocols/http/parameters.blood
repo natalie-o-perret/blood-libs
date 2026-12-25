@@ -1,0 +1,130 @@
+namespace http_helpers.parameters
+
+@derive(Eq)
+pub enum Value { Scalar(str), Array(Vec<str>), Object(Vec<(str, str)>) }
+
+pub fn path(name: str, style: str, explode: bool, value: Value) -> str fails { http_helpers.Error } {
+    if style == "matrix" {
+        let pairs: Vec<(str, str)> = []
+        match value {
+            .Array(items) if explode => { for item in items { pairs.push((name.clone(), item.clone())) } },
+            .Object(fields) if explode => { pairs = fields.clone() },
+            _ => return ";${escape(name)}=${delimited(value, ",", false)}",
+        }
+        let out = ""
+        for pair in pairs { out.push(";${escape(pair.0)}=${escape(pair.1)}") }
+        return out
+    }
+    if style != "simple" && style != "label" { fail .InvalidStyle }
+    let prefix = if style == "label" { "." } else { "" }
+    let separator = if style == "label" && explode { "." } else { "," }
+    let out = "${prefix}${delimited(value, separator, explode)}"
+    if out == "." || out == ".." { fail .DotSegment }
+    out
+}
+
+pub fn query(name: str, style: str, explode: bool, value: Value) -> Vec<(str, str)> fails { http_helpers.Error } {
+    match value {
+        .Scalar(text) if style == "form" => [(name.clone(), text.clone())],
+        .Array(items) => {
+            let out: Vec<(str, str)> = []
+            if style == "deepObject" && explode {
+                for item in items { out.push(("${name}[]", item.clone())) }
+            } else if style == "form" && explode {
+                for item in items { out.push((name.clone(), item.clone())) }
+            } else {
+                let separator = match style {
+                    "spaceDelimited" => " ", "pipeDelimited" => "|", "deepObject" | "form" => ",",
+                    _ => fail .InvalidStyle,
+                }
+                out.push((name.clone(), std.text.join(items, separator)))
+            }
+            out
+        },
+        .Object(fields) => {
+            let out: Vec<(str, str)> = []
+            if style == "deepObject" { for pair in fields { out.push(("${name}[${pair.0}]", pair.1.clone())) } }
+            else if style == "form" && explode { out = fields.clone() }
+            else if style == "form" { out.push((name.clone(), flatten(fields))) }
+            else { fail .InvalidStyle }
+            out
+        },
+        _ => fail .InvalidStyle,
+    }
+}
+
+/// Validate before placing the result in an HTTP field. No CR/LF or controls.
+pub fn header(explode: bool, value: Value) -> str fails { http_helpers.Error } {
+    let out = match value {
+        .Scalar(text) => text.clone(),
+        .Array(items) => std.text.join(items, ","),
+        .Object(fields) => {
+            if !explode { flatten(fields) } else {
+                let parts: Vec<str> = []
+                for pair in fields { parts.push("${pair.0}=${pair.1}") }
+                std.text.join(parts, ",")
+            }
+        },
+    }
+    if out.len() > http_helpers.MAX_INPUT { fail .TooLarge }
+    for i in 0..out.len() { if out.byte(i) < 32 || out.byte(i) == 127 { fail .InvalidHeader } }
+    out
+}
+
+pub fn cookies(name: str, explode: bool, value: Value) -> Vec<str> fails { http_helpers.Error } {
+    let pairs: Vec<(str, str)> = []
+    match value {
+        .Scalar(text) => pairs.push((name.clone(), text.clone())),
+        .Array(items) if explode => { for item in items { pairs.push((name.clone(), item.clone())) } },
+        .Object(fields) if explode => { pairs = fields.clone() },
+        _ => pairs.push((name.clone(), header(false, value)?)),
+    }
+    let out: Vec<str> = []
+    for pair in pairs { out.push("${http_helpers.form.component(pair.0)}=${http_helpers.form.component(pair.1)}") }
+    out
+}
+
+pub fn array(values: Vec<str>) -> Vec<str> {
+    if values.len() != 1 { return values.clone() }
+    let text = values[0]
+    let out: Vec<str> = []
+    let current = std.bytes.Bytes.new()
+    let escaped = false
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if escaped { current.push_byte(b); escaped = false }
+        else if b == 92 { escaped = true }
+        else if b == 44 { out.push((current.to_str() ?? "").trim()); current.clear() }
+        else { current.push_byte(b) }
+    }
+    if escaped { current.push_byte(92) }
+    out.push((current.to_str() ?? "").trim())
+    if out.len() > 1 { out } else { values.clone() }
+}
+
+priv fn flatten(fields: Vec<(str, str)>) -> str {
+    let parts: Vec<str> = []
+    for pair in fields { parts.push(pair.0.clone()); parts.push(pair.1.clone()) }
+    std.text.join(parts, ",")
+}
+
+priv fn delimited(value: Value, separator: str, explode: bool) -> str {
+    let parts: Vec<str> = []
+    match value {
+        .Scalar(text) => parts.push(escape(text)),
+        .Array(items) => { for item in items { parts.push(escape(item)) } },
+        .Object(fields) => { for pair in fields {
+            if explode { parts.push("${escape(pair.0)}=${escape(pair.1)}") }
+            else { parts.push(escape(pair.0)); parts.push(escape(pair.1)) }
+        } },
+    }
+    std.text.join(parts, separator)
+}
+
+priv fn escape(text: str) -> str {
+    let out = http_helpers.form.component(text).replace("+", "%20")
+    for pair in [("%24", "$"), ("%26", "&"), ("%2B", "+"), ("%3A", ":"), ("%3D", "="), ("%40", "@")] {
+        out = out.replace(pair.0, pair.1)
+    }
+    out
+}

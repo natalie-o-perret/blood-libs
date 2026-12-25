@@ -1,0 +1,31 @@
+namespace data.codec
+
+/// Unsupported input is unvalidated, not necessarily malformed. Offsets count UTF-8 bytes.
+@derive(Eq, std.Show)
+pub enum Error {
+    InvalidJson { at: u64 },
+    InvalidJsonC { at: u64 },
+    InvalidUtf8 { at: u64 },
+    InvalidNumber { token: str },
+    InvalidBase64 { at: u64 },
+    InvalidToml { at: u64 },
+    UnsupportedToml { at: u64 },
+    InvalidTomlValue,
+    InvalidXml { at: u64 },
+    UnsupportedXml { at: u64 },
+    InvalidXmlValue,
+    XmlVersionMismatch { expected: str, declared: str },
+    UnsupportedXmlVersion { version: str },
+    InvalidYaml { line: u64 },
+    UnsupportedYaml { line: u64 },
+    YamlVersionMismatch { expected: str, declared: str },
+    UnsupportedYamlVersion { version: str },
+    TooDeep,
+    TooLarge,
+}
+
+/// A checked exact JSON number, without a floating-point conversion.
+pub fn number(token: str) -> std.json.Value fails { Error } {
+    if !data.json.is_number(token) { fail Error.InvalidNumber(token.clone()) }
+    .Number(std.json.Number { text: token.clone() })
+}

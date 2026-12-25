@@ -1,0 +1,182 @@
+namespace irc
+
+@derive(Copy, Eq)
+pub enum Error {
+    Empty, InvalidLine, LineTooLong, InvalidConfig, InvalidPhase, NotReady,
+    Closed, AlreadyAttached, NoDownstream, InvalidNick, NickInUse, RoomFull,
+    UnknownMember, NoConnection, InvalidAccount, SessionLimit, Malformed,
+    InvalidHost, InvalidPort, InvalidLimit, InvalidSelector, InvalidTimestamp,
+    UnknownSubcommand, InvalidAuth, AuthFailed, TransferIncomplete, PackNotFound, NoSlots,
+    UnsupportedBcrypt, UnsupportedExternal, UnsupportedBackend, HistoryCorrupt,
+}
+
+@derive(Eq)
+pub struct Prefix { nick: str, user: str = "", host: str = "" }
+
+@derive(Eq)
+pub struct Message {
+    tags: Map<str, str> = Map.new<str, str>(),
+    prefix: Option<Prefix> = .None,
+    command: str,
+    params: Vec<str> = [],
+}
+
+pub fn Message.param(msg: Message, index: u64) -> str { msg.params.get(index) ?? "" }
+pub fn Message.trailing(msg: Message) -> str {
+    if msg.params.is_empty() { "" } else { msg.params[msg.params.len() - 1].clone() }
+}
+
+pub fn Prefix.format(p: Prefix) -> str {
+    let out = p.nick.clone()
+    if !p.user.is_empty() { out.push("!${p.user}") }
+    if !p.host.is_empty() { out.push("@${p.host}") }
+    out
+}
+
+pub fn parse_prefix(text: str) -> Prefix from {} {
+    let at = text.find("@") ?? text.len()
+    let head = text[0..at]
+    let bang = head.find("!") ?? head.len()
+    Prefix {
+        nick: head[0..bang].clone(),
+        user: if bang < head.len() { head[bang + 1..head.len()].clone() } else { "" },
+        host: if at < text.len() { text[at + 1..text.len()].clone() } else { "" },
+    }
+}
+
+/// Permissive compatibility parser. Use read at a transport boundary.
+pub fn parse(raw: str) -> Message from {} fails { Error } {
+    let end = raw.len()
+    while end > 0 && (raw.byte(end - 1) == 13 || raw.byte(end - 1) == 10) { end = end - 1 }
+    let text = raw[0..end].clone()
+    if text.is_empty() { fail Error.Empty }
+    let tags = Map.new<str, str>()
+    let prefix: Option<Prefix> = .None
+    let at: u64 = 0
+    if text.starts_with("@") {
+        let space = text.find(" ") ?? text.len()
+        if space == text.len() { fail Error.InvalidLine }
+        tags = irc.tags.parse(text[1..space].clone())
+        at = space + 1
+        while at < end && text.byte(at) == 32 { at = at + 1 }
+    }
+    if at < end && text.byte(at) == 58 {
+        let space = text.find_from(" ", at) ?? end
+        if space == end { fail Error.InvalidLine }
+        prefix = .Some(parse_prefix(text[at + 1..space].clone()))
+        at = space + 1
+        while at < end && text.byte(at) == 32 { at = at + 1 }
+    }
+    let words: Vec<str> = []
+    while at < end {
+        if text.byte(at) == 58 { words.push(text[at + 1..end].clone()); break }
+        let space = text.find_from(" ", at) ?? end
+        words.push(text[at..space].clone())
+        at = space
+        while at < end && text.byte(at) == 32 { at = at + 1 }
+    }
+    if words.is_empty() || words[0].is_empty() { fail Error.InvalidLine }
+    Message { tags: move tags, prefix: move prefix, command: upper(words[0]), params: words.slice(1, words.len()) }
+}
+
+pub fn format(msg: Message) -> str {
+    let out = ""
+    if msg.tags.len() > 0 { out.push("@${irc.tags.format(msg.tags)} ") }
+    if msg.prefix is .Some(p) { out.push(":${p.format()} ") }
+    out.push(msg.command)
+    for i in 0..msg.params.len() {
+        let p = msg.params[i]
+        out.push(" ")
+        if i + 1 == msg.params.len() && (p.is_empty() || p.contains(" ") || p.contains(":")) { out.push(":") }
+        out.push(p)
+    }
+    out
+}
+
+pub fn input_too_long(raw: str) -> bool {
+    let end = raw.len()
+    while end > 0 && (raw.byte(end - 1) == 13 || raw.byte(end - 1) == 10) { end = end - 1 }
+    let text = raw[0..end]
+    if text.starts_with("@") {
+        let space = text.find(" ") ?? end
+        if space - 1 > 4094 { return true }
+        if space == end { return false }
+        return end - space - 1 > 510
+    }
+    end > 510
+}
+
+pub fn safe(text: str) -> bool { !text.contains("\0") && !text.contains("\r") && !text.contains("\n") }
+
+/// Strict IRC framing, allowing exactly one optional LF or CRLF terminator.
+pub fn read(raw: str) -> Message fails { Error } {
+    let end = if raw.ends_with("\r\n") { raw.len() - 2 } else if raw.ends_with("\n") { raw.len() - 1 } else { raw.len() }
+    if !safe(raw[0..end]) { fail Error.InvalidLine }
+    if input_too_long(raw) { fail Error.LineTooLong }
+    let msg = parse(raw)?
+    let letters = !msg.command.is_empty()
+    let digits = msg.command.len() == 3
+    for b in std.bytes.of_str(msg.command) {
+        letters = letters && b >= 65 && b <= 90
+        digits = digits && b >= 48 && b <= 57
+    }
+    if !(letters || digits) || msg.params.len() > 15 { fail Error.InvalidLine }
+    msg
+}
+
+/// Validates the exact round trip, including non-trailing parameter boundaries.
+pub fn line(command: str, params: Vec<str>) -> str fails { Error } {
+    let msg = Message { command: command.clone(), params: params.clone() }
+    let text = format(msg)
+    if read(text)? != msg { fail Error.InvalidLine }
+    text
+}
+
+pub fn sourced(source: str, command: str, params: Vec<str>) -> str fails { Error } {
+    if !safe(source) || source.is_empty() || source.contains(" ") { fail Error.InvalidLine }
+    let text = ":${source} ${line(command, params)?}"
+    let _ = read(text)?
+    text
+}
+
+pub fn upper(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(text) { out.push_byte(if b >= 97 && b <= 122 { b - 32 } else { b }) }
+    out.to_str() ?? ""
+}
+
+/// RFC 1459 case mapping, deliberately independent of Unicode casing.
+pub fn key(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(text) {
+        out.push_byte(if b >= 65 && b <= 90 { b + 32 } else {
+            match b { 91 => 123, 93 => 125, 92 => 124, 94 => 126, _ => b }
+        })
+    }
+    out.to_str() ?? ""
+}
+
+pub fn valid_nick(text: str) -> bool {
+    if text.is_empty() { return false }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let special = b >= 91 && b <= 96 || b >= 123 && b <= 125
+        let letter = b >= 65 && b <= 90 || b >= 97 && b <= 122
+        if !(special || letter || i > 0 && (b >= 48 && b <= 57 || b == 45)) { return false }
+    }
+    true
+}
+
+pub fn valid_channel(text: str) -> bool {
+    if text.len() < 2 { return false }
+    let first = text.byte(0)
+    if first != 35 && first != 38 && first != 43 && first != 33 { return false }
+    for b in std.bytes.of_str(text) { if b == 0 || b == 7 || b == 10 || b == 13 || b == 32 || b == 44 || b == 58 { return false } }
+    true
+}
+
+pub fn words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for word in text.split(" ") { if !word.is_empty() { out.push(word.clone()) } }
+    out
+}

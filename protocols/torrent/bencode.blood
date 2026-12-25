@@ -1,0 +1,185 @@
+namespace torrent.bencode
+
+@derive(Eq)
+pub enum Value {
+    Integer { value: i64 },
+    Bytes { value: Vec<u8> },
+    List { items: Vec<Value> },
+    Dict { keys: Vec<Vec<u8>>, values: Vec<Value> },
+}
+
+pub fn text(s: str) -> Value { .Bytes(std.bytes.of_str(s)) }
+
+/// Decodes exactly one value with canonical integers, sorted unique keys and depth <= 64.
+pub fn decode(data: [u8]) -> Value fails { torrent.Error } {
+    let at = 0u64
+    let value = decode_prefix(data, mut at)?
+    if at != data.len() { fail torrent.Error.Bencode { at } }
+    move value
+}
+
+/// Advances at over one value, leaving following wire bytes untouched.
+pub fn decode_prefix(data: [u8], mut at: u64) -> Value fails { torrent.Error } {
+    parse(data, mut at, 0)?
+}
+
+priv fn digit(c: u8) -> bool { c >= 48 && c <= 57 }
+
+priv fn bytes(data: [u8], mut at: u64) -> Vec<u8> fails { torrent.Error } {
+    let start = at
+    let length = 0u64
+    while at < data.len() && digit(data[at]) {
+        if at > start && data[start] == 48 { fail torrent.Error.Bencode { at } }
+        let d = (data[at] - 48).to_u64()
+        if length > (18446744073709551615u64 - d) / 10 { fail torrent.Error.Bencode { at } }
+        length = length * 10 + d
+        at = at + 1
+    }
+    if at == start || at >= data.len() || data[at] != 58 { fail torrent.Error.Bencode { at } }
+    at = at + 1
+    if length > data.len() - at { fail torrent.Error.Bencode { at } }
+    let out = Vec.new<u8>()
+    for i in at..at + length { out.push(data[i]) }
+    at = at + length
+    move out
+}
+
+pub fn compare(a: [u8], b: [u8]) -> std.Ordering {
+    for i in 0..std.num.min(a.len(), b.len()) {
+        if a[i] < b[i] { return .Less }
+        if a[i] > b[i] { return .Greater }
+    }
+    a.len().cmp(b.len())
+}
+
+priv fn parse(data: [u8], mut at: u64, depth: u64) -> Value fails { torrent.Error } {
+    if depth > 64 || at >= data.len() { fail torrent.Error.Bencode { at } }
+    let c = data[at]
+    if digit(c) { return .Bytes(bytes(data, mut at)?) }
+    at = at + 1
+    if c == 105 {
+        let start = at
+        if at < data.len() && data[at] == 45 { at = at + 1 }
+        let digits = at
+        while at < data.len() && digit(data[at]) { at = at + 1 }
+        if digits == at || at >= data.len() || data[at] != 101 { fail torrent.Error.Bencode { at } }
+        if data[digits] == 48 && (at - digits > 1 || digits != start) { fail torrent.Error.Bencode { at: start } }
+        let value = try {
+            let cursor = start
+            std.bytes.parse_i64(data[0..at], 10, mut cursor)?
+        } catch { std.Malformed { .. } | std.Overflow { .. } => fail torrent.Error.Bencode { at: start } }
+        at = at + 1
+        return .Integer(value)
+    }
+    if c == 108 {
+        let items = Vec.new<Value>()
+        while at < data.len() && data[at] != 101 { items.push(parse(data, mut at, depth + 1)?) }
+        if at == data.len() { fail torrent.Error.Bencode { at } }
+        at = at + 1
+        return .List(move items)
+    }
+    if c == 100 {
+        let keys = Vec.new<Vec<u8>>()
+        let values = Vec.new<Value>()
+        while at < data.len() && data[at] != 101 {
+            let key_at = at
+            let key = bytes(data, mut at)?
+            if !keys.is_empty() && compare(keys[keys.len() - 1], key) != .Less { fail torrent.Error.Bencode { at: key_at } }
+            let value = parse(data, mut at, depth + 1)?
+            keys.push(move key)
+            values.push(move value)
+        }
+        if at == data.len() { fail torrent.Error.Bencode { at } }
+        at = at + 1
+        return .Dict { keys: move keys, values: move values }
+    }
+    fail torrent.Error.Bencode { at: at - 1 }
+}
+
+pub fn encode(value: Value) -> Vec<u8> fails { torrent.Error } {
+    let out = std.bytes.Bytes.new()
+    put(value, mut out, 0)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn put_bytes(data: [u8], mut out: std.bytes.Bytes) {
+    out.push_u64(data.len())
+    out.push_byte(58)
+    out.push_bytes(data)
+}
+
+priv fn put(value: Value, mut out: std.bytes.Bytes, depth: u64) fails { torrent.Error } {
+    if depth > 64 { fail torrent.Error.TooLarge }
+    match value {
+        .Integer(n) => { out.push_byte(105); out.push_i64(n); out.push_byte(101) },
+        .Bytes(b) => put_bytes(b, mut out),
+        .List(items) => {
+            out.push_byte(108)
+            for item in items { put(item, mut out, depth + 1)? }
+            out.push_byte(101)
+        },
+        .Dict { keys, values } => {
+            if keys.len() != values.len() { fail torrent.Error.Invalid { field: "dictionary" } }
+            let order = Vec.new<u64>()
+            for i in 0..keys.len() { order.push(i) }
+            order.sort_by { (a: u64, b: u64) -> std.Ordering => compare(keys[a], keys[b]) }
+            out.push_byte(100)
+            let previous: Option<u64> = .None
+            for i in order {
+                if previous is .Some(p) { if compare(keys[p], keys[i]) == .Equal { fail torrent.Error.Invalid { field: "duplicate key" } } }
+                put_bytes(keys[i], mut out)
+                put(values[i], mut out, depth + 1)?
+                previous = .Some(i)
+            }
+            out.push_byte(101)
+        },
+    }
+}
+
+pub fn get(value: Value, key: str) -> Value fails { torrent.Error } {
+    if value is .Dict { keys, values } {
+        if keys.len() != values.len() { fail torrent.Error.Invalid { field: "dictionary" } }
+        for i in 0..keys.len() { if std.bytes.eq(keys[i], key) { return values[i].clone() } }
+        fail torrent.Error.Missing { field: key.clone() }
+    }
+    fail torrent.Error.Invalid { field: "dictionary" }
+}
+
+pub fn optional(value: Value, key: str) -> Option<Value> {
+    if value is .Dict { keys, values } {
+        for i in 0..std.num.min(keys.len(), values.len()) { if std.bytes.eq(keys[i], key) { return .Some(values[i].clone()) } }
+    }
+    .None
+}
+
+pub fn as_bytes(value: Value) -> Vec<u8> fails { torrent.Error } {
+    if value is .Bytes(b) { return b.clone() }
+    fail torrent.Error.Invalid { field: "byte string" }
+}
+
+pub fn as_text(value: Value) -> str fails { torrent.Error } {
+    try { std.bytes.to_str(as_bytes(value)?)? } catch { std.Malformed { .. } => fail torrent.Error.Invalid { field: "utf8" }, _ => ? }
+}
+
+pub fn as_int(value: Value) -> i64 fails { torrent.Error } {
+    if value is .Integer(n) { return n }
+    fail torrent.Error.Invalid { field: "integer" }
+}
+
+pub fn as_list(value: Value) -> Vec<Value> fails { torrent.Error } {
+    if value is .List(items) { return items.clone() }
+    fail torrent.Error.Invalid { field: "list" }
+}
+
+/// Returns the original byte range of a top-level dictionary field after strict decoding.
+pub fn field_range(data: [u8], key: str) -> (u64, u64) fails { torrent.Error } {
+    if data.is_empty() || data[0] != 100 { fail torrent.Error.Invalid { field: "dictionary" } }
+    let at = 1u64
+    while at < data.len() && data[at] != 101 {
+        let name = bytes(data, mut at)?
+        let start = at
+        let _ignored = decode_prefix(data, mut at)?
+        if std.bytes.eq(name, key) { return (start, at) }
+    }
+    fail torrent.Error.Missing { field: key.clone() }
+}

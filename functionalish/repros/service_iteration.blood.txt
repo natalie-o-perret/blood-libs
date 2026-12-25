@@ -1,0 +1,96 @@
+namespace repro;
+
+service Numbers {
+    fn pull() -> Result<Option<i64>, str> from {};
+    fn close() -> Vec<str> from {};
+}
+struct State { at: i64 = 0, closed: bool = false, cleanup_error: bool = false }
+layer Counter(state: view std.sync.Mutex<State>): Numbers needs { std.tasks.Tasks, std.sys.Fs } {
+    fn pull() -> Result<Option<i64>, str> {
+        assert std.tasks.Tasks.width() > 0
+        if std.tasks.scope_cancelled() { return .Err("cancelled") }
+        let n = state.with { mut value =>
+            value.at += 1
+            value.at
+        }
+        let text = try { std.sys.Fs.read_text("$n")? } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => return .Err("source:$n"),
+        }
+        if text == "$n" { .Ok(.Some(n)) } else { .Err("content:$n") }
+    }
+    fn close() -> Vec<str> {
+        state.with { mut value =>
+            value.closed = true
+            let errors: Vec<str> = []
+            if value.cleanup_error { errors.push("cleanup:${value.at}") }
+            errors
+        }
+    }
+}
+layer Doubled: Numbers needs { Numbers, std.tasks.Tasks } {
+    fn pull() -> Result<Option<i64>, str> {
+        assert std.tasks.Tasks.width() > 0
+        match Numbers.pull() {
+            .Ok(.Some(n)) => .Ok(.Some(n * 2)),
+            .Ok(.None) => .Ok(.None),
+            .Err(e) => .Err(e.clone()),
+        }
+    }
+    fn close() -> Vec<str> { Numbers.close() }
+}
+fn collect(limit: u64) -> (Vec<i64>, Vec<str>) needs { Numbers, std.tasks.Tasks } {
+    let values: Vec<i64> = []
+    let errors: Vec<str> = []
+    while values.len() < limit {
+        if std.tasks.scope_cancelled() { errors.push("cancelled"); break }
+        match Numbers.pull() {
+            .Err(error) => { errors.push(error.clone()); break },
+            .Ok(.None) => break,
+            .Ok(.Some(n)) => values.push(n),
+        }
+    }
+    for error in move Numbers.close() { errors.push(move error) }
+    (move values, move errors)
+}
+test "service iteration stays lazy and effectful" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        std.sys.write_text("1", "1")?
+        std.sys.write_text("2", "2")?
+        let state = std.sync.Mutex.new(State {})
+        provide { Counter(state), Doubled } {
+            assert state.with { value => value.at } == 0
+            assert Numbers.pull() == .Ok(.Some(2i64))
+            assert Numbers.pull() == .Ok(.Some(4i64))
+            assert state.with { value => value.at } == 2
+            assert Numbers.close().is_empty()
+        }
+        let value = std.sync.Mutex.into_inner(move state)
+        assert value.closed && value.at == 2
+    }
+}
+test "service iteration keeps partial IO results and cleanup precedence" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        std.sys.write_text("1", "1")?
+        std.sys.write_text("2", "2")?
+        let state = std.sync.Mutex.new(State { cleanup_error: true })
+        provide { Counter(state), Doubled } {
+            let (values, errors) = collect(5)
+            assert values == [2i64, 4]
+            assert errors == ["source:3", "cleanup:3"]
+        }
+        let value = std.sync.Mutex.into_inner(move state)
+        assert value.closed && value.at == 3
+    }
+}
+test "service iteration checks cancellation before IO and closes" {
+    let state = std.sync.Mutex.new(State { cleanup_error: true })
+    provide { std.tasks.PoolTasks, std.sys.MemFs, Counter(state), Doubled } {
+        scope {
+            std.tasks.scope_token().cancel()
+            let (values, errors) = collect(5)
+            assert values.is_empty() && errors == ["cancelled", "cleanup:0"]
+        }
+    }
+    let value = std.sync.Mutex.into_inner(move state)
+    assert value.closed && value.at == 0
+}

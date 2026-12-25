@@ -1,0 +1,62 @@
+namespace functionalish.tests;
+
+@derive(Copy)
+struct SquareIndex {}
+impl functionalish.seq.Transform<u64, u64> for SquareIndex {
+    fn apply(mut s: Self, move n: u64) -> u64 { n * n }
+}
+@derive(Copy)
+struct Fibonacci {}
+impl functionalish.seq.Unfolder<(i64, i64), i64> for Fibonacci {
+    fn step(mut s: Self, move state: (i64, i64)) -> Option<(i64, (i64, i64))> {
+        if state.0 > 20 { .None } else { .Some((state.0, (state.1, state.0 + state.1))) }
+    }
+}
+
+test "named generators are lazy finite or infinite and indexed" {
+    let generated = functionalish.seq.init_infinite(SquareIndex {})
+    let taken = functionalish.seq.take(move generated, 4)
+    let squares: Vec<u64> = functionalish.seq.to_vec(move taken)
+    assert squares == [0u64, 1, 4, 9]
+    let generated = functionalish.seq.init(0, SquareIndex {})
+    let empty: Vec<u64> = functionalish.seq.to_vec(move generated)
+    assert empty.is_empty()
+    let generated: functionalish.seq.Generated<u64, SquareIndex> = functionalish.seq.init(3, SquareIndex {})
+    let indexed: Vec<(u64, u64)> = functionalish.seq.to_vec(functionalish.seq.indexed(move generated))
+    let expected: Vec<(u64, u64)> = [(0, 0), (1, 1), (2, 4)]
+    assert indexed == expected
+    let source = functionalish.seq.unfold((0i64, 1i64), Fibonacci {})
+    let values: Vec<i64> = functionalish.seq.to_vec(move source)
+    assert values == [0i64, 1, 1, 2, 3, 5, 8, 13]
+}
+
+test "lazy terminal queries stop at the decisive source item" {
+    let source = functionalish.seq.range_step(0, 1000000000, 1)
+    assert functionalish.seq.exists(mut source) { (n: i64) -> bool => n == 2 }
+    assert source.next() == .Some(3)
+    assert !functionalish.seq.for_all(mut source) { (n: i64) -> bool => n < 6 }
+    assert source.next() == .Some(7)
+    assert functionalish.seq.find(mut source) { (n: i64) -> bool => n == 9 } == .Some(9i64)
+    assert source.next() == .Some(10)
+    let source = functionalish.seq.range_step(0, 1000000000, 1)
+    let only: Option<i64> = functionalish.seq.exactly_one(mut source)
+    assert only.is_none() && source.next() == .Some(2)
+    let source = functionalish.seq.range_step(0, 4, 1)
+    assert functionalish.seq.count_by(mut source) { (n: i64) -> bool => n % 2 == 0 } == 2
+    let empty = functionalish.seq.range_step(0, 0, 1)
+    assert !functionalish.seq.exists(mut empty) { (n: i64) -> bool => n > 0 }
+    assert functionalish.seq.for_all(mut empty) { (n: i64) -> bool => n > 0 }
+    let one = functionalish.seq.range_step(3, 4, 1)
+    assert functionalish.seq.exactly_one(mut one) == .Some(3i64)
+}
+
+test "validation applies a named function object and accumulates both failures" {
+    let function: Result<Double, Vec<str>> = .Ok(Double {})
+    let value: Result<i64, Vec<str>> = .Ok(3)
+    let applied: Result<i64, Vec<str>> = functionalish.validation.apply(move function, move value)
+    assert applied == .Ok(6)
+    let function: Result<Double, Vec<str>> = .Err(["function"])
+    let value: Result<i64, Vec<str>> = .Err(["value"])
+    let applied: Result<i64, Vec<str>> = functionalish.validation.apply(move function, move value)
+    assert applied == .Err(["function", "value"])
+}

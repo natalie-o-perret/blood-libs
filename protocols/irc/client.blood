@@ -1,0 +1,166 @@
+namespace irc.client
+
+@derive(Copy, Eq)
+pub enum Phase { Registering, Ready, Closed }
+pub enum Credentials {
+    Plain { authzid: str = "", user: str, password: str },
+    External { authzid: str = "" },
+    Scram { hash: irc.sasl.Hash, user: str, password: str },
+}
+pub struct Config {
+    nick: str, user: str, real_name: str,
+    password: str = "", capabilities: Vec<str> = [], sasl: Option<Credentials> = .None,
+    secure: bool = false,
+}
+pub struct State {
+    nick: str, phase: Phase = .Registering,
+    capabilities: Set<str> = Set.new<str>(), wanted: Vec<str> = [],
+    offered: Map<str, str> = Map.new<str, str>(), cap_pending: bool = false,
+    credentials: Option<Credentials> = .None, mechanism: str = "",
+    scram: Option<irc.sasl.Scram> = .None, auth_buffer: str = "", authenticating: bool = false,
+}
+pub struct Output { state: State, send: Vec<str> }
+
+pub fn start(config: Config) -> Output fails { irc.Error } {
+    if !irc.valid_nick(config.nick) || config.user.is_empty() || config.real_name.is_empty() { fail irc.Error.InvalidConfig }
+    if config.sasl.is_some() && !config.secure { fail irc.Error.InvalidConfig }
+    let send: Vec<str> = []
+    let state = State { nick: config.nick.clone(), wanted: config.capabilities.clone(), credentials: config.sasl.clone() }
+    if !config.password.is_empty() { send.push(irc.line("PASS", [config.password.clone()])?) }
+    if !state.wanted.is_empty() || state.credentials.is_some() {
+        state.cap_pending = true
+        send.push("CAP LS 302")
+    }
+    send.push(irc.line("NICK", [config.nick.clone()])?)
+    send.push(irc.line("USER", [config.user.clone(), "0", "*", config.real_name.clone()])?)
+    Output { state: move state, send: move send }
+}
+
+pub fn disconnect(state: State) -> State {
+    let out = state.clone()
+    out.phase = .Closed
+    out.credentials = .None
+    out.scram = .None
+    out.auth_buffer = ""
+    out
+}
+
+pub fn send(state: State, command: str, params: Vec<str>) -> str fails { irc.Error } {
+    if state.phase != .Ready { fail irc.Error.NotReady }
+    irc.line(command, params)?
+}
+
+pub fn receive(state: State, raw: str) -> Output needs { std.sys.Random } fails { irc.Error, std.os.Errno } {
+    if state.phase == .Closed { fail irc.Error.Closed }
+    let msg = irc.read(raw)?
+    let out = Output { state: state.clone(), send: [] }
+    match msg.command {
+        "PING" => {
+            if msg.params.is_empty() || msg.params.len() > 2 || msg.param(0).is_empty() || msg.params.len() == 2 && msg.param(1).is_empty() { fail irc.Error.InvalidLine }
+            out.send.push(irc.line("PONG", msg.params)?)
+        },
+        "001" => {
+            if !irc.valid_nick(msg.param(0)) || out.state.authenticating || out.state.cap_pending { fail irc.Error.InvalidLine }
+            out.state.nick = msg.param(0)
+            out.state.phase = .Ready
+        },
+        "ERROR" => out.state = disconnect(state),
+        "NICK" => {
+            if msg.params.len() != 1 || !irc.valid_nick(msg.param(0)) { fail irc.Error.InvalidLine }
+            if msg.prefix is .Some(p) { if irc.key(p.nick) == irc.key(state.nick) { out.state.nick = msg.param(0) } }
+        },
+        "CAP" => cap(mut out, msg)?,
+        "AUTHENTICATE" => authenticate(mut out, msg)?,
+        "903" => {
+            if !out.state.authenticating { fail irc.Error.InvalidPhase }
+            if out.state.scram is .Some(scram) { if scram.phase != .Complete { fail irc.Error.AuthFailed } }
+            out.state.authenticating = false
+            out.state.scram = .None
+            out.state.credentials = .None
+            out.state.cap_pending = false
+            out.send.push("CAP END")
+        },
+        "904" | "905" | "906" | "907" => fail irc.Error.AuthFailed,
+        _ => {},
+    }
+    out
+}
+
+priv fn cap(mut out: Output, msg: irc.Message) fails { irc.Error } {
+    if msg.params.len() < 2 { fail irc.Error.InvalidLine }
+    let command = msg.param(1)
+    if command == "LS" || command == "NEW" {
+        for token in irc.words(msg.trailing()) {
+            let eq = token.find("=") ?? token.len()
+            out.state.offered.insert(token[0..eq].clone(), if eq < token.len() { token[eq + 1..token.len()].clone() } else { "" })
+        }
+        if command == "LS" && msg.param(2) == "*" { return }
+        let wanted = out.state.wanted.clone()
+        if out.state.credentials.is_some() && !wanted.contains("sasl") { wanted.push("sasl") }
+        let request: Vec<str> = []
+        for name in wanted {
+            if out.state.offered.contains(name) && !out.state.capabilities.contains(name) { request.push(name.clone()) }
+        }
+        if out.state.credentials.is_some() && !out.state.offered.contains("sasl") { fail irc.Error.AuthFailed }
+        if !request.is_empty() { out.send.push(irc.line("CAP", ["REQ", std.text.join(request, " ")])?) }
+        else if out.state.cap_pending { out.state.cap_pending = false; out.send.push("CAP END") }
+    } else if command == "ACK" {
+        for token in irc.words(msg.trailing()) {
+            if token.starts_with("-") { let _ = out.state.capabilities.remove(token[1..token.len()].clone()) }
+            else { let _ = out.state.capabilities.insert(token.clone()) }
+        }
+        if out.state.capabilities.contains("sasl") && out.state.credentials.is_some() {
+            let mechanism = match out.state.credentials {
+                .Some(.Plain { .. }) => "PLAIN", .Some(.External { .. }) => "EXTERNAL",
+                .Some(.Scram { hash, .. }) => irc.sasl.name(hash), .None => "",
+            }
+            let offered = out.state.offered.get("sasl") ?? ""
+            if !offered.is_empty() && !offered.split(",").contains(mechanism) { fail irc.Error.AuthFailed }
+            out.state.mechanism = mechanism.clone()
+            out.state.authenticating = true
+            out.send.push(irc.line("AUTHENTICATE", [mechanism])?)
+        } else if out.state.cap_pending { out.state.cap_pending = false; out.send.push("CAP END") }
+    } else if command == "NAK" {
+        if out.state.credentials.is_some() { fail irc.Error.AuthFailed }
+        if out.state.cap_pending { out.state.cap_pending = false; out.send.push("CAP END") }
+    } else if command == "DEL" {
+        for name in irc.words(msg.trailing()) { let _ = out.state.capabilities.remove(name); let _ = out.state.offered.remove(name) }
+    }
+}
+
+priv fn authenticate(mut out: Output, msg: irc.Message) needs { std.sys.Random } fails { irc.Error, std.os.Errno } {
+    if !out.state.authenticating || msg.params.len() != 1 { fail irc.Error.InvalidPhase }
+    match irc.sasl.read(out.state.auth_buffer, msg.param(0)) {
+        .Abort => fail irc.Error.AuthFailed,
+        .More(buffer) => out.state.auth_buffer = buffer.clone(),
+        .Done(challenge) => {
+            out.state.auth_buffer = ""
+            let response = if out.state.scram is .Some(scram) {
+                let next = irc.sasl.next(scram, challenge)?
+                out.state.scram = .Some(next.state.clone())
+                next.response.clone()
+            } else {
+                let result = match out.state.credentials {
+                    .Some(.Plain { authzid, user, password }) => {
+                        if !challenge.is_empty() { fail irc.Error.AuthFailed }
+                        irc.sasl.plain(authzid, user, password)?
+                    },
+                    .Some(.External { authzid }) => {
+                        if !challenge.is_empty() { fail irc.Error.AuthFailed }
+                        irc.sasl.external(authzid)?
+                    },
+                    .Some(.Scram { hash, user, password }) => {
+                        if !challenge.is_empty() { fail irc.Error.AuthFailed }
+                        let next = irc.sasl.start(hash, user, password)?
+                        out.state.scram = .Some(next.state.clone())
+                        next.response.clone()
+                    },
+                    .None => fail irc.Error.InvalidPhase,
+                }
+                out.state.credentials = .None
+                result
+            }
+            for param in irc.sasl.params(response) { out.send.push(irc.line("AUTHENTICATE", [param.clone()])?) }
+        },
+    }
+}

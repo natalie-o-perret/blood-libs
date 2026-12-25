@@ -1,0 +1,50 @@
+namespace api_docs
+
+priv fn local_asset_path(url: str) -> Option<str> fails { Error } {
+    escape.url(url)?
+    if url.starts_with("https://") || url.starts_with("http://") { return .None }
+    let end = std.num.min(url.find("?") ?? url.len(), url.find("#") ?? url.len())
+    let path = url[0..end].clone()
+    if !static_path(path) { fail invalid("bundled assets need root-relative URLs") }
+    .Some(move path)
+}
+
+/// Reads the authorised local bundle at startup. Requests serve the immutable in-memory bytes.
+pub fn Api.scalar_bundled(mut api: Api, path: str, options: scalar.Options, directory: str)
+    needs { std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed } {
+    let config = options.clone()
+    if config.js_url == "https://cdn.jsdelivr.net/npm/@scalar/api-reference@1.52.6/dist/browser/standalone.js" {
+        config.js_url = "/scalar.js"
+    }
+    let page = scalar.page(config)?
+    let asset_path = local_asset_path(config.js_url)?
+    let bundle = if asset_path.is_some() { std.sys.Fs.read_text(std.path.join(directory, "scalar/scalar.min.js"))? } else { "" }
+    if asset_path is .Some(asset_path) {
+        api.resource(Resource { path: asset_path.clone(), content_type: "application/javascript", body: move bundle, cache_control: "public, max-age=31536000, immutable" })
+    }
+    api.resource(Resource { path: path.clone(), content_type: "text/html; charset=utf-8", body: move page })
+}
+
+pub fn Api.swagger_bundled(mut api: Api, path: str, options: swagger.Options, directory: str)
+    needs { std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed } {
+    let config = options.clone()
+    if config.dist_url == "https://cdn.jsdelivr.net/npm/swagger-ui-dist@5.36.0" { config.dist_url = "" }
+    let page = swagger.page(config)?
+    let definitions: Vec<(str, str, str)> = [
+        (swagger.asset_url(config.dist_url, config.js_url, "swagger-ui-bundle.js"), "swagger/swagger-ui-bundle.min.js", "application/javascript"),
+        (swagger.asset_url(config.dist_url, config.preset_url, "swagger-ui-standalone-preset.js"), "swagger/swagger-ui-standalone-preset.min.js", "application/javascript"),
+        (swagger.asset_url(config.dist_url, config.css_url, "swagger-ui.css"), "swagger/swagger-ui.min.css", "text/css; charset=utf-8"),
+    ]
+    let resources: Vec<Resource> = []
+    for (url, filename, content_type) in definitions {
+        if local_asset_path(url)? is .Some(asset_path) {
+            resources.push(Resource {
+                path: asset_path.clone(), content_type: content_type.clone(),
+                body: std.sys.Fs.read_text(std.path.join(directory, filename))?,
+                cache_control: "public, max-age=31536000, immutable",
+            })
+        }
+    }
+    for resource in resources { api.resource(resource) }
+    api.resource(Resource { path: path.clone(), content_type: "text/html; charset=utf-8", body: move page })
+}

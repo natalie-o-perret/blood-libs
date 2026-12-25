@@ -1,0 +1,45 @@
+namespace http_helpers
+
+@derive(Copy, Eq)
+pub enum Error { TooLarge, InvalidPercent, InvalidUtf8, InvalidLink, InvalidStyle, DotSegment, InvalidHeader }
+
+pub const MAX_INPUT: u64 = 65536
+
+namespace http_helpers.form
+
+/// Ordered, repeated application/x-www-form-urlencoded fields.
+pub fn encode(pairs: Vec<(str, str)>) -> str {
+    let out = ""
+    for pair in pairs {
+        if !out.is_empty() { out.push("&") }
+        out.push(component(pair.0))
+        out.push("=")
+        out.push(component(pair.1))
+    }
+    out
+}
+
+pub fn component(text: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, text, .Component)
+    out.replace("%20", "+")
+}
+
+pub fn decode(text: str) -> Vec<(str, str)> fails { http_helpers.Error } {
+    if text.len() > http_helpers.MAX_INPUT { fail .TooLarge }
+    let out: Vec<(str, str)> = []
+    for part in text.split("&") {
+        if !part.is_empty() {
+            let at = part.find("=") ?? part.len()
+            let value = if at < part.len() { part[at + 1..part.len()].clone() } else { "" }
+            out.push((decode_component(part[0..at])?, decode_component(value)?))
+        }
+    }
+    out
+}
+
+priv fn decode_component(text: str) -> str fails { http_helpers.Error } {
+    let bytes = try { std.enc.percent_decode_form_bytes(std.bytes.of_str(text))? }
+        catch { std.Malformed { .. } => fail .InvalidPercent }
+    try { std.bytes.to_str(bytes)? } catch { std.Malformed { .. } => fail .InvalidUtf8 }
+}

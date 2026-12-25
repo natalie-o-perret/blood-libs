@@ -1,0 +1,45 @@
+namespace data.codec
+
+test "XML mixed content Unicode declaration references and normalisation" {
+    assert data.xml.format("<root x='&lt;&amp;&quot;'>hello<b/> world</root>")? == "<root x=\"&lt;&amp;&quot;\">hello<b/> world</root>"
+    assert data.xml.format("<?xml version='1.0'?><!--before--><é:根 xmlns:é='urn:x'><![CDATA[a<b]]>&#x1F600;</é:根><?done?>")? == "<?xml version=\"1.0\" encoding=\"UTF-8\"?><!--before--><é:根 xmlns:é=\"urn:x\">a&lt;b😀</é:根><?done?>"
+    assert data.xml.decode("<a x='a\t\nb&#9;&#10;&#13;'/>")?.root == .Element { name: "a", attributes: [data.xml.Attribute { name: "x", value: "a  b\t\n\r" }], children: [] }
+    assert data.xml.decode("<a>one\r\ntwo\rthree&#13;</a>")?.root == .Element { name: "a", attributes: [], children: [data.xml.Node.Text("one\ntwo\nthree\r")] }
+    assert data.xml.format("<a>one<![CDATA[two]]>three</a>")? == "<a>onetwothree</a>"
+    assert data.xml.format("<a><?go   data  ?></a>")? == "<a><?go data  ?></a>"
+}
+
+test "XML malformed input never produces partial documents or expands external entities" {
+    for bad in ["", "<a>", "<a/><b/>", "<a></b>", "<a x='1' x='2'/>", "<a x='1'y='2'/>", "<a x='<'/>", "<a>]]></a>", "<a><!--a--b--></a>", "<a><!--a---></a>", "<a>&#0;</a>", "<a>&#xD800;</a>", "<a>&#1114112;</a>", "<a>&#999999999999999999999;</a>", "<a>&#X41;</a>", "<a>\u{0}</a>", "<a>\u{ffff}</a>", "<a/><?XML?>", "<![CDATA[x]]><a/>", "<1a/>", "<×/>", "<a? >", "&#32;<a/>", "<a/>&#10;", "<?xml version='&#49;.0'?><a/>", "<a x=unquoted/>", "<a x='&amp'/>", "<a>&#;</a>", "<a>&#x;</a>"] { assert (try data.xml.decode(bad)).is_err() }
+    assert (try data.xml.decode("<!DOCTYPE a SYSTEM 'file:///never-read'><a/>")).err() == .Some(Error.UnsupportedXml(0))
+    assert (try data.xml.decode("<a>&unknown;</a>")).err() == .Some(Error.UnsupportedXml(3))
+    assert (try data.xml.decode("<![CDAT")).err() == .Some(Error.UnsupportedXml(0))
+    assert (try data.xml.decode("\u{a0}<a/>")).is_err()
+    assert (try data.xml.decode("<a/>\u{85}")).is_err()
+    let complete = "<root x='&amp;'><child/></root>"
+    for end in 0..complete.len() { assert (try data.xml.decode(complete[0..end].clone())).is_err() }
+}
+
+test "XML version profiles and restricted character references" {
+    assert (try data.xml.validate("<a/>", .V1_1)).err() == .Some(Error.XmlVersionMismatch { expected: "1.1", declared: "1.0" })
+    assert (try data.xml.validate("", .V1_1)).err() == .Some(Error.XmlVersionMismatch { expected: "1.1", declared: "1.0" })
+    assert (try data.xml.validate("<?xml version='1.1'?><a/>", .V1_0)).err() == .Some(Error.XmlVersionMismatch { expected: "1.0", declared: "1.1" })
+    assert (try data.xml.validate("<?xml version='1.2'?><a/>", .V1_1)).err() == .Some(Error.UnsupportedXmlVersion("1.2"))
+    data.xml.validate("<?xml version='1.1'?><a>&#1;</a>", .V1_1)?
+    assert (try data.xml.validate("<?xml version='1.1'?><a>\u{7f}</a>", .V1_1)).is_err()
+    assert data.xml.decode_version("<?xml version='1.1'?><a>\r\u{85}\u{85}\u{2028}</a>", .V1_1)?.root == .Element { name: "a", attributes: [], children: [data.xml.Node.Text("\n\n\n")] }
+    assert data.xml.format_version("<?xml version='1.1'?><a x='&#x1;&#x85;'>&#x2028;</a>", .V1_1)? == "<?xml version=\"1.1\" encoding=\"UTF-8\"?><a x=\"&#1;&#133;\">&#8232;</a>"
+    assert (try data.xml.validate("<?xml version='1.1'\u{85}?><a/>", .V1_1)).is_err()
+    let text = ""
+    for _ in 0..128 { text = "<a>${text}</a>" }
+    let _ = data.xml.decode(text)?
+    assert (try data.xml.decode("<a>${text}</a>")).err() == .Some(Error.TooDeep)
+}
+
+test "XML constructed trees reject markup injection and unroundtrippable comments" {
+    let good = data.xml.decode("<root key='value'>text</root>")?
+    assert data.xml.decode(data.xml.encode(good)?)? == good
+    for root in [data.xml.Node.Element { name: "a><injected", attributes: [], children: [] }, data.xml.Node.Element { name: "a", attributes: [], children: [data.xml.Node.Comment("--")] }, data.xml.Node.Element { name: "a", attributes: [], children: [data.xml.Node.Instruction { target: "go\tbad", data: "" }] }] {
+        assert (try data.xml.encode(data.xml.Document { root: root.clone(), declaration: false, before: [], after: [] })).is_err()
+    }
+}

@@ -1,0 +1,62 @@
+namespace data.highlight
+
+@derive(Copy, Eq)
+pub enum Kind { Key, String, Number, Boolean, Null, Comment, Punctuation, Tag, Attribute, Plain }
+
+@derive(Eq)
+pub struct Token { pub kind: Kind, pub text: str }
+
+/// Tokens are raw source, not safe terminal output. Always render untrusted tokens before printing.
+pub fn render(tokens: Vec<Token>, colour: bool) -> str {
+    let out = ""
+    for token in tokens {
+        let text = layout(token.text)
+        let code = match token.kind {
+            .Key | .Attribute => "36", .String => "32", .Number => "33", .Boolean | .Null => "35",
+            .Comment => "90", .Tag => "34", .Punctuation | .Plain => "",
+        }
+        if colour && !code.is_empty() && !text.is_empty() { out.push("\u{1b}[${code}m${text}\u{1b}[0m") }
+        else { out.push(text) }
+    }
+    out
+}
+
+/// Escape C0, DEL and C1 terminal controls, leaving document tabs and line endings literal.
+pub fn layout(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let at = 0u64
+    while at < text.len() {
+        let c = text.byte(at)
+        let control = if c == 194 && at + 1 < text.len() && text.byte(at + 1) >= 128 && text.byte(at + 1) <= 159 { text.byte(at + 1) } else { c }
+        if control == 127 || control >= 128 && control <= 159 && c == 194 || control < 32 && control != 9 && control != 10 && control != 13 {
+            out.push_str("\\u00")
+            out.push_byte(std.enc.hex_digit_lower(control.to_u64() >> 4))
+            out.push_byte(std.enc.hex_digit_lower(control.to_u64() & 15))
+            at += if c == 194 { 2 } else { 1 }
+        } else {
+            out.push_byte(c)
+            at += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn token(source: str, start: u64, end: u64, kind: Kind) -> Token { Token { kind, text: source[start..end].clone() } }
+
+pub fn until(source: str, start: u64, stops: str) -> u64 {
+    let at = start
+    while at < source.len() {
+        let c = source.byte(at)
+        let stop = false
+        for i in 0..stops.len() { if c == stops.byte(i) { stop = true } }
+        if stop { break }
+        at += 1
+    }
+    at
+}
+
+pub fn starts(source: str, at: u64, word: str) -> bool {
+    if at > source.len() || word.len() > source.len() - at { return false }
+    for i in 0..word.len() { if source.byte(at + i) != word.byte(i) { return false } }
+    true
+}

@@ -1,0 +1,13 @@
+namespace repro;
+
+trait Key<K> { fn key(s: Self) -> K from {}; }
+struct Cursor<K, V> { map: Map<K, V> }
+impl<K: std.Clone + std.Storable, V> Key<K> for Cursor<K, V> {
+    fn key(s: Self) -> K { s.map.keys_view()[0].clone() }
+}
+test "owned generic map key" {
+    let map: Map<str, i64> = Map.new()
+    map.insert("key", 1)
+    let cursor = Cursor { map: move map }
+    assert Key.key(cursor) == "key"
+}

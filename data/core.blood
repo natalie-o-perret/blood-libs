@@ -1,0 +1,138 @@
+namespace data.core
+
+@derive(Eq)
+pub enum EncodingError {
+    InvalidNumber { token: str },
+    TooDeep,
+}
+
+pub const MAX_DEPTH: u64 = 128
+
+/// Checks every stored value, including shadowed and unmatched object members, without copying.
+pub fn check_depth(value: std.json.Value) fails { data.traversal.Error } {
+    check_at(value, 0)?
+}
+
+priv fn check_at(value: std.json.Value, depth: u64) fails { data.traversal.Error } {
+    match value {
+        .List { items } => {
+            if depth >= MAX_DEPTH { fail data.traversal.Error.TooDeep }
+            for at in 0..items.len() { check_at(items[at], depth + 1)? }
+        },
+        .Object { values, .. } => {
+            if depth >= MAX_DEPTH { fail data.traversal.Error.TooDeep }
+            for at in 0..values.len() { check_at(values[at], depth + 1)? }
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } => {},
+    }
+}
+
+/// Disposes of an owned tree without recursive destruction, even beyond MAX_DEPTH.
+pub fn discard(move value: std.json.Value) {
+    let pending = std.buf.new<std.json.Value>()
+    pending.push(move value)
+    while pending.len() > 0 {
+        let next = pending.pop()
+        match move next {
+            .List { items } => {
+                while items.len() > 0 { pending.push(move items.pop()) }
+            },
+            .Object { values, .. } => {
+                while values.len() > 0 { pending.push(move values.pop()) }
+            },
+            .Null | .Bool { .. } | .Number { .. } | .Str { .. } => {},
+        }
+    }
+}
+
+// Match Roc dictionaries: last duplicate wins, then raw UTF-8 lexical order.
+pub fn keys(value: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if value is .Object { keys, values } {
+        let seen = Set.new<str>()
+        for at in 0..std.num.min(keys.len(), values.len()) {
+            if seen.insert(keys[at].clone()) { out.push(keys[at].clone()) }
+        }
+    }
+    out.sort()
+    out
+}
+
+/// Copies only a depth-checked selected subtree, or returns null for a missing key.
+pub fn field(value: std.json.Value, key: str) -> std.json.Value fails { data.traversal.Error } {
+    if value.get_view(key) is .Some(child) { check_depth(child)? }
+    field_bounded(value, key)
+}
+
+priv fn field_bounded(value: std.json.Value, key: str) -> std.json.Value {
+    value.get(key) ?? std.json.Value.Null
+}
+
+/// Validates children at depth one before copying any part of the list.
+pub fn list(items: Vec<std.json.Value>) -> std.json.Value fails { data.traversal.Error } {
+    for item in items { check_at(item, 1)? }
+    let out = std.buf.new<std.json.Value>()
+    for item in items { out.push(item.clone()) }
+    .List { items: move out }
+}
+
+/// Includes the new object in the depth bound, even for overwritten members.
+pub fn object(fields: Vec<(str, std.json.Value)>) -> std.json.Value fails { data.traversal.Error } {
+    for field in fields { check_at(field.1, 1)? }
+    let sorted = fields.clone()
+    sorted.sort_by { left, right => std.text.cmp(left.0, right.0) }
+    let out = std.json.object()
+    for field in sorted { out.push(field.0, field.1) }
+    out.finish()
+}
+
+pub fn kind(value: std.json.Value) -> str {
+    match value {
+        .Null => "null",
+        .Bool { .. } => "boolean",
+        .Number { .. } => "number",
+        .Str { .. } => "string",
+        .List { .. } => "array",
+        .Object { .. } => "object",
+    }
+}
+
+pub fn truthy(value: std.json.Value) -> bool {
+    value != std.json.Value.Null && value != std.json.Value.Bool { value: false }
+}
+
+pub fn number(text: str) -> std.json.Value {
+    .Number { value: std.json.Number { text: text.clone() } }
+}
+
+pub fn encode(value: std.json.Value) -> str fails { EncodingError } {
+    try { check_depth(value)? } catch {
+        data.traversal.Error.TooDeep => fail EncodingError.TooDeep,
+    }
+    std.json.encode(canonical(value, 0)?)
+}
+
+priv fn canonical(value: std.json.Value, depth: u64) -> std.json.Value fails { EncodingError } {
+    match value {
+        .Number { value: number } => {
+            let parsed = try { std.json.decode<std.json.Number>(number.text)? } catch {
+                std.json.Bad { .. } => fail EncodingError.InvalidNumber { token: number.text.clone() },
+            }
+            if parsed.text != number.text { fail EncodingError.InvalidNumber { token: number.text.clone() } }
+            value.clone()
+        },
+        .List { items } => {
+            if depth >= MAX_DEPTH { fail EncodingError.TooDeep }
+            let out = std.buf.new<std.json.Value>()
+            for at in 0..items.len() { out.push(canonical(items[at], depth + 1)?) }
+            .List { items: move out }
+        },
+        .Object { .. } => {
+            if depth >= MAX_DEPTH { fail EncodingError.TooDeep }
+            let out = std.json.object()
+            for key in keys(value) { out.push(key, canonical(field_bounded(value, key), depth + 1)?) }
+            out.finish()
+        },
+        .Null | .Bool { .. } | .Str { .. } => value.clone(),
+    }
+}

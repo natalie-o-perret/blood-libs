@@ -1,0 +1,35 @@
+namespace data.toml
+
+/// Bind the exact-number Roc subset to a std.Json type. Full TOML uses native toml.Value accessors.
+pub fn decode_as<T: std.Json>(text: str) -> T fails { data.codec.Error, std.json.Bad } {
+    std.json.decode<T>(data.json.encode(decode(text)?)?)?
+}
+
+pub fn decode_as_version<T: std.Json>(text: str, version: Version) -> T fails { data.codec.Error, std.json.Bad } {
+    std.json.decode<T>(data.json.encode(decode_version(text, version)?)?)?
+}
+
+/// Encode JSON-shaped records as TOML. Null and integers outside i64 fail, as in encode.
+pub fn encode_as<T: std.Json>(value: T) -> str fails { data.codec.Error } {
+    encode(data.json.decode(std.json.encode(value))?)?
+}
+
+namespace data.yaml
+
+/// Bind the versioned Roc subset to a std.Json type, without changing its validation contract.
+pub fn decode_as<T: std.Json>(text: str) -> T fails { data.codec.Error, std.json.Bad } {
+    std.json.decode<T>(data.json.encode(decode(text)?)?)?
+}
+
+pub fn decode_as_version<T: std.Json>(text: str, version: Version) -> T fails { data.codec.Error, std.json.Bad } {
+    std.json.decode<T>(data.json.encode(decode_version(text, version)?)?)?
+}
+
+/// JSON-style flow YAML is valid YAML, not the Go encoder's two-space block layout.
+pub fn encode_as<T: std.Json>(value: T) -> str fails { data.codec.Error } {
+    encode(data.json.decode(std.json.encode(value))?)?
+}
+
+pub fn encode_as_version<T: std.Json>(value: T, version: Version) -> str fails { data.codec.Error } {
+    encode_version(data.json.decode(std.json.encode(value))?, version)?
+}

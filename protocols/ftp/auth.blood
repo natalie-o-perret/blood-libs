@@ -1,0 +1,21 @@
+namespace ftp.server
+
+/// Override this service to authenticate through another identity provider.
+pub shareable service Auth {
+    fn authenticate(config: Config, name: str, password: str) -> Option<ftp.fs.User> fails { ftp.Error }
+}
+
+pub layer StaticAuth: Auth {
+    fn authenticate(config: Config, name: str, password: str) -> Option<ftp.fs.User> fails { ftp.Error } {
+        if password.is_empty() { return .None }
+        if config.anonymous && std.text.eq_ignore_ascii_case(name, "anonymous") { return .Some(ftp.fs.User { name: name.clone() }) }
+        for account in config.accounts {
+            if std.text.eq_ignore_ascii_case(name, account.name) && password == account.password {
+                let user = ftp.fs.User { name: account.name.clone(), home: account.home.clone() }
+                let _checked = ftp.fs.scoped(user, "/")?
+                return .Some(move user)
+            }
+        }
+        .None
+    }
+}

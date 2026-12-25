@@ -1,0 +1,21 @@
+namespace torrent.fixture
+
+pub fn dict(keys: Vec<str>, values: Vec<torrent.bencode.Value>) -> torrent.bencode.Value {
+    let bytes = Vec.new<Vec<u8>>()
+    for key in keys { bytes.push(std.bytes.of_str(key)) }
+    .Dict { keys: move bytes, values: values.clone() }
+}
+
+pub fn meta(data: [u8], piece_length: u64, tracker: str = "http://127.0.0.1/announce") -> torrent.metainfo.MetaInfo fails { torrent.Error } {
+    let hashes = Vec.new<u8>()
+    let at = 0u64
+    while at < data.len() {
+        let end = std.num.min(at + piece_length, data.len())
+        for b in std.crypto.sha1(data[at..end]) { hashes.push(b) }
+        at = end
+    }
+    let info = dict(["name", "pieces", "length", "piece length"], [
+        torrent.bencode.text("payload.bin"), .Bytes(move hashes), .Integer(data.len().to_i64()), .Integer(piece_length.to_i64()),
+    ])
+    torrent.metainfo.read(torrent.bencode.encode(dict(["info", "announce"], [move info, torrent.bencode.text(tracker)]))?)?
+}

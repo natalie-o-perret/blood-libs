@@ -1,0 +1,73 @@
+namespace data.xml_highlight
+
+pub fn tokens(source: str) -> Vec<data.highlight.Token> fails { data.codec.Error } { tokens_version(source, .V1_0)? }
+
+pub fn tokens_version(source: str, version: data.xml.Version) -> Vec<data.highlight.Token> fails { data.codec.Error } {
+    data.xml.validate(source, version)?
+    let out: Vec<data.highlight.Token> = []
+    let at = 0u64
+    let mode = 0u8
+    while at < source.len() {
+        let c = source.byte(at)
+        let end = at + 1
+        let kind: data.highlight.Kind = .Punctuation
+        if mode == 0 {
+            if data.highlight.starts(source, at, "<!--") {
+                end = (source.find_from("-->", at + 4) ?? source.len()) + 3
+                kind = .Comment
+            } else if data.highlight.starts(source, at, "<![CDATA[") {
+                end = (source.find_from("]]>", at + 9) ?? source.len()) + 3
+                kind = .String
+            } else if data.highlight.starts(source, at, "<?") {
+                end = (source.find_from("?>", at + 2) ?? source.len()) + 2
+                kind = .Tag
+            } else if c == '<' {
+                if data.highlight.starts(source, at, "</") { end += 1 }
+                mode = 1
+            } else {
+                kind = .Plain
+                end = data.highlight.until(source, at, "<")
+            }
+        } else if mode == 1 {
+            end = name_end(source, at, version)
+            kind = .Tag
+            mode = 2
+        } else if c == '>' { mode = 0 }
+        else if c == '/' || c == '=' { }
+        else if c == '"' || c == '\'' {
+            end = data.highlight.until(source, at + 1, if c == '"' { "\"" } else { "'" }) + 1
+            kind = .String
+        } else if space_width(source, at, version) > 0 {
+            kind = .Plain
+            end = at
+            while space_width(source, end, version) > 0 { end += space_width(source, end, version) }
+        } else {
+            kind = .Attribute
+            end = name_end(source, at, version)
+        }
+        out.push(data.highlight.token(source, at, end, kind))
+        at = end
+    }
+    out
+}
+
+priv fn space_width(source: str, at: u64, version: data.xml.Version) -> u64 {
+    if at == source.len() { return 0 }
+    if std.json.is_ws(source.byte(at)) { return 1 }
+    if version == .V1_1 && data.highlight.starts(source, at, "\u{85}") { return 2 }
+    if version == .V1_1 && data.highlight.starts(source, at, "\u{2028}") { return 3 }
+    0
+}
+
+priv fn name_end(source: str, start: u64, version: data.xml.Version) -> u64 {
+    let at = start
+    while at < source.len() && space_width(source, at, version) == 0 {
+        let c = source.byte(at)
+        if c == '/' || c == '>' || c == '=' { break }
+        at += 1
+    }
+    at
+}
+
+pub fn render(source: str, colour: bool) -> str fails { data.codec.Error } { render_version(source, .V1_0, colour)? }
+pub fn render_version(source: str, version: data.xml.Version, colour: bool) -> str fails { data.codec.Error } { data.highlight.render(tokens_version(source, version)?, colour) }

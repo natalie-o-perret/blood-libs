@@ -1,0 +1,61 @@
+namespace irc.apps.ircx
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let ok: Option<()> = try run()
+        if ok.is_some() { 0 } else { std.sys.Stdio.eprintln("XDCC download failed. Check arguments, credentials, offer and destination."); 1 }
+    }
+}
+
+priv fn run() needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Fs }
+    fails { irc.Error, std.sys.IoError, std.os.Errno } {
+    let args = std.os.args()
+    if args.len() != 5 || !irc.valid_nick(args[2]) { fail irc.Error.InvalidConfig }
+    let pack = irc.dcc.uint(args[3])?
+    if pack == 0 { fail irc.Error.InvalidConfig }
+    let password = std.sys.Env.var("IRC_PASSWORD") ?? ""
+    if !irc.config.valid_token(password) { fail irc.Error.InvalidConfig }
+    let started = irc.client.start(irc.client.Config { nick: args[1].clone(), user: args[1].clone(), real_name: args[1].clone(), password })?
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(irc.config.port(args[0])?), .Some(std.os.Timespec { sec: 2, nsec: 0 }))?
+    let connection = irc.transport.open(move fd)?
+    defer irc.transport.close(move connection)
+    for line in started.send { connection.queue(line)? }
+    let state = started.state.clone()
+    let requested = false
+    let start = std.sys.Clock.now()
+    while std.sys.Clock.now() - start < 30000000000 {
+        connection.flush()?
+        let received = connection.receive()?
+        if received.eof { fail irc.Error.Closed }
+        for raw in received.lines {
+            let result = irc.client.receive(state, raw)?
+            state = result.state.clone()
+            for line in result.send { connection.queue(line)? }
+            if state.phase == .Closed { fail irc.Error.Closed }
+            if state.phase == .Ready && !requested {
+                connection.queue(irc.line("PRIVMSG", [args[2].clone(), irc.xdcc.request(pack)])?)?
+                requested = true
+            }
+            let msg = irc.read(raw)?
+            let from_bot = match msg.prefix { .Some(source) => irc.key(source.nick) == irc.key(args[2]), .None => false }
+            if requested && from_bot && msg.command == "PRIVMSG" && irc.key(msg.param(0)) == irc.key(state.nick) {
+                let ctcp: Option<irc.ctcp.Command> = try irc.ctcp.decode(msg.trailing())
+                if ctcp is .Some(command) {
+                    if command.command == "DCC" && command.args.starts_with("SEND ") {
+                        let offer = irc.dcc.parse_send(command.args[5..command.args.len()])?
+                        if offer.host != "127.0.0.1" && offer.host != "::1" { fail irc.Error.InvalidHost }
+                        let payload = irc.dcc.download(offer, 67108864, 60000000000)?
+                        let file = std.sys.Fs.open(args[4], .CreateNew)?
+                        defer { let _ = try std.sys.Fs.close(move file) }
+                        std.sys.Fs.write_all(file, payload)?
+                        std.sys.Fs.sync(file, .Stable)?
+                        std.sys.Stdio.write_out(std.bytes.of_str("SAVED ${payload.len()} bytes\n"))?
+                        return
+                    }
+                }
+            }
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 5000000 })
+    }
+    fail std.sys.IoError { kind: .TimedOut, path: "XDCC offer" }
+}

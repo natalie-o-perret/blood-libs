@@ -1,0 +1,15 @@
+namespace irc.ctcp
+
+@derive(Eq)
+pub struct Command { command: str, args: str }
+
+pub fn encode(command: str, args: str) -> str {
+    if args.is_empty() { "\x01${command}\x01" } else { "\x01${command} ${args}\x01" }
+}
+
+pub fn decode(text: str) -> Command from {} fails { irc.Error } {
+    if text.len() < 2 || text.byte(0) != 1 || text.byte(text.len() - 1) != 1 { fail irc.Error.Malformed }
+    let body = text[1..text.len() - 1]
+    let space = body.find(" ") ?? body.len()
+    Command { command: irc.upper(body[0..space]), args: if space < body.len() { body[space + 1..body.len()].clone() } else { "" } }
+}

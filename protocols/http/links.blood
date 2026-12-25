@@ -1,0 +1,76 @@
+namespace http_helpers.links
+
+@derive(Eq)
+pub struct Link { uri: str, relations: Vec<str> }
+
+pub fn parse(text: str) -> Vec<Link> fails { http_helpers.Error } {
+    if text.len() > http_helpers.MAX_INPUT { fail .TooLarge }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if (b < 32 && b != 9) || b == 127 { fail .InvalidLink }
+    }
+    let out: Vec<Link> = []
+    for part in split(text, 44)? {
+        if !part.starts_with("<") { fail .InvalidLink }
+        let end = part.find(">") ?? 0
+        if end == 0 { fail .InvalidLink }
+        let tail = part[end + 1..part.len()].trim()
+        if !tail.is_empty() && !tail.starts_with(";") { fail .InvalidLink }
+        let relations: Vec<str> = []
+        let seen_rel = false
+        for parameter in split(tail, 59)? {
+            if !parameter.is_empty() {
+                let at = parameter.find("=") ?? parameter.len()
+                let key = parameter[0..at].trim()
+                if key.is_empty() { fail .InvalidLink }
+                if std.text.eq_ignore_ascii_case(key, "rel") {
+                    if seen_rel || at == parameter.len() { fail .InvalidLink }
+                    seen_rel = true
+                    let value = unquote(parameter[at + 1..parameter.len()].trim())?
+                    for rel in value.split(" ") { if !rel.is_empty() { relations.push(rel.clone()) } }
+                }
+            }
+        }
+        out.push(Link { uri: part[1..end].clone(), relations: move relations })
+    }
+    out
+}
+
+priv fn unquote(text: str) -> str fails { http_helpers.Error } {
+    if !text.starts_with("\"") { return text.clone() }
+    if text.len() < 2 || !text.ends_with("\"") { fail .InvalidLink }
+    let out = std.bytes.Bytes.new()
+    let escaped = false
+    for i in 1..text.len() - 1 {
+        let b = text.byte(i)
+        if escaped { out.push_byte(b); escaped = false }
+        else if b == 92 { escaped = true }
+        else if b == 34 { fail .InvalidLink }
+        else { out.push_byte(b) }
+    }
+    if escaped { fail .InvalidLink }
+    out.to_str() ?? ""
+}
+
+priv fn split(text: str, delimiter: u8) -> Vec<str> fails { http_helpers.Error } {
+    let out: Vec<str> = []
+    let angle = false
+    let quote = false
+    let escaped = false
+    let start: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if escaped { escaped = false }
+        else if b == 92 && quote { escaped = true }
+        else if b == 34 && !angle { quote = !quote }
+        else if b == 60 && !quote { if angle { fail .InvalidLink }; angle = true }
+        else if b == 62 && !quote { if !angle { fail .InvalidLink }; angle = false }
+        else if b == delimiter && !angle && !quote {
+            out.push(text[start..i].trim())
+            start = i + 1
+        }
+    }
+    if angle || quote || escaped { fail .InvalidLink }
+    if start < text.len() { out.push(text[start..text.len()].trim()) }
+    out
+}

@@ -1,0 +1,2 @@
+namespace ftp.probe
+pub fn reuse(config: tls.ClientConfig) -> bool { config.session_cache.is_some() }

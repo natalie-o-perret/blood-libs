@@ -1,0 +1,188 @@
+namespace ftp
+
+priv layer PartialAppend(external: str): std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Fs.write_all(fd, bytes[0..2])?
+        let other = std.sys.Fs.open(external, .Append)?
+        defer std.sys.Fs.close_quiet(move other)
+        std.sys.Fs.write_all(other, b"external|")?
+        fail std.sys.io(.Other { code: std.os.EIO }, "injected after a partial append")
+    }
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } { assert false }
+    ..
+}
+
+priv layer CancelAppend(move source: std.tasks.CancelSource, external: str): std.sys.Fs needs { std.sys.Fs, std.tasks.Tasks } {
+    defer release_append_source(move source)
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Fs.write_all(fd, bytes)?
+        {
+            let other = std.sys.Fs.open(external, .Append)?
+            defer std.sys.Fs.close_quiet(move other)
+            std.sys.Fs.write_all(other, b"external|")?
+        }
+        source.cancel()
+        let cancelled = try { std.tasks.sleep(std.time.seconds(5))?; false } catch { std.tasks.Cancelled {} => true }
+        assert cancelled
+    }
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } { assert false }
+    ..
+}
+
+priv fn release_append_source(move source: std.tasks.CancelSource) { source.close() }
+
+test "APPE cancellation after a chunk keeps partial and concurrent bytes" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("ftp-append-chunk")?
+        defer temp.close()?
+        let path = "${temp.path()}/file"
+        std.sys.Fs.write(path, std.bytes.of_str("seed|"))?
+        let disk = fs.Disk.open(temp.path(), 32768)?
+        defer disk.close()
+        let body = std.bytes.of_str(std.text.repeat("x", 20000))
+        let source = std.tasks.CancelSource.new()
+        defer source.close()
+        let rejected = scope {
+            let boundary = std.tasks.scope_token()
+            let watcher = fork { source.token().wait(); boundary.cancel() }
+            let stop = source.share()
+            let result = provide { CancelAppend(move stop, path) } {
+                let result: Option<()> = try disk.put(fs.User { name: "test" }, "/file", body, true, std.sys.Clock.wall())
+                result.is_none()
+            }
+            std.tasks.Task.join_ok(move watcher)
+            result
+        }
+        assert rejected
+        assert std.sys.Fs.read_text(path)? == "seed|${std.text.repeat("x", 16384)}external|"
+    }
+}
+
+test "APPE partial failure never truncates another writer" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("ftp-append-partial")?
+        defer temp.close()?
+        let path = "${temp.path()}/file"
+        let disk = fs.Disk.open(temp.path(), 32)?
+        defer disk.close()
+        std.sys.Fs.write(path, std.bytes.of_str("seed|"))?
+        let failed = provide { PartialAppend(path) } {
+            let result: Option<()> = try disk.put(fs.User { name: "test" }, "/file", b"12rest", true, std.sys.Clock.wall())
+            result.is_none()
+        }
+        assert failed
+        assert std.sys.Fs.read_text(path)? == "seed|12external|"
+    }
+}
+
+test "APPE cancellation before writing leaves the inode and data intact" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("ftp-append-cancel")?
+        defer temp.close()?
+        let path = "${temp.path()}/file"
+        std.sys.Fs.write(path, std.bytes.of_str("seed|"))?
+        let before = std.sys.Fs.stat(path)?.file_id()
+        let disk = fs.Disk.open(temp.path(), 32)?
+        defer disk.close()
+        let rejected = scope {
+            std.tasks.scope_token().cancel()
+            let result: Option<()> = try disk.put(fs.User { name: "test" }, "/file", b"rejected|", true, std.sys.Clock.wall())
+            result.is_none()
+        }
+        assert rejected
+        assert std.sys.Fs.read_text(path)? == "seed|"
+        assert std.sys.Fs.stat(path)?.file_id() == before
+    }
+}
+
+test "disk backend pins roots, confines user homes and refuses symlink traversal" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("ftp-disk")?
+        defer temp.close()?
+        let root = temp.path()
+        std.sys.Fs.create_dir("${root}/alice")?
+        std.sys.Fs.create_dir("${root}/bob")?
+        std.sys.Fs.create_dir("${root}/outside")?
+        std.sys.Fs.write("${root}/outside/secret", std.bytes.of_str("untouched"))?
+        std.sys.Fs.symlink("${root}/outside", "${root}/alice/link")?
+        std.sys.Fs.symlink("${root}/outside/secret", "${root}/alice/leaf")?
+        let disk = fs.Disk.open(root, 32)?
+        defer disk.close()
+        let alice = fs.User { name: "alice", home: "alice" }
+        let bob = fs.User { name: "bob", home: "bob" }
+        disk.put(alice, "/a", b"hello", false, std.sys.Clock.wall())?
+        {
+            let fd = std.sys.Fs.open("${root}/alice/a", .ReadWrite)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.set_file_mode(fd, 416)?
+        }
+        disk.put(alice, "/a", b"!", true, std.sys.Clock.wall())?
+        assert std.sys.Fs.stat("${root}/alice/a")?.mode & 511 == 416
+        assert std.bytes.eq(disk.read(alice, "/a", 32)?, b"hello!")
+        let missing: Option<Vec<u8>> = try disk.read(bob, "/a", 32)
+        assert missing.is_none()
+        for path in ["/link/secret", "/leaf"] {
+            let escaped: Option<Vec<u8>> = try disk.read(alice, path, 32)
+            assert escaped.is_none()
+        }
+        let changed: Option<()> = try disk.put(alice, "/link/secret", b"changed", false, std.sys.Clock.wall())
+        assert changed.is_none()
+        let changed_leaf: Option<()> = try disk.put(alice, "/leaf", b"changed", false, std.sys.Clock.wall())
+        assert changed_leaf.is_none()
+        assert std.sys.Fs.read_text("${root}/outside/secret")? == "untouched"
+        let oversized: Option<()> = try disk.put(alice, "/a", std.bytes.of_str(std.text.repeat("x", 33)), false, std.sys.Clock.wall())
+        assert oversized.is_none()
+        assert std.bytes.eq(disk.read(alice, "/a", 32)?, b"hello!")
+        disk.mkdir(alice, "/dir", std.sys.Clock.wall())?
+        disk.mkdir(alice, "/nested/child", std.sys.Clock.wall())?
+        assert disk.stat(alice, "/nested/child")?.directory
+        disk.remove(alice, "/nested/child", true)?
+        disk.remove(alice, "/nested", true)?
+        disk.rename(alice, "/a", "/dir/b")?
+        assert disk.stat(alice, "/dir/b")?.size == 6
+        assert disk.list(alice, "/dir")?.len() == 1
+        disk.remove(alice, "/dir/b", false)?
+        disk.remove(alice, "/dir", true)?
+    }
+}
+
+test "disk backend honours filesystem layers that deny native child mutations" {
+    provide { std.sys.MemFs, std.os.Libc } {
+        std.sys.Fs.make_dir_all("/virtual-ftp-root")?
+        let opened: Option<fs.Disk> = try fs.Disk.open("/virtual-ftp-root")
+        match move opened { .Some(disk) => { disk.close(); assert false }, .None => () }
+    }
+}
+
+test "bounded supervisor runs concurrent protected disk sessions" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("ftp-supervisor")?
+        defer temp.close()?
+        let root = temp.path()
+        std.sys.Fs.create_dir("${root}/one")?
+        std.sys.Fs.create_dir("${root}/two")?
+        let disk = fs.Disk.open(root)?
+        let state = std.sync.Shared.new_mutex(move disk)
+        errdefer fs.release_disk(move state)
+        let listener = server.listen(std.sys.SocketAddr.localhost(0))?
+        errdefer std.sys.Net.close_quiet(move listener)
+        let address = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+        let source = std.tasks.CancelSource.new()
+        defer source.close()
+        let config = server.Config {
+            accounts: [server.Account { name: "alice", password: "test-password", home: "one" }, server.Account { name: "bob", password: "test-password", home: "two" }],
+            tls_server: .Some(server_identity()?), implicit_tls: true, timeout_ms: 5000,
+        }
+        provide { fs.DiskBackend(move state), server.StaticAuth } {
+            let result = scope {
+                let first = fork { run_client(address, 2) }
+                let second = fork { run_client(address, 2, "bob") }
+                let report = server.serve(move listener, move config, source.token(), 2, 2) ?? server.Report { completed: 0, failed: 2 }
+                (report, std.tasks.Task.join_ok(move first), std.tasks.Task.join_ok(move second))
+            }
+            if result.1 != "" || result.2 != "" { dbg(result.clone()) }
+            assert result.0.completed == 2 && result.0.failed == 0
+            assert result.1 == "" && result.2 == ""
+        }
+    }
+}

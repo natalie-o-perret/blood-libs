@@ -1,0 +1,8 @@
+Package {
+    name: "api_docs_example"
+    entry: "api_docs_example.main"
+    deps: [
+        Dep { name: "api_docs", source: .Path { path: "../.." }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

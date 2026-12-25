@@ -1,0 +1,193 @@
+namespace data.toml
+
+@derive(Copy, Eq)
+pub enum Version { V1_0, V1_1 }
+
+priv fn spec(version: Version) -> toml.Spec { if version == .V1_0 { .V1_0 } else { .V1_1 } }
+
+/// Configuration subset: no dates, special floats, multiline strings or arrays of tables.
+pub fn decode(text: str) -> std.json.Value fails { data.codec.Error } { decode_version(text, .V1_0)? }
+
+pub fn decode_version(text: str, version: Version) -> std.json.Value fails { data.codec.Error } {
+    let doc = try { toml.parse_cst_bytes_with(text, spec(version))? } catch {
+        toml.Error { offset, msg, .. } => {
+            if msg.contains("deep") { return decode_deep(text, version)? }
+            if msg.contains("range") { fail range_error(text, offset, msg.contains("integer")) }
+            fail data.codec.Error.InvalidToml(offset)
+        },
+    }
+    let root = std.json.object().finish()
+    for section in doc.sections {
+        if section.kind == .ArrayTable { fail data.codec.Error.UnsupportedToml(section.start_offset) }
+        let prefix: Vec<str> = []
+        for key in section.header_keys { prefix.push(key.name.clone()) }
+        if !prefix.is_empty() { root = insert(root, prefix, 0, std.json.object().finish(), true)? }
+        for item in section.items {
+            if item is .Entry(entry) {
+                let path = prefix.clone()
+                for key in entry.keys { path.push(key.name.clone()) }
+                let value = read_value(text, entry.value, version, path.len())?
+                root = insert(root, path, 0, value, false)?
+            }
+        }
+    }
+    data.json.canonical(root, 0)?
+}
+
+priv fn range_error(text: str, offset: u64, integer: bool) -> data.codec.Error {
+    let start = std.num.min(offset, text.len())
+    while start > 0 {
+        let c = text.byte(start - 1)
+        if std.json.is_ws(c) || c == '=' || c == '[' || c == '{' || c == ',' { break }
+        start -= 1
+    }
+    if integer {
+        let end = data.highlight.until(text, start, " \t\r\n,]}#")
+        let token = text[start..end].clone()
+        let clean = token.replace("_", "")
+        let base = if clean.starts_with("0x") { 16u8 } else if clean.starts_with("0o") { 8u8 } else if clean.starts_with("0b") { 2u8 } else { 10u8 }
+        for at in 0..token.len() {
+            if token.byte(at) == '_' {
+                if at == 0 || at + 1 == token.len() || (std.enc.hex_nibble(token.byte(at - 1)) ?? 255) >= base || (std.enc.hex_nibble(token.byte(at + 1)) ?? 255) >= base { return .InvalidToml(start + at) }
+            }
+        }
+        if base == 10 {
+            let normal = if clean.starts_with("+") { clean[1..clean.len()].clone() } else { clean.clone() }
+            if !data.json.is_number(normal) { return .InvalidToml(start) }
+        } else {
+            for at in 2..clean.len() { if (std.enc.hex_nibble(clean.byte(at)) ?? 255) >= base { return .InvalidToml(start) } }
+        }
+    }
+    .UnsupportedToml(start)
+}
+
+pub fn validate(text: str, version: Version) fails { data.codec.Error } { let _ = decode_version(text, version)? }
+
+priv fn read_value(text: str, node: toml.CstValue, version: Version, depth: u64) -> std.json.Value fails { data.codec.Error } {
+    match node {
+        .Scalar(span) => {
+            let raw = text[span.start..span.end].clone()
+            if raw.starts_with("\"\"\"") || raw.starts_with("'''") { fail data.codec.Error.UnsupportedToml(span.start) }
+            if raw.starts_with("\"") || raw.starts_with("'") {
+                let parsed = try { toml.parse_with("x = ${raw}", spec(version))? } catch {
+                    toml.Error { .. } => fail data.codec.Error.InvalidToml(span.start),
+                }
+                let .Some(s) = parsed.get_str("x") else { fail data.codec.Error.InvalidToml(span.start) }
+                return .Str(s)
+            }
+            if raw == "true" || raw == "false" { return .Bool(raw == "true") }
+            let clean = raw.replace("_", "")
+            let clean = if clean.starts_with("+") { clean[1..clean.len()].clone() } else { clean }
+            if data.json.is_number(clean) {
+                if !clean.contains(".") && !clean.contains("e") && !clean.contains("E") {
+                    try { let _ = std.num.parse_i64(clean)? } catch {
+                        std.Malformed { .. } | std.Overflow {} => fail data.codec.Error.UnsupportedToml(span.start),
+                    }
+                }
+                return data.codec.number(clean)?
+            }
+            if clean.starts_with("0x") || clean.starts_with("0o") || clean.starts_with("0b") {
+                let parsed = try { toml.parse("x = ${raw}")? } catch {
+                    toml.Error { .. } => fail data.codec.Error.UnsupportedToml(span.start),
+                }
+                let .Some(n) = parsed.get_int("x") else { fail data.codec.Error.UnsupportedToml(span.start) }
+                return std.json.Value.from_i64(n)
+            }
+            fail data.codec.Error.UnsupportedToml(span.start)
+        },
+        .Array(arr) => {
+            if depth >= 128 { fail data.codec.Error.TooDeep }
+            let out = std.buf.new<std.json.Value>()
+            for item in arr.items { out.push(read_value(text, item.value, version, depth + 1)?) }
+            .List(move out)
+        },
+        .InlineTable(table) => {
+            if depth >= 128 { fail data.codec.Error.TooDeep }
+            let out = std.json.object().finish()
+            for entry in table.entries {
+                let path: Vec<str> = []
+                for key in entry.keys { path.push(key.name.clone()) }
+                let child = read_value(text, entry.value, version, depth + path.len())?
+                out = insert(out, path, 0, child, false)?
+            }
+            out
+        },
+    }
+}
+
+priv fn insert(root: std.json.Value, path: Vec<str>, at: u64, value: std.json.Value, ensure: bool) -> std.json.Value fails { data.codec.Error } {
+    if at == path.len() { return if ensure { root.clone() } else { value.clone() } }
+    if at >= 128 { fail data.codec.Error.TooDeep }
+    let .Object { keys, values } = root else { fail data.codec.Error.InvalidToml(0) }
+    let out = std.json.object()
+    let found = false
+    for i in 0..keys.len() {
+        if keys[i] == path[at] {
+            out.push(keys[i], insert(values[i], path, at + 1, value, ensure)?)
+            found = true
+        } else { out.push(keys[i], values[i]) }
+    }
+    if !found { out.push(path[at], insert(std.json.object().finish(), path, at + 1, value, ensure)?) }
+    out.finish()
+}
+
+pub fn encode(input: std.json.Value) -> str fails { data.codec.Error } {
+    let value = try { data.json.canonical(input, 0)? } catch {
+        data.codec.Error.InvalidNumber { .. } => fail data.codec.Error.InvalidTomlValue,
+        _ => ?,
+    }
+    let .Object { keys, values } = value else { fail data.codec.Error.InvalidTomlValue }
+    let out = std.bytes.Bytes.new()
+    for i in 0..keys.len() {
+        quoted(mut out, keys[i])
+        out.push_str(" = ")
+        write_inline(values[i], 1, mut out)?
+        out.push_byte('\n')
+    }
+    if keys.len() == 0 { out.push_byte('\n') }
+    out.to_str() ?? ""
+}
+
+priv fn quoted(mut out: std.bytes.Bytes, text: str) {
+    std.json.push_str_with(mut out, text, std.json.PutStrOptions { escape_del: true })
+}
+
+priv fn write_inline(value: std.json.Value, depth: u64, mut out: std.bytes.Bytes) fails { data.codec.Error } {
+    match value {
+        .Null => fail data.codec.Error.InvalidTomlValue,
+        .Bool(flag) => out.push_str(if flag { "true" } else { "false" }),
+        .Str(s) => quoted(mut out, s),
+        .Number(n) => {
+            if !data.json.is_number(n.text) { fail data.codec.Error.InvalidTomlValue }
+            if !n.text.contains(".") && !n.text.contains("e") && !n.text.contains("E") {
+                try { let _ = std.num.parse_i64(n.text)? } catch {
+                    std.Malformed { .. } | std.Overflow {} => fail data.codec.Error.InvalidTomlValue,
+                }
+            }
+            out.push_str(n.text)
+        },
+        .List(items) => {
+            if depth >= 128 { fail data.codec.Error.TooDeep }
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_str(", ") }
+                write_inline(items[i], depth + 1, mut out)?
+            }
+            out.push_byte(']')
+        },
+        .Object { keys, values } => {
+            if depth >= 128 { fail data.codec.Error.TooDeep }
+            out.push_byte('{')
+            for i in 0..keys.len() {
+                if i > 0 { out.push_str(", ") }
+                quoted(mut out, keys[i])
+                out.push_str(" = ")
+                write_inline(values[i], depth + 1, mut out)?
+            }
+            out.push_byte('}')
+        },
+    }
+}
+
+pub fn format(text: str) -> str fails { data.codec.Error } { encode(decode(text)?)? }
+pub fn format_version(text: str, version: Version) -> str fails { data.codec.Error } { encode(decode_version(text, version)?)? }

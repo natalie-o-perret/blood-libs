@@ -1,0 +1,103 @@
+namespace sftp
+
+pub const VERSION: u32 = 3
+pub const MAX_PACKET: u64 = 16777216
+pub const MAX_DATA: u64 = 16777207
+pub const OPEN_READ: u32 = 1
+pub const OPEN_WRITE: u32 = 2
+pub const OPEN_APPEND: u32 = 4
+pub const OPEN_CREATE: u32 = 8
+pub const OPEN_TRUNCATE: u32 = 16
+pub const OPEN_EXCLUSIVE: u32 = 32
+pub const STATUS_OK: u32 = 0
+pub const STATUS_EOF: u32 = 1
+pub const STATUS_NO_SUCH_FILE: u32 = 2
+pub const STATUS_PERMISSION_DENIED: u32 = 3
+pub const STATUS_FAILURE: u32 = 4
+pub const STATUS_BAD_MESSAGE: u32 = 5
+pub const STATUS_NO_CONNECTION: u32 = 6
+pub const STATUS_CONNECTION_LOST: u32 = 7
+pub const STATUS_UNSUPPORTED: u32 = 8
+
+@derive(Copy, Eq)
+pub enum Error {
+    Incomplete,
+    InvalidLength { length: u32 },
+    TooLarge,
+    Malformed,
+    TrailingBytes,
+    UnsupportedFlags { flags: u32 },
+    UnsupportedPacket { kind: u8 },
+    InvalidOpenFlags { flags: u32 },
+    HandleTooLong,
+    InvalidUtf8,
+    UnsupportedVersion { version: u32 },
+    UnexpectedReply,
+    UnknownRequest { id: u32 },
+    NotReady,
+    Closed,
+    IdsExhausted,
+}
+
+@derive(Eq)
+pub struct Packet { kind: u8, payload: Vec<u8> }
+@derive(Eq)
+pub struct Frame { packet: Packet, consumed: u64 }
+@derive(Eq)
+pub struct Pair { name: Vec<u8>, data: Vec<u8> }
+@derive(Eq)
+pub struct Version { version: u32 = 3, extensions: Vec<Pair> = [] }
+@derive(Copy, Eq)
+pub struct Owner { uid: u32, gid: u32 }
+@derive(Copy, Eq)
+pub struct Times { atime: u32, mtime: u32 }
+@derive(Eq)
+pub struct Attributes {
+    size: Option<u64> = .None,
+    owner: Option<Owner> = .None,
+    permissions: Option<u32> = .None,
+    times: Option<Times> = .None,
+    extended: Option<Vec<Pair>> = .None,
+}
+@derive(Eq)
+pub enum RequestBody {
+    Open { path: Vec<u8>, flags: u32, attrs: Attributes },
+    Close(Vec<u8>),
+    Read { handle: Vec<u8>, offset: u64, length: u32 },
+    Write { handle: Vec<u8>, offset: u64, data: Vec<u8> },
+    Lstat(Vec<u8>),
+    Fstat(Vec<u8>),
+    Setstat { path: Vec<u8>, attrs: Attributes },
+    Fsetstat { handle: Vec<u8>, attrs: Attributes },
+    Opendir(Vec<u8>),
+    Readdir(Vec<u8>),
+    Remove(Vec<u8>),
+    Mkdir { path: Vec<u8>, attrs: Attributes },
+    Rmdir(Vec<u8>),
+    Realpath(Vec<u8>),
+    Stat(Vec<u8>),
+    Rename { oldpath: Vec<u8>, newpath: Vec<u8> },
+    Readlink(Vec<u8>),
+    Symlink { linkpath: Vec<u8>, targetpath: Vec<u8> },
+    Extended { name: Vec<u8>, data: Vec<u8> },
+}
+@derive(Eq)
+pub struct Request { id: u32, body: RequestBody }
+@derive(Eq)
+pub struct Status { code: u32, message: str = "", language: str = "" }
+@derive(Eq)
+pub struct Entry { filename: Vec<u8>, longname: Vec<u8> = [], attrs: Attributes = Attributes {} }
+@derive(Eq)
+pub enum ResponseBody {
+    Status(Status),
+    Handle(Vec<u8>),
+    Data(Vec<u8>),
+    Names(Vec<Entry>),
+    Attrs(Attributes),
+    ExtendedReply(Vec<u8>),
+}
+@derive(Eq)
+pub struct Response { id: u32, body: ResponseBody }
+
+/// A remote status retains unknown codes, the original message and language.
+pub struct StatusError { status: Status }

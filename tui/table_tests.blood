@@ -1,0 +1,57 @@
+namespace tui.table;
+
+priv fn plain(rows: Vec<Vec<tui.style.Span>>) -> Vec<str> {
+    let lines: Vec<str> = []
+    for row in rows {
+        let text = ""
+        for cell in row { text.push(cell.text) }
+        lines.push(move text)
+    }
+    lines
+}
+
+test "table source ASCII and solid rendering" {
+    let columns: Vec<Column> = [Column { title: "Name", width: 4 }, Column { title: "N", width: 2, align: .Right }]
+    let rows: Vec<Vec<tui.style.Span>> = [[tui.style.span("alice", tui.style.Config {}), tui.style.span("7", tui.style.Config {})]]
+    assert plain(view(columns, rows)?) == ["+------+----+", "| Name |  N |", "+------+----+", "| alic |  7 |", "+------+----+"]
+    assert plain(solid(columns, rows)?) == ["┌──────┬────┐", "│ Name │  N │", "├──────┼────┤", "│ alic │  7 │", "└──────┴────┘"]
+    assert view(columns, [])?.len() == 3
+    assert plain(solid([Column { title: "x", width: 1 }], [])?) == ["┌───┐", "│ x │", "└───┘"]
+    assert plain(solid([Column { title: "x", width: 1 }], [[tui.style.span("│x", tui.style.Config {})]])?)[3] == "│ │ │"
+}
+
+test "table styles include padding and headings are bold" {
+    let columns: Vec<Column> = [Column { title: "x", width: 2, align: .Right }]
+    let rows = view(columns, [[tui.style.span("é\u{1b}", tui.style.Config { fg: .Ansi(1) })]])?
+    assert tui.style.line(rows[1], 6) == "| \u{1b}[0;1;39;49m x\u{1b}[0m |"
+    assert tui.style.line(rows[3], 6) == "| \u{1b}[0;31;49m??\u{1b}[0m |"
+    let padded = view(columns, [[tui.style.span("a", tui.style.Config { fg: .Ansi(1) })]])?
+    assert tui.style.line(padded[3], 6) == "| \u{1b}[0;31;49m a\u{1b}[0m |"
+}
+
+test "table source validation order and bounds" {
+    let tall: Vec<Vec<tui.style.Span>> = []
+    for _i in 0..253 { tall.push([]) }
+    let invalid_columns: Vec<Vec<Column>> = [[], [Column { title: "", width: 0 }], [Column { title: "", width: 0xffffffffffffffff }], [Column { title: "", width: 509 }]]
+    for columns in invalid_columns {
+        let invalid = try { view(columns, tall)?; false } catch { Error.InvalidColumns => true, Error.InvalidRow | Error.TableTooTall => false }
+        assert invalid
+    }
+    let columns: Vec<Column> = [Column { title: "", width: 1 }]
+    let too_tall = try { view(columns, tall)?; false } catch { Error.TableTooTall => true, Error.InvalidColumns | Error.InvalidRow => false }
+    assert too_tall
+    assert (try view(columns, [[]])).is_err()
+    assert (try view(columns, [[tui.style.span("a", tui.style.Config {}), tui.style.span("extra", tui.style.Config {})]])).is_err()
+    let many: Vec<Column> = []
+    for _i in 0..129 { many.push(Column { title: "", width: 1 }) }
+    assert (try view(many, [])).is_err()
+    let rows: Vec<Vec<tui.style.Span>> = []
+    for _i in 0..252 { rows.push([tui.style.span("", tui.style.Config {})]) }
+    let max_columns: Vec<Column> = [Column { title: "", width: 508 }]
+    let ascii = plain(view(max_columns, rows)?)
+    let unicode = plain(solid(max_columns, rows)?)
+    assert ascii.len() == 256 && unicode.len() == 256
+    for row in ascii { assert row.len() == 512 }
+    for row in unicode { assert std.text.char_count(row) == 512 }
+    assert unicode[0] == "┌${std.text.repeat("─", 510)}┐"
+}

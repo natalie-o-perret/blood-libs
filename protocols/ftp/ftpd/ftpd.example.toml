@@ -1,0 +1,23 @@
+# Legacy source-compatible CLI profile. Plain FTP exposes passwords.
+# For authenticated TLS, set certificate/key and allow_cleartext_password=false.
+root = "."
+
+[server]
+name = "go-ftp"
+listen = "127.0.0.1:2121"
+banner = "Welcome to go-ftp"
+welcome_message = "Hello!"
+max_connections = 32
+timeout_ms = 30000
+max_transfer = 16777216
+allow_cleartext_password = true
+# passive_port_start = 50000
+# passive_port_end = 50100
+# certificate = "server.pem"
+# key = "server-key.pem"
+# implicit_tls = false
+
+[[users]]
+name = "alice"
+password = "replace-this-password"
+# home = "alice"

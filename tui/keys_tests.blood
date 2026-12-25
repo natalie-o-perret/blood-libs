@@ -1,0 +1,94 @@
+namespace tui.keys;
+
+test "keys source expectations and split UTF-8" {
+    assert feed(.Ready, [27, 91]).state == .Sequence([91])
+    assert feed(.Sequence([91]), [68, 3]).keys == [.Left, .Interrupt]
+    assert feed(.Ready, [195]).state == .Utf8 { bytes: [195], size: 2 }
+    assert feed(.Ready, [224]).state == .Utf8 { bytes: [224], size: 3 }
+    assert feed(.Ready, [240]).state == .Utf8 { bytes: [240], size: 4 }
+    assert feed(.Utf8 { bytes: [195], size: 2 }, [169]).keys == [.Text("é")]
+    assert feed(.Ready, [224, 128, 128, 255, 97]).keys == [.Unknown, .Unknown, .Text("a")]
+    assert feed(.Utf8 { bytes: [195], size: 2 }, [3]).keys == [.Interrupt]
+    assert feed(.Sequence([91]), [3]).keys == [.Interrupt]
+    assert feed(.Ready, std.bytes.of_str("\u{1b}[3~\u{1b}OF\t\r\u{7f}")).keys == [.Delete, .End, .Tab, .Enter, .Backspace]
+    assert finish(.Ready) == []
+    assert finish(.Esc) == [.Escape]
+    assert finish(.Utf8 { bytes: [195], size: 2 }) == [.Unknown]
+    assert finish(.Sequence([91])) == [.Unknown]
+    assert finish(.Discard) == [.Unknown]
+}
+
+test "keys every chunk boundary preserves ordered events" {
+    let bytes = std.bytes.of_str("aé🙂\u{1b}[D\u{1b}OF\u{1b}[<0;3;4M\u{1b}[<0;3;4m\u{1b}[1;2A\u{1b}z\u{3}")
+    let expected = feed(.Ready, bytes)
+    for split in 0..=bytes.len() {
+        let a = feed(.Ready, bytes[0..split])
+        let b = feed(a.state, bytes[split..bytes.len()])
+        let keys = a.keys.clone()
+        for key in b.keys { keys.push(key.clone()) }
+        assert keys == expected.keys
+        assert b.state == expected.state
+    }
+    let state: State = .Ready
+    let keys: Vec<Key> = []
+    for byte in bytes {
+        let part = feed(state, [byte])
+        state = part.state.clone()
+        for key in part.keys { keys.push(key.clone()) }
+    }
+    assert keys == expected.keys
+    assert state == .Ready
+}
+
+test "keys all supported CSI and SS3 aliases" {
+    for seq in ["[A", "OA"] { assert feed(.Esc, std.bytes.of_str(seq)).keys == [.Up] }
+    for seq in ["[B", "OB"] { assert feed(.Esc, std.bytes.of_str(seq)).keys == [.Down] }
+    for seq in ["[C", "OC"] { assert feed(.Esc, std.bytes.of_str(seq)).keys == [.Right] }
+    for seq in ["[D", "OD"] { assert feed(.Esc, std.bytes.of_str(seq)).keys == [.Left] }
+    for seq in ["[H", "OH", "[1~", "[7~"] { assert feed(.Esc, std.bytes.of_str(seq)).keys == [.Home] }
+    for seq in ["[F", "OF", "[4~", "[8~"] { assert feed(.Esc, std.bytes.of_str(seq)).keys == [.End] }
+    for seq in ["[1;2A", "[2~", "OP", "[200~"] { assert feed(.Esc, std.bytes.of_str(seq)).keys == [.Unknown] }
+    assert feed(.Esc, [97, 27]).keys == [.Escape, .Text("a")]
+    assert feed(.Esc, [97, 27]).state == .Esc
+}
+
+test "keys malformed UTF-8 recovery never loses following ASCII" {
+    let single: Vec<Vec<u8>> = [[192], [193], [245], [255], [128]]
+    for invalid in single {
+        let bytes = invalid.clone()
+        bytes.push(97)
+        assert feed(.Ready, bytes).keys == [.Unknown, .Text("a")]
+    }
+    let multi: Vec<Vec<u8>> = [[224, 128, 128], [237, 160, 128], [240, 128, 128, 128], [244, 144, 128, 128]]
+    for invalid in multi {
+        let bytes = invalid.clone()
+        bytes.push(97)
+        assert feed(.Ready, bytes).keys == [.Unknown, .Text("a")]
+    }
+    assert feed(.Ready, [195, 97]).keys == [.Unknown, .Text("a")]
+    assert feed(.Ready, [194, 155]).keys == [.Text("\u{9b}")]
+    assert feed(.Ready, [0, 1, 2, 4, 31]).keys == [.Unknown, .Unknown, .Unknown, .Unknown, .Unknown]
+}
+
+test "keys bounded CSI discard and interrupt recovery" {
+    let bytes: Vec<u8> = [27, 91]
+    for _i in 0..1000 { bytes.push(49) }
+    assert feed(.Ready, bytes).state == .Discard
+    bytes.push(126)
+    bytes.push(97)
+    assert feed(.Ready, bytes) == Feed { state: .Ready, keys: [.Unknown, .Text("a")] }
+    assert feed(.Discard, [3, 97]).keys == [.Interrupt, .Text("a")]
+    assert feed(.Sequence([91]), [255, 97]).keys == [.Unknown, .Text("a")]
+    for n in 0..40 {
+        let prefix: Vec<u8> = [27, 91]
+        for _i in 0..n { prefix.push(49) }
+        let state = feed(.Ready, prefix).state
+        if state is .Sequence { bytes } { assert bytes.len() <= 32 }
+    }
+}
+
+test "keys decode SGR events inline and reject malformed mouse reports" {
+    let event = tui.mouse.Event { x: 2, y: 3, button: .Primary, action: .Press }
+    assert feed(.Ready, std.bytes.of_str("a\u{1b}[<0;3;4Mb")).keys == [.Text("a"), .Mouse(event), .Text("b")]
+    assert feed(.Ready, std.bytes.of_str("\u{1b}[<0;0;1M")).keys == [.Unknown]
+}

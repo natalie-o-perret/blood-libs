@@ -1,0 +1,466 @@
+namespace data.yaml
+
+@derive(Copy, Eq)
+pub enum Version { V1_1, V1_2 }
+
+/// Single-document configuration subset with string mapping keys, not a full YAML parser.
+/// Native budgets also apply: 256 MiB input, 64 MiB decoded text and 1,000,000 nodes return TooLarge.
+pub fn decode(text: str) -> std.json.Value fails { data.codec.Error } { decode_version(text, .V1_2)? }
+
+pub fn decode_version(text: str, version: Version) -> std.json.Value fails { data.codec.Error } {
+    let source = prepare(text, version)?
+    let doc = try { yaml.Doc.parse_with(source, yaml.Options { max_depth: 130, allow_duplicate_keys: false })? } catch {
+        yaml.Error { kind: .DepthLimit, .. } => fail data.codec.Error.TooDeep,
+        yaml.Error { kind: .InputTooLarge | .NodeLimit | .DecodedLimit, .. } => fail data.codec.Error.TooLarge,
+        yaml.Error { line, .. } => fail data.codec.Error.InvalidYaml(line),
+    }
+    let .Some(root) = doc.root_id() else { return .Null }
+    data.json.canonical(read_node(doc, source, root, version, 0)?, 0)?
+}
+
+pub fn validate(text: str, version: Version) fails { data.codec.Error } { let _ = decode_version(text, version)? }
+
+priv fn prepare(text: str, version: Version) -> str fails { data.codec.Error } {
+    let source = text.replace("\r\n", "\n").replace("\r", "\n")
+    if source.starts_with("\u{feff}") { source = source[3..source.len()].clone() }
+    if version == .V1_1 { source = source.replace("\u{85}", "\n").replace("\u{2028}", "\n").replace("\u{2029}", "\n") }
+    let quoted = 0u8
+    let escaped = false
+    let comment = false
+    let line = 1u64
+    let flow = 0u64
+    let previous_space = true
+    for cp in source.chars() {
+        if cp == 10 {
+            if quoted != 0 || flow > 0 { fail data.codec.Error.UnsupportedYaml(line) }
+            line += 1
+            comment = false
+            previous_space = true
+            continue
+        }
+        let json_only = cp == 127 || cp >= 128 && cp <= 159 && cp != 133 || cp == 65534 || cp == 65535
+        if cp < 32 && cp != 9 || json_only && !(version == .V1_2 && quoted != 0) { fail data.codec.Error.InvalidYaml(line) }
+        if comment { continue }
+        if quoted != 0 {
+            if escaped { escaped = false }
+            else if quoted == 34 && cp == 92 { escaped = true }
+            else if cp == 34 && quoted == 34 || cp == 39 && quoted == 39 { quoted = 0 }
+        } else if cp == 35 && previous_space { comment = true }
+        else if cp == 34 || cp == 39 { quoted = if cp == 34 { 34 } else { 39 } }
+        else if cp == 91 || cp == 123 { flow += 1 }
+        else if cp == 93 || cp == 125 { if flow > 0 { flow -= 1 } }
+        previous_space = cp == 32 || cp == 9
+    }
+    let source = canonical_quotes(source)?
+    let lines = source.split("\n")
+    let out: Vec<str> = []
+    let directive = false
+    let marker_seen = false
+    let previous_scalar = false
+    let previous_indent = 0u64
+    for i in 0..lines.len() {
+        let trimmed = line_content(lines[i])
+        if !trimmed.is_empty() && !trimmed.starts_with("#") {
+            let indent = 0u64
+            while indent < lines[i].len() && lines[i].byte(indent) == ' ' { indent += 1 }
+            let entry = trimmed.starts_with("- ") || trimmed == "-" || trimmed.contains(": ") || trimmed.ends_with(":") || trimmed.starts_with("[") || trimmed.starts_with("{") || trimmed == "---" || trimmed == "..."
+            if previous_scalar && (indent > previous_indent || indent >= previous_indent && !entry) { fail data.codec.Error.UnsupportedYaml(i + 1) }
+            let effective = indent
+            while effective + 1 < lines[i].len() && lines[i].byte(effective) == '-' && lines[i].byte(effective + 1) == ' ' {
+                effective += 2
+                while effective < lines[i].len() && lines[i].byte(effective) == ' ' { effective += 1 }
+            }
+            if effective < lines[i].len() && lines[i].byte(effective) == '?' && (effective + 1 == lines[i].len() || std.json.is_ws(lines[i].byte(effective + 1))) { fail data.codec.Error.UnsupportedYaml(i + 1) }
+            previous_indent = effective
+            previous_scalar = !trimmed.ends_with(":") && trimmed != "-" && trimmed != "---" && trimmed != "..." && !trimmed.starts_with("%")
+        }
+        if trimmed.starts_with("%") {
+            if directive || marker_seen || !trimmed.starts_with("%YAML ") { fail data.codec.Error.UnsupportedYaml(i + 1) }
+            let directive_text = trimmed.split("#")[0].trim()
+            let words = directive_text.split(" ")
+            let declared = if words.len() == 2 { words[1].clone() } else { fail data.codec.Error.InvalidYaml(i + 1) }
+            if declared != "1.1" && declared != "1.2" { fail data.codec.Error.UnsupportedYamlVersion(declared) }
+            let expected = if version == .V1_1 { "1.1" } else { "1.2" }
+            if declared != expected { fail data.codec.Error.YamlVersionMismatch { expected, declared } }
+            directive = true
+            out.push("")
+            continue
+        }
+        if directive && !marker_seen && !trimmed.is_empty() && !trimmed.starts_with("#") {
+            if trimmed != "---" { fail data.codec.Error.InvalidYaml(i + 1) }
+            marker_seen = true
+        }
+        if trimmed == "---" { marker_seen = true }
+        if trimmed.starts_with("--- ") || trimmed.starts_with("---\t") || trimmed.starts_with("... ") || trimmed.starts_with("...\t") { fail data.codec.Error.UnsupportedYaml(i + 1) }
+        out.push(lines[i].clone())
+    }
+    if directive && !marker_seen { fail data.codec.Error.InvalidYaml(1) }
+    std.text.join(out, "\n")
+}
+
+priv fn canonical_quotes(source: str) -> str fails { data.codec.Error } {
+    let out = std.bytes.Bytes.new()
+    let at = 0u64
+    let line = 1u64
+    let comment = false
+    let flow: Vec<u8> = []
+    let quoted_before = false
+    while at < source.len() {
+        let c = source.byte(at)
+        if c == '\n' { line += 1 }
+        if c == '\n' || c == '\r' { comment = false }
+        if c == '#' && (at == 0 || std.json.is_ws(source.byte(at - 1))) { comment = true }
+        if !comment && (c == '"' || c == '\'') {
+            let item = quoted(source, at, line)?
+            write(.Str(item.0), .V1_2, mut out)?
+            at = item.1
+            quoted_before = true
+        } else {
+            if !comment {
+                if c == ':' && !flow.is_empty() && flow[flow.len() - 1] == 0 && (quoted_before || at + 1 == source.len() || std.json.is_ws(source.byte(at + 1)) || source.byte(at + 1) == '[' || source.byte(at + 1) == '{') { fail data.codec.Error.UnsupportedYaml(line) }
+                if c == '[' || c == '{' { flow.push(if c == '[' { 0u8 } else { 1u8 }) }
+                if c == ']' || c == '}' { let _ = flow.pop() ?? 0 }
+                if !std.json.is_ws(c) { quoted_before = false }
+            }
+            out.push_byte(c)
+            at += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn line_content(line: str) -> str {
+    let at = 0u64
+    while at < line.len() {
+        if line.byte(at) == '"' {
+            at = data.json.string_end(line, at) ?? line.len()
+        } else if line.byte(at) == '#' && (at == 0 || line.byte(at - 1) == ' ' || line.byte(at - 1) == '\t') {
+            return line[0..at].trim()
+        } else { at += 1 }
+    }
+    line.trim()
+}
+
+/// Single-line quoted scalar with YAML named and Unicode scalar escapes.
+pub fn quoted(source: str, start: u64, line: u64) -> (str, u64) fails { data.codec.Error } {
+    let quote = source.byte(start)
+    let at = start + 1
+    let out = std.bytes.Bytes.new()
+    while at < source.len() {
+        let c = source.byte(at)
+        if c == '\'' && quote == '\'' && at + 1 < source.len() && source.byte(at + 1) == '\'' {
+            out.push_byte('\'')
+            at += 2
+            continue
+        }
+        if c == quote { return (out.to_str() ?? "", at + 1) }
+        if c == '\n' || c == '\r' { fail data.codec.Error.UnsupportedYaml(line) }
+        if c < 32 && c != 9 { fail data.codec.Error.InvalidYaml(line) }
+        if c != '\\' || quote != '"' {
+            out.push_byte(c)
+            at += 1
+            continue
+        }
+        at += 1
+        if at == source.len() { fail data.codec.Error.UnsupportedYaml(line) }
+        let escape = source.byte(at)
+        let cp = 0u32
+        if escape == 'x' || escape == 'u' || escape == 'U' {
+            let count = if escape == 'x' { 2u64 } else if escape == 'u' { 4u64 } else { 8u64 }
+            for _ in 0..count {
+                at += 1
+                if at == source.len() { fail data.codec.Error.InvalidYaml(line) }
+                let .Some(n) = std.enc.hex_nibble(source.byte(at)) else { fail data.codec.Error.InvalidYaml(line) }
+                if cp > (1114111 - n.to_u32()) / 16 { fail data.codec.Error.InvalidYaml(line) }
+                cp = cp * 16 + n.to_u32()
+            }
+        } else {
+            cp = match escape {
+                '0' => 0, 'a' => 7, 'b' => 8, 't' | 9 => 9, 'n' => 10, 'v' => 11,
+                'f' => 12, 'r' => 13, 'e' => 27, ' ' => 32, '"' => 34, '/' => 47,
+                '\\' => 92, 'N' => 133, '_' => 160, 'L' => 8232, 'P' => 8233,
+                _ => fail data.codec.Error.InvalidYaml(line),
+            }
+        }
+        let encoded: [u8; 4] = [0u8; 4]
+        let len = std.bytes.encode_utf8_at(mut encoded, 0, cp) ?? { fail data.codec.Error.InvalidYaml(line) }
+        out.push_bytes(encoded[0..len])
+        at += 1
+    }
+    fail data.codec.Error.UnsupportedYaml(line)
+}
+
+priv fn line_of(source: str, token: str) -> u64 {
+    // shortcut: the YAML package exposes no node spans, repeated scalar diagnostics use their first occurrence until it does.
+    let end = source.find(token) ?? 0
+    let line = 1u64
+    for i in 0..end { if source.byte(i) == '\n' { line += 1 } }
+    line
+}
+
+priv fn read_node(doc: yaml.Doc, source: str, id: yaml.NodeId, version: Version, depth: u64) -> std.json.Value fails { data.codec.Error } {
+    if doc.anchor(id).is_some() || doc.tag(id).is_some() || doc.kind(id) == .Alias { fail data.codec.Error.UnsupportedYaml(1) }
+    match doc.kind(id) {
+        .Scalar => {
+            let token = doc.as_str(id) ?? ""
+            let line = line_of(source, token)
+            match doc.scalar_style(id) {
+                .Plain => {
+                    if token.contains("\n") { fail data.codec.Error.UnsupportedYaml(line) }
+                    scalar(token, line, version)?
+                },
+                .Single | .Double => .Str(token),
+                .Literal | .Folded => fail data.codec.Error.UnsupportedYaml(line),
+            }
+        },
+        .Seq => {
+            if depth >= 128 { fail data.codec.Error.TooDeep }
+            let out = std.buf.new<std.json.Value>()
+            let next = doc.first_child(id)
+            while next is .Some(child) {
+                out.push(read_node(doc, source, child, version, depth + 1)?)
+                next = doc.next_child(id, child)
+            }
+            .List(move out)
+        },
+        .Map => {
+            if depth >= 128 { fail data.codec.Error.TooDeep }
+            let out = std.json.object()
+            let names: Vec<str> = []
+            let next = doc.first_child(id)
+            while next is .Some(key) {
+                let .Str(name) = read_node(doc, source, key, version, depth + 1)? else { fail data.codec.Error.UnsupportedYaml(1) }
+                if names.contains(name) { fail data.codec.Error.InvalidYaml(line_of(source, name)) }
+                names.push(name.clone())
+                let .Some(value) = doc.next_child(id, key) else { fail data.codec.Error.InvalidYaml(1) }
+                out.push(name, read_node(doc, source, value, version, depth + 1)?)
+                next = doc.next_child(id, value)
+            }
+            out.finish()
+        },
+        .Doc | .Alias => fail data.codec.Error.UnsupportedYaml(1),
+    }
+}
+
+/// YAML core/legacy scalar resolution without float rounding, also used by highlighting.
+pub fn scalar(token: str, line: u64, version: Version) -> std.json.Value fails { data.codec.Error } {
+    if token.is_empty() || token == "~" || token == "null" || token == "Null" || token == "NULL" { return .Null }
+    if token == "true" || token == "True" || token == "TRUE" { return .Bool(true) }
+    if token == "false" || token == "False" || token == "FALSE" { return .Bool(false) }
+    if version == .V1_1 {
+        if one_of(token, ["y", "Y", "yes", "Yes", "YES", "on", "On", "ON"]) { return .Bool(true) }
+        if one_of(token, ["n", "N", "no", "No", "NO", "off", "Off", "OFF"]) { return .Bool(false) }
+    }
+    let first = token.byte(0)
+    if "!&*|>@%`[]{},#\"'".contains(token[0..1]) || (first == '-' || first == '?' || first == ':') && (token.len() == 1 || token.byte(1) == ' ' || token.byte(1) == '\t') {
+        fail data.codec.Error.UnsupportedYaml(line)
+    }
+    for forbidden in ["\"", "'", "[", "]", "{", "}", ": ", ":\t"] { if token.contains(forbidden) { fail data.codec.Error.UnsupportedYaml(line) } }
+    if token.ends_with(":") { fail data.codec.Error.UnsupportedYaml(line) }
+    if one_of(token, [".inf", ".Inf", ".INF", "+.inf", "+.Inf", "+.INF", "-.inf", "-.Inf", "-.INF", ".nan", ".NaN", ".NAN"]) { fail data.codec.Error.UnsupportedYaml(line) }
+    if version == .V1_1 { return legacy(token, line)? }
+    if token.starts_with("0x") || token.starts_with("0o") {
+        let base = if token.starts_with("0x") { 16u64 } else { 8u64 }
+        if let_radix(token[2..token.len()], base) { return radix_number(token[2..token.len()], base, false, line)? }
+    }
+    if decimal(token) is .Some(n) { data.codec.number(n)? } else { .Str(token.clone()) }
+}
+
+priv fn let_radix(digits: str, base: u64) -> bool {
+    if digits.is_empty() { return false }
+    for at in 0..digits.len() {
+        let .Some(n) = std.enc.hex_nibble(digits.byte(at)) else { return false }
+        if n.to_u64() >= base { return false }
+    }
+    true
+}
+
+priv fn one_of(token: str, words: [str]) -> bool {
+    for word in words { if token == word { return true } }
+    false
+}
+
+priv fn radix_number(digits: str, base: u64, negative: bool, line: u64) -> std.json.Value fails { data.codec.Error } {
+    let magnitude = 0u64
+    let limit = if negative { 9223372036854775808u64 } else { 9223372036854775807u64 }
+    for at in 0..digits.len() {
+        let n = (std.enc.hex_nibble(digits.byte(at)) ?? 0).to_u64()
+        if magnitude > (limit - n) / base { fail data.codec.Error.UnsupportedYaml(line) }
+        magnitude = magnitude * base + n
+    }
+    let sign = if negative && magnitude != 0 { "-" } else { "" }
+    data.codec.number("${sign}${magnitude}")?
+}
+
+priv fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn digits_end(token: str, start: u64) -> u64 {
+    let at = start
+    while at < token.len() && digit(token.byte(at)) { at += 1 }
+    at
+}
+
+priv fn decimal(token: str) -> Option<str> {
+    if token.is_empty() { return .None }
+    let start = if token.starts_with("+") || token.starts_with("-") { 1u64 } else { 0u64 }
+    let whole_end = digits_end(token, start)
+    let dot = whole_end < token.len() && token.byte(whole_end) == '.'
+    let frac_start = whole_end + if dot { 1 } else { 0 }
+    let frac_end = digits_end(token, frac_start)
+    if whole_end == start && frac_end == frac_start { return .None }
+    let exp = frac_end < token.len() && (token.byte(frac_end) == 'e' || token.byte(frac_end) == 'E')
+    let exp_start = if exp { frac_end + 1 } else { frac_end }
+    let exp_digits = if exp_start < token.len() && (token.byte(exp_start) == '+' || token.byte(exp_start) == '-') { exp_start + 1 } else { exp_start }
+    let end = if exp { digits_end(token, exp_digits) } else { frac_end }
+    if end != token.len() || exp && end == exp_digits { return .None }
+    let whole_start = start
+    while whole_start + 1 < whole_end && token.byte(whole_start) == '0' { whole_start += 1 }
+    let whole = if whole_start == whole_end { "0" } else { token[whole_start..whole_end].clone() }
+    let fraction = if !dot { "" } else if frac_start == frac_end { ".0" } else { ".${token[frac_start..frac_end]}" }
+    let exponent = token[frac_end..token.len()].clone()
+    let sign = if token.starts_with("-") { "-" } else { "" }
+    .Some("${sign}${whole}${fraction}${exponent}")
+}
+
+priv fn legacy(token: str, line: u64) -> std.json.Value fails { data.codec.Error } {
+    let start = if token.starts_with("+") || token.starts_with("-") { 1u64 } else { 0u64 }
+    let raw = token[start..token.len()].clone()
+    if raw.len() >= 10 && raw.byte(4) == '-' && raw.byte(7) == '-' {
+        let date = true
+        for i in [0u64, 1, 2, 3, 5, 6, 8, 9] { if !digit(raw.byte(i)) { date = false } }
+        if date && (raw.len() == 10 || raw.byte(10) == 'T' || raw.byte(10) == 't' || raw.byte(10) == ' ' || raw.byte(10) == '\t') { fail data.codec.Error.UnsupportedYaml(line) }
+    }
+    if raw.contains(":") { return sexagesimal(token, line)? }
+    let base = if raw.starts_with("0x") { 16u64 } else if raw.starts_with("0b") { 2u64 } else if raw.starts_with("0") && raw.len() > 1 { 8u64 } else { 10u64 }
+    if base != 10 {
+        let offset = if base == 8 { 1u64 } else { 2u64 }
+        let body = raw[offset..raw.len()].clone()
+        let body = body.replace("_", "")
+        if body.is_empty() && raw.len() > offset && base != 8 { fail data.codec.Error.UnsupportedYaml(line) }
+        if let_radix(body, base) || body.is_empty() && base == 8 { return radix_number(body, base, token.starts_with("-"), line)? }
+    }
+    let clean = raw.replace("_", "")
+    let integer = raw == "0" || !raw.is_empty() && raw.byte(0) >= '1' && raw.byte(0) <= '9' && let_radix(clean, 10)
+    let floating = legacy_floating(raw)
+    if !integer && !floating { return .Str(token.clone()) }
+    if floating && (raw.contains("e") || raw.contains("E")) {
+        let exp = raw.replace("E", "e").split("e")
+        if exp.len() != 2 || !(exp[1].starts_with("+") || exp[1].starts_with("-")) { return .Str(token.clone()) }
+        let digits = exp[1][1..exp[1].len()].clone()
+        if !let_radix(digits, 10) { return .Str(token.clone()) }
+    }
+    let clean = token.replace("_", "")
+    if decimal(clean) is .Some(n) { data.codec.number(n)? } else { fail data.codec.Error.UnsupportedYaml(line) }
+}
+
+priv fn legacy_floating(raw: str) -> bool {
+    let parts = raw.replace("E", "e").split("e")
+    if parts.len() > 2 { return false }
+    if parts.len() == 2 {
+        let exponent = parts[1].clone()
+        if exponent.len() < 2 || !exponent.starts_with("+") && !exponent.starts_with("-") { return false }
+        if !let_radix(exponent[1..exponent.len()], 10) { return false }
+    }
+    let coefficient = parts[0].split(".")
+    if coefficient.len() != 2 { return false }
+    let whole = coefficient[0].clone()
+    if !whole.is_empty() && (!digit(whole.byte(0)) || !let_radix(whole.replace("_", ""), 10)) { return false }
+    let fraction = coefficient[1].replace("_", "")
+    fraction.is_empty() || let_radix(fraction, 10)
+}
+
+priv fn sexagesimal(token: str, line: u64) -> std.json.Value fails { data.codec.Error } {
+    let raw = if token.starts_with("+") || token.starts_with("-") { token[1..token.len()].clone() } else { token.clone() }
+    let parts = raw.split(".")
+    if parts.len() > 2 { return .Str(token.clone()) }
+    let groups = parts[0].split(":")
+    if groups.len() < 2 || groups[0].is_empty() { return .Str(token.clone()) }
+    if !digit(groups[0].byte(0)) { return .Str(token.clone()) }
+    let head = groups[0].replace("_", "")
+    if !let_radix(head, 10) || parts.len() == 1 && head.starts_with("0") { return .Str(token.clone()) }
+    if parts.len() == 2 && !parts[1].replace("_", "").is_empty() && !let_radix(parts[1].replace("_", ""), 10) { return .Str(token.clone()) }
+    for i in 1..groups.len() {
+        if groups[i].is_empty() || groups[i].len() > 2 || !let_radix(groups[i], 10) { return .Str(token.clone()) }
+        if (std.num.parse_u64(groups[i]) ?? 60) >= 60 { return .Str(token.clone()) }
+    }
+    let value = try { std.num.parse_u64(head)? } catch {
+        std.Malformed { .. } | std.Overflow {} => fail data.codec.Error.UnsupportedYaml(line),
+    }
+    for i in 1..groups.len() {
+        let n = std.num.parse_u64(groups[i]) ?? 0
+        if value > (std.u64.MAX - n) / 60 { fail data.codec.Error.UnsupportedYaml(line) }
+        value = value * 60 + n
+    }
+    let fraction = if parts.len() == 2 { ".${parts[1].replace("_", "")}" } else { "" }
+    let fraction = if fraction == "." { ".0" } else { fraction }
+    let sign = if token.starts_with("-") { "-" } else { "" }
+    data.codec.number("${sign}${value}${fraction}")?
+}
+
+pub fn encode(value: std.json.Value) -> str fails { data.codec.Error } { encode_version(value, .V1_2)? }
+
+pub fn encode_version(input: std.json.Value, version: Version) -> str fails { data.codec.Error } {
+    let value = data.json.canonical(input, 0)?
+    let out = std.bytes.Bytes.new()
+    write(value, version, mut out)?
+    out.push_byte('\n')
+    out.to_str() ?? ""
+}
+
+priv fn write(value: std.json.Value, version: Version, mut out: std.bytes.Bytes) fails { data.codec.Error } {
+    match value {
+        .Null => out.push_str("null"),
+        .Bool(flag) => out.push_str(if flag { "true" } else { "false" }),
+        .Str(s) => {
+            let quoted = std.bytes.Bytes.new()
+            std.json.push_str_with(mut quoted, s, std.json.PutStrOptions { escape_del: true })
+            let raw = quoted.to_str() ?? ""
+            let at = 0u64
+            while at < raw.len() {
+                let cp = std.text.decode_char(raw, at)
+                let code: u32 = cp.c
+                if code >= 128 && code <= 159 || code == 8232 || code == 8233 || code == 65534 || code == 65535 {
+                    out.push_str("\\u")
+                    out.push_byte(std.enc.hex_digit_lower((code.to_u64() >> 12) & 15))
+                    out.push_byte(std.enc.hex_digit_lower((code.to_u64() >> 8) & 15))
+                    out.push_byte(std.enc.hex_digit_lower((code.to_u64() >> 4) & 15))
+                    out.push_byte(std.enc.hex_digit_lower(code.to_u64() & 15))
+                } else { out.push_str(raw[at..at + cp.len]) }
+                at += cp.len
+            }
+        },
+        .Number(n) => {
+            let token = n.text.clone()
+            if version == .V1_1 && (token.contains("e") || token.contains("E")) {
+                let at = token.find("e") ?? (token.find("E") ?? token.len())
+                let whole = token[0..at].clone()
+                let exp = token[at + 1..token.len()].clone()
+                out.push_str(whole)
+                if !whole.contains(".") { out.push_str(".0") }
+                out.push_byte(token.byte(at))
+                if !exp.starts_with("+") && !exp.starts_with("-") { out.push_byte('+') }
+                out.push_str(exp)
+            } else { out.push_str(token) }
+        },
+        .List(items) => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(',') }
+                write(items[i], version, mut out)?
+            }
+            out.push_byte(']')
+        },
+        .Object { keys, values } => {
+            out.push_byte('{')
+            for i in 0..keys.len() {
+                if i > 0 { out.push_byte(',') }
+                write(.Str(keys[i].clone()), version, mut out)?
+                out.push_byte(':')
+                write(values[i], version, mut out)?
+            }
+            out.push_byte('}')
+        },
+    }
+}
+
+pub fn format(text: str) -> str fails { data.codec.Error } { encode(decode(text)?)? }
+pub fn format_version(text: str, version: Version) -> str fails { data.codec.Error } { encode_version(decode_version(text, version)?, version)? }

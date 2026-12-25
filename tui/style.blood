@@ -1,0 +1,64 @@
+namespace tui.style;
+
+@derive(Copy, Eq, std.Show)
+pub struct Config {
+    pub fg: terminal.Color = .Default,
+    pub bg: terminal.Color = .Default,
+    pub bold: bool = false,
+    pub underline: bool = false,
+}
+@derive(Eq, std.Show)
+pub struct Span { pub text: str, pub style: Config = Config {} }
+
+pub fn span(text: str, style: Config) -> Span { Span { text: text.clone(), style } }
+
+/// Inclusive RGB endpoints with integer interpolation per Unicode scalar.
+pub fn gradient(text: str, start: (u8, u8, u8), end: (u8, u8, u8)) -> Vec<Span> {
+    let chars = tui.text.chars(text)
+    let steps = if chars.len() > 1 { chars.len() - 1 } else { 1 }
+    let out: Vec<Span> = []
+    for i in 0..chars.len() {
+        out.push(span(chars[i], Config { fg: terminal.rgb(blend(start.0, end.0, i, steps), blend(start.1, end.1, i, steps), blend(start.2, end.2, i, steps)) }))
+    }
+    out
+}
+
+priv fn blend(start: u8, end: u8, index: u64, steps: u64) -> u8 {
+    ((start.to_u64() * (steps - index) + end.to_u64() * index) / steps).to_u8()
+}
+
+/// Clip visible cells before emitting trusted SGR. Every styled span resets.
+pub fn line(spans: Vec<Span>, width: u64) -> str {
+    let left = width
+    let out = ""
+    for item in spans {
+        if left == 0 { break }
+        let text = ""
+        let n = 0u64
+        for cell in tui.text.cells(item.text) {
+            if n == left { break }
+            text.push(cell)
+            n += 1
+        }
+        if n == 0 { continue }
+        let s = item.style
+        if s.fg != .Default || s.bg != .Default || s.bold || s.underline {
+            out.push("\u{1b}[0${if s.bold { ";1" } else { "" }}${if s.underline { ";4" } else { "" }};${color(s.fg, false)};${color(s.bg, true)}m$text\u{1b}[0m")
+        } else { out.push(text) }
+        left -= n
+    }
+    out
+}
+
+priv fn color(value: terminal.Color, background: bool) -> str {
+    match value {
+        .Default => if background { "49" } else { "39" },
+        .Ansi { idx } => {
+            let index = (idx & 15).to_u64()
+            let base = if background { 40u64 } else { 30u64 }
+            "${if index < 8 { base + index } else { base + 52 + index }}"
+        },
+        .Palette { idx } => "${if background { "48" } else { "38" }};5;$idx",
+        .Rgb { r, g, b } => "${if background { "48" } else { "38" }};2;$r;$g;$b",
+    }
+}

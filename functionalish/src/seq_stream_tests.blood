@@ -1,0 +1,282 @@
+namespace functionalish.tests;
+
+@derive(Copy)
+struct Probe { at: i64 = 0, end: i64, pulls: u64 = 0 }
+impl std.Iter<i64> for Probe {
+    fn next(mut s: Self) -> Option<i64> {
+        s.pulls += 1
+        if s.at == s.end { return .None }
+        let value = s.at
+        s.at += 1
+        .Some(value)
+    }
+}
+@derive(Copy)
+struct Modulo { divisor: i64 = 2 }
+impl functionalish.seq.Projection<i64, i64> for Modulo { fn project(mut s: Self, x: i64) -> i64 { x % s.divisor } }
+@derive(Copy)
+struct Ascending {}
+impl functionalish.seq.Comparer<i64> for Ascending { fn compare(mut s: Self, a: i64, b: i64) -> std.Ordering { a.cmp(b) } }
+@derive(Copy)
+struct Total {}
+impl functionalish.seq.Folder<i64, i64> for Total { fn step(mut s: Self, state: i64, x: i64) -> i64 { state + x } }
+impl functionalish.seq.BackFolder<i64, i64> for Total { fn step(mut s: Self, x: i64, state: i64) -> i64 { x + state } }
+@derive(Copy)
+struct ReverseIndex { length: u64 }
+impl functionalish.seq.Transform<u64, u64> for ReverseIndex { fn apply(mut s: Self, move x: u64) -> u64 { s.length - 1 - x } }
+@derive(Copy)
+struct TextTotal {}
+impl functionalish.seq.Folder<str, str> for TextTotal { fn step(mut s: Self, state: str, x: str) -> str { "$state$x" } }
+@derive(Copy)
+struct SameKey {}
+impl functionalish.seq.Transform<str, str> for SameKey { fn apply(mut s: Self, move x: str) -> str { "same" } }
+
+test "lazy windows chunks scans and pairwise have bounded pulls" {
+    let windows = functionalish.seq.windowed<i64, Probe>(Probe { end: 1000000000 }, 3)
+    assert windows.source.pulls == 0
+    assert windows.next() == .Some([0i64, 1, 2])
+    assert windows.source.pulls == 3
+    assert windows.next() == .Some([1i64, 2, 3])
+    assert windows.source.pulls == 4
+    let chunks = functionalish.seq.chunk_by_size(Probe { end: 5 }, 2)
+    assert chunks.source.pulls == 0
+    assert chunks.next() == .Some([0i64, 1]) && chunks.source.pulls == 2
+    let expected: Vec<Vec<i64>> = [[2i64, 3], [4i64]]
+    assert functionalish.seq.to_vec(move chunks) == expected
+    let zero = functionalish.seq.windowed<i64, Probe>(Probe { end: 1000000000 }, 0)
+    assert zero.next().is_none() && zero.source.pulls == 0
+    let zero = functionalish.seq.chunk_by_size(Probe { end: 1000000000 }, 0)
+    assert zero.next().is_none() && zero.source.pulls == 0
+    let pairs = functionalish.seq.pairwise<i64, Probe>(Probe { end: 1000000000 })
+    assert pairs.next() == .Some((0i64, 1i64)) && pairs.source.pulls == 2
+    assert pairs.next() == .Some((1i64, 2i64)) && pairs.source.pulls == 3
+    let scan = functionalish.seq.scan<i64, i64, Probe, Total>(Probe { end: 1000000000 }, 10i64, Total {})
+    assert scan.source.pulls == 0
+    assert scan.next() == .Some(10i64) && scan.source.pulls == 0
+    assert scan.next() == .Some(10i64) && scan.source.pulls == 1
+    assert scan.next() == .Some(11i64) && scan.source.pulls == 2
+}
+
+test "lazy distinct exclusion edits and separators retain demand" {
+    let distinct = functionalish.seq.distinct_by<i64, i64, Probe, Modulo>(Probe { end: 1000000000 }, Modulo {})
+    assert distinct.source.pulls == 0
+    assert distinct.next() == .Some(0i64) && distinct.next() == .Some(1i64)
+    assert distinct.source.pulls == 2
+    let input: Vec<str> = ["a", "a", "b", "a", "c"]
+    let unique = functionalish.seq.distinct<str, functionalish.seq.Values<str>>(functionalish.seq.into_iter(move input))
+    assert functionalish.seq.to_vec(move unique) == ["a", "b", "c"]
+    let excepted = functionalish.seq.except<i64, Probe, Probe>(Probe { end: 1000000000 }, Probe { end: 2 })
+    assert excepted.exclusion.pulls == 0
+    assert excepted.next() == .Some(2i64)
+    assert excepted.source.pulls == 3 && excepted.exclusion.pulls == 3
+    let inserted = functionalish.seq.insert_at(Probe { end: 3 }, 0, 9i64)
+    assert inserted.next() == .Some(9i64) && inserted.source.pulls == 0
+    assert functionalish.seq.to_vec(move inserted) == [0i64, 1, 2]
+    let inserted = functionalish.seq.insert_at(Probe { end: 2 }, 2, 9i64)
+    assert functionalish.seq.to_vec(move inserted) == [0i64, 1, 9]
+    let removed = functionalish.seq.remove_at<i64, Probe>(Probe { end: 4 }, 1)
+    assert functionalish.seq.to_vec(move removed) == [0i64, 2, 3]
+    let updated = functionalish.seq.update_at(Probe { end: 3 }, 1, 9i64)
+    assert functionalish.seq.to_vec(move updated) == [0i64, 9, 2]
+    let missing = functionalish.seq.update_at(Probe { end: 2 }, 99, 9i64)
+    assert functionalish.seq.to_vec(move missing) == [0i64, 1]
+    let missing = functionalish.seq.remove_at<i64, Probe>(Probe { end: 2 }, 99)
+    assert functionalish.seq.to_vec(move missing) == [0i64, 1]
+    let missing = functionalish.seq.insert_at(Probe { end: 2 }, 99, 9i64)
+    assert functionalish.seq.to_vec(move missing) == [0i64, 1]
+    let separated = functionalish.seq.intersperse(Probe { end: 3 }, -1i64)
+    assert separated.next() == .Some(0i64) && separated.source.pulls == 1
+    assert separated.next() == .Some(-1i64) && separated.source.pulls == 2
+    assert separated.next() == .Some(1i64) && separated.source.pulls == 2
+    assert functionalish.seq.to_vec(move separated) == [-1i64, 2]
+    let alternating = functionalish.seq.interleave(Probe { end: 3 }, Probe { at: 9, end: 10 })
+    assert functionalish.seq.to_vec(move alternating) == [0i64, 9, 1]
+}
+
+test "whole input adapters defer buffering until first pull" {
+    let sorted = functionalish.seq.sort_with<i64, Probe, Ascending>(Probe { end: 4 }, Ascending {})
+    assert sorted.source.pulls == 0
+    assert sorted.next() == .Some(0i64) && sorted.source.pulls == 5
+    assert functionalish.seq.to_vec(move sorted) == [1i64, 2, 3]
+    let sorted = functionalish.seq.sort_by<i64, i64, Probe, Modulo>(Probe { end: 4 }, Modulo {})
+    let values: Vec<i64> = functionalish.seq.to_vec(move sorted)
+    assert values.len() == 4 && values[0] % 2 == 0 && values[3] % 2 == 1
+    let sorted = functionalish.seq.sort_by_descending<i64, i64, Probe, Modulo>(Probe { end: 4 }, Modulo {})
+    let values: Vec<i64> = functionalish.seq.to_vec(move sorted)
+    assert values[0] % 2 == 1 && values[3] % 2 == 0
+    let reversed = functionalish.seq.rev<i64, Probe>(Probe { end: 3 })
+    assert reversed.source.pulls == 0
+    assert functionalish.seq.to_vec(move reversed) == [2i64, 1, 0]
+    let split = functionalish.seq.split_into<i64, Probe>(Probe { end: 5 }, 3)
+    assert split.source.pulls == 0
+    let expected: Vec<Vec<i64>> = [[0i64, 1], [2i64, 3], [4i64]]
+    assert functionalish.seq.to_vec(move split) == expected
+    let zero = functionalish.seq.split_into<i64, Probe>(Probe { end: 1000000000 }, 0)
+    assert zero.next().is_none() && zero.source.pulls == 0
+    let scan = functionalish.seq.scan_back<i64, i64, Probe, Total>(Probe { at: 1, end: 4 }, 0i64, Total {})
+    assert scan.source.pulls == 0
+    assert functionalish.seq.to_vec(move scan) == [6i64, 5, 3, 0]
+    let permuted = functionalish.seq.permute<i64, Probe, ReverseIndex>(Probe { end: 4 }, ReverseIndex { length: 4 })
+    assert permuted.source.pulls == 0
+    assert functionalish.seq.to_vec(move permuted) == [3i64, 2, 1, 0]
+    let rows: Vec<Vec<i64>> = [[1i64, 2, 3], [], [4i64, 5]]
+    let transposed = functionalish.seq.transpose<i64, functionalish.seq.Values<Vec<i64>>>(functionalish.seq.into_iter(move rows))
+    let expected: Vec<Vec<i64>> = [[1i64, 4], [2i64, 5], [3i64]]
+    assert functionalish.seq.to_vec(move transposed) == expected
+    let cancelled = functionalish.seq.take(functionalish.seq.rev<i64, Probe>(Probe { end: 1000000000 }), 0)
+    assert cancelled.source.source.pulls == 0
+    let output: Vec<i64> = functionalish.seq.to_vec(move cancelled)
+    assert output.is_empty()
+}
+
+test "cartesian concatenation repetition and cursor cycling stay lazy" {
+    let pairs = functionalish.seq.all_pairs<i64, i64, Probe, Probe>(Probe { end: 1000000000 }, Probe { at: 10, end: 12 })
+    assert pairs.left.pulls == 0 && pairs.right.pulls == 0
+    assert pairs.next() == .Some((0i64, 10i64))
+    assert pairs.next() == .Some((0i64, 11i64))
+    assert pairs.left.pulls == 1 && pairs.right.pulls == 3
+    assert pairs.next() == .Some((1i64, 10i64)) && pairs.left.pulls == 2
+    let empty = functionalish.seq.all_pairs<i64, i64, Probe, Probe>(Probe { end: 1000000000 }, Probe { end: 0 })
+    assert empty.next().is_none() && empty.left.pulls == 0
+    let inners: Vec<Probe> = [Probe { end: 0 }, Probe { end: 2 }, Probe { at: 8, end: 10 }]
+    let flattened = functionalish.seq.concat<i64, Probe, functionalish.seq.Values<Probe>>(functionalish.seq.into_iter(move inners))
+    let flattened_values: Vec<i64> = functionalish.seq.to_vec(move flattened)
+    assert flattened_values == [0i64, 1, 8, 9]
+    let repeated = functionalish.seq.take(functionalish.seq.replicate("x", 1000000000), 3)
+    assert functionalish.seq.to_vec(move repeated) == ["x", "x", "x"]
+    let cycled = functionalish.seq.take(functionalish.seq.cycle_iter(Probe { end: 2 }), 5)
+    assert functionalish.seq.to_vec(move cycled) == [0i64, 1, 0, 1, 0]
+    let empty = functionalish.seq.cycle_iter(Probe { end: 0 })
+    assert empty.next().is_none() && empty.next().is_none()
+}
+
+test "streaming terminals preserve ordering and decisive consumption" {
+    let source = Probe { end: 10 }
+    assert functionalish.seq.find_index(mut source) { (n: i64) -> bool => n == 3 } == .Some(3u64)
+    assert source.pulls == 4
+    assert functionalish.seq.contains(mut source, 5i64) && source.pulls == 6
+    assert functionalish.seq.last(mut source) == .Some(9i64)
+    let source = Probe { end: 5 }
+    assert functionalish.seq.find_back(mut source) { (n: i64) -> bool => n % 2 == 0 } == .Some(4i64)
+    let source = Probe { end: 5 }
+    assert functionalish.seq.find_index_back(mut source) { (n: i64) -> bool => n % 2 == 1 } == .Some(3u64)
+    let source = Probe { at: 1, end: 4 }
+    assert functionalish.seq.reduce(mut source) { move a, move b => a - b } == .Some(-4i64)
+    let source = Probe { at: 1, end: 4 }
+    assert functionalish.seq.reduce_back(mut source) { a, b => a - b } == .Some(2i64)
+    let source = Probe { at: 1, end: 4 }
+    assert functionalish.seq.fold_back(mut source, "") { (n: i64, acc: str) -> str => "$n$acc" } == "123"
+    let source = Probe { at: 1, end: 4 }
+    let (mapped, state) = functionalish.seq.map_fold<i64, i64, str, Probe>(mut source, 0i64) { move state, move n => ("$n", state + n) }
+    assert mapped == ["1", "2", "3"] && state == 6
+    let source = Probe { end: 5 }
+    let groups = functionalish.seq.group_by(mut source) { n => n % 2 }
+    assert groups.get(0i64)? == [0i64, 2, 4]
+    let source = Probe { end: 5 }
+    let counts = functionalish.seq.count_by_key(mut source) { n => n % 2 }
+    assert counts.get(1i64)? == 2
+    let source = Probe { end: 4 }
+    let (yes, no) = functionalish.seq.partition(mut source) { (n: i64) -> bool => n % 2 == 0 }
+    assert yes == [0i64, 2] && no == [1i64, 3]
+    let source = Probe { end: 4 }
+    assert functionalish.seq.min_by(mut source) { n => -n } == .Some(3i64)
+    let source = Probe { end: 4 }
+    assert functionalish.seq.max_by(mut source) { n => -n } == .Some(0i64)
+    let left = Probe { end: 1000000000 }
+    let right = Probe { at: 1, end: 1000000000 }
+    assert functionalish.seq.compare_with(mut left, mut right) { (a: i64, b: i64) -> std.Ordering => a.cmp(b) } == .Less
+    assert left.pulls == 1 && right.pulls == 1
+    let source = Probe { end: 3 }
+    let indices: Vec<u64> = []
+    functionalish.seq.iteri(mut source) { i, _ => indices.push(i) }
+    assert indices == [0u64, 1, 2]
+    let source = Probe { end: 3 }
+    assert functionalish.seq.length(mut source) == 3
+}
+
+test "lazy map pipelines keep collisions and map only demanded entries" {
+    let map: Map<str, i64> = Map.new()
+    map.insert("a", 1)
+    map.insert("b", 2)
+    let cursor = functionalish.seq.of_map(move map)
+    assert cursor.map.is_some()
+    let mapped = functionalish.kv.lazy.map_values<str, i64, i64, functionalish.seq.MapCursor<str, i64>, Double>(move cursor, Double {})
+    assert mapped.source.map.is_some()
+    let result: Map<str, i64> = functionalish.seq.to_map(mut mapped)
+    assert result.get("a")? == 2 && result.get("b")? == 4
+    let pairs: Vec<(str, i64)> = [("a", 1), ("b", 2), ("a", 3)]
+    let source = functionalish.seq.into_iter(move pairs)
+    let values = functionalish.kv.lazy.values<str, i64, functionalish.seq.Values<(str, i64)>>(move source)
+    let actual: Vec<i64> = functionalish.seq.to_vec(move values)
+    assert actual == [1i64, 2, 3]
+    let source = Probe { end: 4 }
+    let result = functionalish.seq.to_map_by(mut source, { (n: i64) -> i64 => n % 2 }, { (n: i64) -> str => "$n" })
+    assert result.get(0i64)? == "2" && result.get(1i64)? == "3"
+}
+
+test "lazy generic adapters own noncopy strings and preserve duplicate mapped keys" {
+    let words: Vec<str> = ["a", "b", "c"]
+    let windows = functionalish.seq.windowed<str, functionalish.seq.Values<str>>(functionalish.seq.of_vec(words), 2)
+    assert windows.next() == .Some(["a", "b"])
+    assert windows.next() == .Some(["b", "c"])
+    assert windows.next().is_none()
+    let pairs = functionalish.seq.pairwise<str, functionalish.seq.Values<str>>(functionalish.seq.of_vec(words))
+    let expected: Vec<(str, str)> = [("a", "b"), ("b", "c")]
+    assert functionalish.seq.to_vec(move pairs) == expected
+    let scan = functionalish.seq.scan<str, str, functionalish.seq.Values<str>, TextTotal>(functionalish.seq.of_vec(words), "", TextTotal {})
+    assert functionalish.seq.to_vec(move scan) == ["", "a", "ab", "abc"]
+    let reversed = functionalish.seq.rev<str, functionalish.seq.Values<str>>(functionalish.seq.of_vec(words))
+    assert functionalish.seq.to_vec(move reversed) == ["c", "b", "a"]
+    let rows: Vec<Vec<str>> = [["a", "b"], ["c"]]
+    let transpose = functionalish.seq.transpose<str, functionalish.seq.Values<Vec<str>>>(functionalish.seq.into_iter(move rows))
+    assert transpose.next() == .Some(["a", "c"])
+    assert transpose.column == 1
+    assert transpose.next() == .Some(["b"]) && transpose.next().is_none()
+    let rows: Vec<Probe> = [Probe { at: 1, end: 3 }, Probe { at: 4, end: 5 }]
+    let columns = functionalish.seq.transpose_iter<i64, Probe, functionalish.seq.Values<Probe>>(functionalish.seq.into_iter(move rows))
+    assert columns.source.at == 0
+    let .Some(column) = columns.next() else { assert false; return }
+    assert column.at == 0 && columns.column == 1
+    let doubled = functionalish.seq.map(move column, Double {})
+    let values: Vec<i64> = functionalish.seq.to_vec(move doubled)
+    assert values == [2i64, 8]
+    let .Some(column) = columns.next() else { assert false; return }
+    assert functionalish.seq.to_vec(move column) == [2i64]
+    assert columns.next().is_none()
+    let input: Vec<(str, i64)> = [("a", 1), ("b", 2), ("c", 3)]
+    let keys = functionalish.kv.lazy.keys<str, i64, functionalish.seq.Values<(str, i64)>>(functionalish.seq.of_vec(input))
+    assert keys.next() == .Some("a") && keys.source.at == 1
+    let mapped = functionalish.kv.lazy.map_keys<str, i64, str, functionalish.seq.Values<(str, i64)>, SameKey>(functionalish.seq.of_vec(input), SameKey {})
+    assert mapped.next() == .Some(("same", 1i64)) && mapped.source.at == 1
+    let rest: Vec<(str, i64)> = functionalish.seq.to_vec(move mapped)
+    let expected: Vec<(str, i64)> = [("same", 2), ("same", 3)]
+    assert rest == expected
+    let source = functionalish.seq.into_iter(move input)
+    let (keys, values) = functionalish.seq.unzip(mut source)
+    assert keys == words && values == [1i64, 2, 3]
+}
+
+test "streaming terminal empty cases ties and native numeric recipes" {
+    let source = Probe { end: 0 }
+    assert functionalish.seq.min<i64, Probe>(mut source).is_none()
+    assert functionalish.seq.max<i64, Probe>(mut source).is_none()
+    assert functionalish.seq.reduce(mut source) { move a, move b => a + b } == Option<i64>.None
+    let source = Probe { end: 5 }
+    assert functionalish.seq.min<i64, Probe>(mut source) == .Some(0i64)
+    let source = Probe { end: 5 }
+    assert functionalish.seq.max<i64, Probe>(mut source) == .Some(4i64)
+    let source = Probe { end: 5 }
+    assert functionalish.seq.min_by(mut source) { (n: i64) -> i64 => n % 2 } == .Some(0i64)
+    let source = Probe { end: 5 }
+    assert functionalish.seq.max_by(mut source) { (n: i64) -> i64 => n % 2 } == .Some(1i64)
+    let source = Probe { end: 0 }
+    let (values, state) = functionalish.seq.map_fold<i64, i64, i64, Probe>(mut source, 7i64) { move state, move n => (n, state + n) }
+    assert values.is_empty() && state == 7
+    let source = Probe { at: 1, end: 4 }
+    let (sum, count) = functionalish.seq.fold(move source, (0i64, 0u64)) { (state: (i64, u64), n: i64) -> (i64, u64) => (state.0 + n, state.1 + 1) }
+    let mean: Option<f64> = if count == 0 { .None } else { .Some(sum.to_f64() / count.to_f64()) }
+    assert mean == .Some(2.0)
+    let source = Probe { end: 0 }
+    let (_, count) = functionalish.seq.fold(move source, (0i64, 0u64)) { (state: (i64, u64), n: i64) -> (i64, u64) => (state.0 + n, state.1 + 1) }
+    assert count == 0
+}

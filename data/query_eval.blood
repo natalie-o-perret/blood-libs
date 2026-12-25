@@ -1,0 +1,170 @@
+namespace data.query
+
+// apply checks inputs, and evaluate bounds every result before reuse.
+priv fn field_bounded(value: std.json.Value, key: str) -> std.json.Value {
+    value.get(key) ?? std.json.Value.Null
+}
+
+priv fn append(mut out: Vec<std.json.Value>, move items: Vec<std.json.Value>) fails { Error } {
+    if items.len() > 100000 - out.len() { fail Error.TooManyResults }
+    for item in move items { out.push(move item) }
+}
+
+priv fn each(value: std.json.Value) -> Vec<std.json.Value> fails { Error } {
+    let out: Vec<std.json.Value> = []
+    match value {
+        .List { items } => {
+            if items.len() > 100000 { fail Error.TooManyResults }
+            for at in 0..items.len() { out.push(items[at].clone()) }
+        },
+        .Object { .. } => {
+            let keys = data.core.keys(value)
+            if keys.len() > 100000 { fail Error.TooManyResults }
+            for key in keys { out.push(field_bounded(value, key)) }
+        },
+        _ => fail Error.QueryTypeError,
+    }
+    out
+}
+
+priv fn walk(node: Node, items: Vec<std.json.Value>) -> Vec<std.json.Value> fails { Error, data.traversal.Error } {
+    let out: Vec<std.json.Value> = []
+    for item in items { append(mut out, move evaluate(node, item)?)? }
+    out
+}
+
+priv fn mapped(node: Node, value: std.json.Value) -> Vec<std.json.Value> fails { Error, data.traversal.Error } {
+    let out: Vec<std.json.Value> = []
+    match value {
+        .List { items } => {
+            for at in 0..items.len() { append(mut out, move evaluate(node, items[at])?)? }
+        },
+        .Object { .. } => {
+            for key in data.core.keys(value) { append(mut out, move evaluate(node, field_bounded(value, key))?)? }
+        },
+        _ => fail Error.QueryTypeError,
+    }
+    out
+}
+
+priv fn evaluate(node: Node, value: std.json.Value) -> Vec<std.json.Value> fails { Error, data.traversal.Error } {
+    let out = evaluate_node(node, value)?
+    for item in out { check_depth(item)? }
+    out
+}
+
+priv fn evaluate_node(node: Node, value: std.json.Value) -> Vec<std.json.Value> fails { Error, data.traversal.Error } {
+    match node {
+        .Identity => [value.clone()],
+        .Literal { value: literal } => [literal.clone()],
+        .Field { key } => match value {
+            .Object { .. } | .Null => [field_bounded(value, key)],
+            _ => fail Error.QueryTypeError,
+        },
+        .Index { index } => match value {
+            .Null => [std.json.Value.Null],
+            .List { items } => {
+                if index < 0 {
+                    let distance = (-(index + 1)).to_u64() + 1
+                    if distance > items.len() { [std.json.Value.Null] }
+                    else { [items[items.len() - distance].clone()] }
+                } else if index.to_u64() < items.len() { [items[index.to_u64()].clone()] }
+                else { [std.json.Value.Null] }
+            },
+            _ => fail Error.QueryTypeError,
+        },
+        .Each => each(value)?,
+        .Pipe { stages } => {
+            let out = [value.clone()]
+            for stage in stages { out = walk(stage, out)? }
+            out
+        },
+        .Map { inner } => [data.core.list(mapped(inner.view(), value)?)?],
+        .Collect { inner } => [data.core.list(evaluate(inner.view(), value)?)?],
+        .Select { inner } => {
+            let out: Vec<std.json.Value> = []
+            for result in evaluate(inner.view(), value)? {
+                if data.core.truthy(result) { out.push(value.clone()) }
+            }
+            out
+        },
+        .Project { fields } => {
+            let objects = [data.core.object([])?]
+            for field in fields {
+                let values = evaluate(field.1, value)?
+                let out: Vec<std.json.Value> = []
+                for object in objects {
+                    if values.len() > 100000 - out.len() { fail Error.TooManyResults }
+                    for item in values {
+                        let pairs: Vec<(str, std.json.Value)> = []
+                        for key in data.core.keys(object) { pairs.push((key.clone(), field_bounded(object, key))) }
+                        pairs.push((field.0.clone(), item.clone()))
+                        out.push(data.core.object(pairs)?)
+                    }
+                }
+                objects = out
+            }
+            objects
+        },
+        .Builtin { name } => {
+            if name == "values" {
+                if value == std.json.Value.Null { [] } else { [value.clone()] }
+            } else { [builtin(name, value)?] }
+        },
+    }
+}
+
+priv fn builtin(name: str, value: std.json.Value) -> std.json.Value fails { Error, data.traversal.Error } {
+    if name == "type" { return .Str { value: data.core.kind(value) } }
+    if name == "not" { return .Bool { value: !data.core.truthy(value) } }
+    if name == "tostring" {
+        if value is .Str { .. } { return value.clone() }
+        let text = try { data.core.encode(value)? } catch {
+            data.core.EncodingError.InvalidNumber { .. } | data.core.EncodingError.TooDeep => fail Error.QueryTypeError,
+        }
+        return .Str { value: move text }
+    }
+    if name == "tonumber" {
+        if value is .Number { .. } { return value.clone() }
+        if value is .Str { value: text } {
+            let parsed = try std.json.decode<std.json.Value>(text)
+            if parsed is .Ok(number) {
+                if number is .Number { .. } { return number.clone() }
+            }
+        }
+        fail Error.QueryTypeError
+    }
+    match value {
+        .Null => if name == "length" { data.core.number("0") } else { fail Error.QueryTypeError },
+        .Str { value: text } => {
+            if name != "length" { fail Error.QueryTypeError }
+            let length = 0u64
+            for c in text.chars() { length = length + 1 }
+            data.core.number("$length")
+        },
+        .List { items } => {
+            if name == "length" { return data.core.number("${items.len()}") }
+            if name == "first" { return if items.len() == 0 { .Null } else { items[0].clone() } }
+            if name == "last" { return if items.len() == 0 { .Null } else { items[items.len() - 1].clone() } }
+            if name == "keys" || name == "reverse" {
+                let out: Vec<std.json.Value> = []
+                for at in 0..items.len() {
+                    out.push(if name == "keys" { data.core.number("$at") } else { items[items.len() - at - 1].clone() })
+                }
+                return data.core.list(out)?
+            }
+            fail Error.QueryTypeError
+        },
+        .Object { .. } => {
+            let keys = data.core.keys(value)
+            if name == "length" { return data.core.number("${keys.len()}") }
+            if name == "keys" {
+                let out: Vec<std.json.Value> = []
+                for key in keys { out.push(.Str { value: key.clone() }) }
+                return data.core.list(out)?
+            }
+            fail Error.QueryTypeError
+        },
+        .Bool { .. } | .Number { .. } => fail Error.QueryTypeError,
+    }
+}

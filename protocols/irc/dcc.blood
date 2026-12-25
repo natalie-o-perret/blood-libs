@@ -1,0 +1,162 @@
+namespace irc.dcc
+
+@derive(Copy, Eq)
+pub enum Mode { Active, Passive(u32) }
+@derive(Eq)
+pub struct Offer { filename: str, host: str, port: u16, size: u64, mode: Mode }
+@derive(Eq)
+pub struct Resume { filename: str, port: u16, position: u64, token: Option<u32> = .None }
+
+pub fn uint(text: str) -> u64 fails { irc.Error } {
+    try { std.num.parse_u64(text)? } catch { std.Malformed { .. } | std.Overflow { .. } => fail irc.Error.Malformed }
+}
+
+priv fn filename(text: str) -> (str, Vec<str>) from {} fails { irc.Error } {
+    if !irc.safe(text) { fail irc.Error.Malformed }
+    let end = if text.starts_with("\"") { text.find_from("\"", 1) ?? text.len() } else { text.find(" ") ?? text.len() }
+    let start: u64 = if text.starts_with("\"") { 1 } else { 0 }
+    if end == text.len() || end == start { fail irc.Error.Malformed }
+    let rest = end + start
+    if rest >= text.len() || text.byte(rest) != 32 { fail irc.Error.Malformed }
+    (text[start..end].clone(), irc.words(text[rest..text.len()].clone()))
+}
+
+priv fn host(text: str) -> str fails { irc.Error } {
+    let number: Option<u64> = try { .Some(std.num.parse_u64(text)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+    if number is .Some(n) {
+        if n > 4294967295 { fail irc.Error.InvalidHost }
+        return "${n / 16777216}.${n / 65536 % 256}.${n / 256 % 256}.${n % 256}"
+    }
+    try { std.sys.IpAddr.parse(text)?.text() } catch { std.Malformed { .. } => fail irc.Error.InvalidHost }
+}
+
+pub fn parse_send(args: str) -> Offer from {} fails { irc.Error } {
+    let (name, parts) = filename(args)?
+    if parts.len() < 2 || parts.len() > 4 { fail irc.Error.Malformed }
+    let port = uint(parts[1])?
+    if port > 65535 { fail irc.Error.InvalidPort }
+    let token = if parts.len() == 4 { uint(parts[3])? } else { 0 }
+    if token > 4294967295 { fail irc.Error.Malformed }
+    Offer { filename: move name, host: host(parts[0])?, port: port.to_u16(),
+        size: if parts.len() >= 3 { uint(parts[2])? } else { 0 },
+        mode: if port == 0 || parts.len() == 4 { .Passive(token.to_u32()) } else { .Active } }
+}
+
+priv fn quoted(name: str) -> str fails { irc.Error } {
+    if name.is_empty() || !irc.safe(name) || name.contains("\"") { fail irc.Error.Malformed }
+    if name.contains(" ") { "\"${name}\"" } else { name.clone() }
+}
+
+pub fn format_send(offer: Offer) -> str fails { irc.Error } {
+    let address = host(offer.host)?
+    let parts = address.split(".")
+    let wire_host = if parts.len() == 4 {
+        "${uint(parts[0])? * 16777216 + uint(parts[1])? * 65536 + uint(parts[2])? * 256 + uint(parts[3])?}"
+    } else { address.clone() }
+    let base = "SEND ${quoted(offer.filename)?} ${wire_host} ${offer.port} ${offer.size}"
+    match offer.mode { .Passive(token) if token != 0 => "${base} ${token}", _ => base }
+}
+
+pub fn parse_resume(text: str) -> Resume from {} fails { irc.Error } {
+    let (name, parts) = filename(text)?
+    if parts.len() != 2 && parts.len() != 3 { fail irc.Error.Malformed }
+    let port = uint(parts[0])?
+    if port > 65535 { fail irc.Error.InvalidPort }
+    let token: Option<u32> = if parts.len() == 3 {
+        let n = uint(parts[2])?
+        if n > 4294967295 { fail irc.Error.Malformed }
+        .Some(n.to_u32())
+    } else { .None }
+    Resume { filename: move name, port: port.to_u16(), position: uint(parts[1])?, token: move token }
+}
+
+pub fn format_resume(value: Resume, accept: bool) -> str fails { irc.Error } {
+    let command = if accept { "ACCEPT" } else { "RESUME" }
+    let out = "${command} ${quoted(value.filename)?} ${value.port} ${value.position}"
+    if value.token is .Some(token) { out.push(" ${token}") }
+    out
+}
+
+/// DCC acknowledgements are cumulative byte counts modulo 2^32, in network order.
+pub fn ack(transferred: u64) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u32_be((transferred % 4294967296).to_u32())
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+pub fn read_ack(bytes: [u8]) -> u32 fails { irc.Error } {
+    if bytes.len() != 4 { fail irc.Error.Malformed }
+    bytes[0].to_u32() * 16777216 + bytes[1].to_u32() * 65536 + bytes[2].to_u32() * 256 + bytes[3].to_u32()
+}
+
+/// Receive exactly the advertised remaining bytes, with cumulative ACKs.
+/// The caller owns transport deadlines, the destination and atomic file replacement.
+pub fn receive(fd: std.os.Fd, size: u64, offset: u64, max_bytes: u64) -> Vec<u8> needs { std.sys.Net } fails { irc.Error, std.sys.IoError } {
+    if offset > size || size - offset > max_bytes { fail irc.Error.InvalidLimit }
+    let out = std.bytes.Bytes.new()
+    while out.len() < size - offset {
+        let n = std.sys.Net.recv_upto(fd, mut out, std.num.min(32768, size - offset - out.len()))?
+        if n == 0 { fail irc.Error.TransferIncomplete }
+        std.sys.Net.send(fd, ack(offset + out.len()))?
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Send bytes from an accepted active or reverse-DCC connection, checking full ACKs.
+pub fn send(fd: std.os.Fd, bytes: [u8], offset: u64) needs { std.sys.Net } fails { irc.Error, std.sys.IoError } {
+    if offset > bytes.len() { fail irc.Error.InvalidLimit }
+    let at = offset
+    while at < bytes.len() {
+        let end = std.num.min(bytes.len(), at + 32768)
+        std.sys.Net.send(fd, bytes[at..end])?
+        let acknowledged = at
+        while acknowledged < end {
+            let received = std.bytes.Bytes.new()
+            while received.len() < 4 {
+                if std.sys.Net.recv_upto(fd, mut received, 4 - received.len())? == 0 { fail irc.Error.TransferIncomplete }
+            }
+            let low = read_ack(received)?.to_u64()
+            let next = acknowledged / 4294967296 * 4294967296 + low
+            if next < acknowledged { next = next + 4294967296 }
+            if next <= acknowledged || next > end { fail irc.Error.Malformed }
+            acknowledged = next
+        }
+        at = end
+    }
+}
+
+/// A bounded active-DCC download, including connect/read/ACK deadlines.
+/// Passive offers require the caller to accept the reverse connection instead.
+pub fn download(offer: Offer, max_bytes: u64, timeout_ns: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Clock } fails { irc.Error, std.sys.IoError } {
+    if offer.mode != .Active || offer.port == 0 || offer.size > max_bytes || timeout_ns == 0 { fail irc.Error.InvalidConfig }
+    let address = try { std.sys.SocketAddr.parse_ip(offer.host, offer.port)? } catch { std.Malformed { .. } => fail irc.Error.InvalidHost }
+    let fd = std.sys.Net.connect(address, .Some(std.os.Timespec { sec: 2, nsec: 0 }))?
+    defer { let _ = try std.sys.Net.close(move fd) }
+    std.sys.Net.set_nonblocking(fd, true)?
+    let started = std.sys.Clock.now()
+    let out = std.bytes.Bytes.new()
+    let pending = std.bytes.Bytes.new()
+    let sent: u64 = 0
+    while out.len() < offer.size || sent < pending.len() {
+        if std.sys.Clock.now() - started >= timeout_ns { fail std.sys.IoError { kind: .TimedOut, path: "DCC transfer" } }
+        if sent < pending.len() {
+            let written: Option<u64> = try { .Some(std.sys.Net.send_from(fd, pending, sent)?) }
+                catch { std.sys.IoError { kind: .WouldBlock, .. } => .None, _ => ? }
+            if written is .Some(n) {
+                if n == 0 { fail irc.Error.TransferIncomplete }
+                sent = sent + n
+            }
+        } else if out.len() < offer.size {
+            let received: Option<u64> = try { .Some(std.sys.Net.recv_upto(fd, mut out, std.num.min(32768, offer.size - out.len()))?) }
+                catch { std.sys.IoError { kind: .WouldBlock, .. } => .None, _ => ? }
+            if received is .Some(n) {
+                if n == 0 { fail irc.Error.TransferIncomplete }
+                pending.clear()
+                pending.push_bytes(ack(out.len()))
+                sent = 0
+            }
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 1000000 })
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

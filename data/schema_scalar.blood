@@ -1,0 +1,83 @@
+namespace data.schema_example
+
+priv fn scalar(kind: str, value: std.json.Value) -> std.json.Value fails { InvalidExample } {
+    if (kind == "string" && (value is .Str { .. })) || (kind == "boolean" && (value is .Bool { .. })) || (kind == "null" && value == std.json.Value.Null) { return value.clone() }
+    if kind == "boolean" {
+        if value is .Str { value: text } {
+            return match text.trim() {
+                "true" | "TRUE" | "True" | "t" | "T" | "1" => .Bool { value: true },
+                "false" | "FALSE" | "False" | "f" | "F" | "0" => .Bool { value: false },
+                _ => fail InvalidExample {},
+            }
+        }
+    }
+    if kind == "integer" {
+        if value is .Str { value: text } {
+            let integer = try { std.num.parse_i64(text.trim())? } catch {
+                std.Malformed { .. } | std.Overflow {} => fail InvalidExample {},
+            }
+            return data.core.number("$integer")
+        }
+        if value is .Number { value: number } { return integer(number.text)? }
+    }
+    if kind == "number" {
+        let text = match value {
+            .Number { value: number } => number.text.clone(),
+            .Str { value: text } => text.clone(),
+            _ => fail InvalidExample {},
+        }
+        let parsed = try { std.json.decode<std.json.Number>(text.trim())? } catch {
+            std.json.Bad { .. } => fail InvalidExample {},
+        }
+        return .Number { value: move parsed }
+    }
+    fail InvalidExample {}
+}
+
+// Shift decimal digits, never through floating point or a rounded decimal value.
+priv fn integer(token: str) -> std.json.Value fails { InvalidExample } {
+    let parsed = try { std.json.decode<std.json.Number>(token)? } catch {
+        std.json.Bad { .. } => fail InvalidExample {},
+    }
+    if parsed.text != token { fail InvalidExample {} }
+    let negative = token.starts_with("-")
+    let at = if negative { 1u64 } else { 0u64 }
+    let digits = ""
+    let fraction = 0u64
+    let decimal = false
+    while at < token.len() && token.byte(at) != 'e' && token.byte(at) != 'E' {
+        if token.byte(at) == '.' { decimal = true }
+        else {
+            digits.push(token[at..at + 1])
+            if decimal { fraction = fraction + 1 }
+        }
+        at = at + 1
+    }
+    let start = 0u64
+    while start < digits.len() && digits.byte(start) == '0' { start = start + 1 }
+    if start == digits.len() { return data.core.number("0") }
+    digits = digits[start..digits.len()].clone()
+    let exponent = 0i64
+    if at < token.len() {
+        exponent = try { std.num.parse_i64(token[at + 1..token.len()])? } catch {
+            std.Malformed { .. } | std.Overflow {} => fail InvalidExample {},
+        }
+    }
+    let scale = try { std.i64.checked_sub(exponent, fraction.to_i64())? } catch {
+        std.Overflow {} => fail InvalidExample {},
+    }
+    if scale < 0 {
+        if scale < -digits.len().to_i64() { fail InvalidExample {} }
+        let end = digits.len() - (-scale).to_u64()
+        for i in end..digits.len() { if digits.byte(i) != '0' { fail InvalidExample {} } }
+        digits = digits[0..end].clone()
+    } else {
+        if scale > 19 || digits.len() > 19 - scale.to_u64() { fail InvalidExample {} }
+        digits.push(std.text.repeat("0", scale.to_u64()))
+    }
+    let signed = if negative { "-$digits" } else { digits }
+    let result = try { std.num.parse_i64(signed)? } catch {
+        std.Malformed { .. } | std.Overflow {} => fail InvalidExample {},
+    }
+    data.core.number("$result")
+}

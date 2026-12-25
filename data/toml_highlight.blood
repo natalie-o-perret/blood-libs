@@ -1,0 +1,59 @@
+namespace data.toml_highlight
+
+pub fn tokens(source: str) -> Vec<data.highlight.Token> fails { data.codec.Error } { tokens_version(source, .V1_0)? }
+
+pub fn tokens_version(source: str, version: data.toml.Version) -> Vec<data.highlight.Token> fails { data.codec.Error } {
+    data.toml.validate(source, version)?
+    let out: Vec<data.highlight.Token> = []
+    let stack: Vec<u8> = []
+    let key = true
+    let header = false
+    let at = 0u64
+    while at < source.len() {
+        let c = source.byte(at)
+        let end = at + 1
+        let kind: data.highlight.Kind = .Punctuation
+        if c == '#' {
+            kind = .Comment
+            end = data.highlight.until(source, at, "\r\n")
+        } else if c == ' ' || c == '\t' {
+            kind = .Plain
+            while end < source.len() && (source.byte(end) == ' ' || source.byte(end) == '\t') { end += 1 }
+        } else if c == '\r' || c == '\n' {
+            kind = .Plain
+            if stack.is_empty() { key = true }
+        } else if c == '"' || c == '\'' {
+            kind = if key { .Key } else { .String }
+            let escaped = false
+            while end < source.len() {
+                let next = source.byte(end)
+                end += 1
+                if escaped { escaped = false }
+                else if c == '"' && next == '\\' { escaped = true }
+                else if next == c { break }
+            }
+        } else if c == '=' { key = false }
+        else if c == '[' && key && stack.is_empty() { header = true }
+        else if c == '[' { stack.push(0) }
+        else if c == ']' && header { header = false }
+        else if c == ']' || c == '}' {
+            key = false
+            let _ = stack.pop() ?? 0
+        } else if c == '{' {
+            key = true
+            stack.push(1)
+        }
+        else if c == ',' { key = !stack.is_empty() && stack[stack.len() - 1] == 1 }
+        else if c != '.' || !key {
+            end = data.highlight.until(source, at, if key { " \t\r\n.=]" } else { " \t\r\n,]}#" })
+            let text = source[at..end].clone()
+            kind = if key { .Key } else if text == "true" || text == "false" { .Boolean } else { .Number }
+        }
+        out.push(data.highlight.token(source, at, end, kind))
+        at = end
+    }
+    out
+}
+
+pub fn render(source: str, colour: bool) -> str fails { data.codec.Error } { render_version(source, .V1_0, colour)? }
+pub fn render_version(source: str, version: data.toml.Version, colour: bool) -> str fails { data.codec.Error } { data.highlight.render(tokens_version(source, version)?, colour) }

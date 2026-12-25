@@ -1,0 +1,40 @@
+namespace typed_sql.query
+
+priv fn rows(s: str, params: [sql.Val]) -> sql.Rows needs { sql.Db } fails { sql.Error } {
+    match sql.Db.run(.Auto, .Query, s, params, 0u64)? {
+        .Rows { rows } => move rows,
+        .Exec { .. } => fail sql.Error.Internal,
+    }
+}
+
+/// Execute a query and decode every row, propagating database and scan failures.
+pub fn query_all<T: typed_sql.scan.Mapper>(s: str, params: [sql.Val]) -> Vec<T>
+needs { sql.Db } fails { sql.Error } {
+    let result = rows(s, params)?
+    let out: Vec<T> = Vec.with_capacity<T>(result.items.len())
+    for record in result.items {
+        out.push(typed_sql.scan.decode<T>(result.columns.view_of(), record)?)
+    }
+    out
+}
+
+/// Decode the first row, or None. Additional rows are deliberately ignored.
+pub fn query_one<T: typed_sql.scan.Mapper>(s: str, params: [sql.Val]) -> Option<T>
+needs { sql.Db } fails { sql.Error } {
+    let result = rows(s, params)?
+    if result.items.is_empty() { return .None }
+    .Some(typed_sql.scan.decode<T>(result.columns.view_of(), result.items[0u64])?)
+}
+
+/// Decode until the callback returns false. The backend materialises raw rows first.
+pub fn query<T: typed_sql.scan.Mapper>(
+    s: str,
+    params: [sql.Val],
+    visit: (move T) -> bool from { visit } fails E,
+) needs { sql.Db } fails { sql.Error, E } {
+    let result = rows(s, params)?
+    for record in result.items {
+        let value = typed_sql.scan.decode<T>(result.columns.view_of(), record)?
+        if !visit(move value)? { break }
+    }
+}

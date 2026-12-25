@@ -1,0 +1,190 @@
+namespace functionalish.seq;
+
+pub trait Comparer<T> { fn compare(mut s: Self, a: T, b: T) -> std.Ordering; }
+pub trait BackFolder<T, S> { fn step(mut s: Self, x: T, state: S) -> S from {}; }
+
+/// A whole-input operation starts on the first pull, never at pipeline construction.
+pub struct Buffered<I, F, T, U> { priv source: I, priv operation: F, priv active: Values<U>, priv ready: bool = false, priv marker: Option<T> = .None }
+fn buffered<T, U, I: std.Iter<T>, F: Transform<Vec<T>, Vec<U>>>(move source: I, move operation: F) -> Buffered<I, F, T, U> {
+    Buffered { source: move source, operation: move operation, active: into_iter(Vec.new<U>()) }
+}
+impl<T, U: std.Storable, I: std.Iter<T>, F: Transform<Vec<T>, Vec<U>>> std.Iter<U> for Buffered<I, F, T, U> {
+    fn next(mut s: Self) -> Option<U> {
+        if !s.ready {
+            let input = drain(mut s.source)
+            s.active = into_iter(Transform.apply(mut s.operation, move input))
+            s.ready = true
+        }
+        std.Iter.next(mut s.active)
+    }
+}
+
+@derive(Copy)
+pub struct Reverse<T> { priv marker: Option<T> = .None }
+impl<T> Transform<Vec<T>, Vec<T>> for Reverse<T> {
+    fn apply(mut s: Self, move values: Vec<T>) -> Vec<T> { values.reverse(); values }
+}
+pub fn rev<T, I: std.Iter<T>>(move source: I) -> Buffered<I, Reverse<T>, T, T> { buffered(move source, Reverse<T> {}) }
+
+pub struct Sort<F, T> { priv comparer: F, priv marker: Option<T> = .None }
+fn sort_values<T, F: Comparer<T>>(mut values: Vec<T>, mut comparer: F) {
+    values.sort_by { a, b => Comparer.compare(mut comparer, a, b) }
+}
+impl<T, F: Comparer<T>> Transform<Vec<T>, Vec<T>> for Sort<F, T> {
+    fn apply(mut s: Self, move values: Vec<T>) -> Vec<T> {
+        sort_values(mut values, mut s.comparer)
+        values
+    }
+}
+pub fn sort_with<T, I: std.Iter<T>, F: Comparer<T>>(move source: I, move comparer: F) -> Buffered<I, Sort<F, T>, T, T> {
+    buffered(move source, Sort { comparer: move comparer })
+}
+pub struct KeyOrder<F, K> { priv projection: F, priv descending: bool, priv marker: Option<K> = .None }
+impl<T, K: std.Ord, F: Projection<T, K>> Comparer<T> for KeyOrder<F, K> {
+    fn compare(mut s: Self, a: T, b: T) -> std.Ordering {
+        let left = Projection.project(mut s.projection, a)
+        let right = Projection.project(mut s.projection, b)
+        if s.descending { right.cmp(left) } else { left.cmp(right) }
+    }
+}
+pub fn sort_by<T, K: std.Ord, I: std.Iter<T>, F: Projection<T, K>>(move source: I, move projection: F) -> Buffered<I, Sort<KeyOrder<F, K>, T>, T, T> {
+    sort_with(move source, KeyOrder { projection: move projection, descending: false })
+}
+pub fn sort_by_descending<T, K: std.Ord, I: std.Iter<T>, F: Projection<T, K>>(move source: I, move projection: F) -> Buffered<I, Sort<KeyOrder<F, K>, T>, T, T> {
+    sort_with(move source, KeyOrder { projection: move projection, descending: true })
+}
+
+pub struct Split<I, T> { priv source: I, priv values: Vec<T> = [], priv count: u64, priv group: u64 = 0, priv at: u64 = 0, priv ready: bool = false }
+pub fn split_into<T, I: std.Iter<T>>(move source: I, count: u64) -> Split<I, T> {
+    Split { source: move source, count }
+}
+impl<T: std.Clone + std.Storable, I: std.Iter<T>> std.Iter<Vec<T>> for Split<I, T> {
+    fn next(mut s: Self) -> Option<Vec<T>> {
+        if s.count == 0 { return .None }
+        if !s.ready { s.values = drain(mut s.source); s.ready = true }
+        if s.at == s.values.len() { return .None }
+        let size = s.values.len() / s.count + if s.group < s.values.len() % s.count { 1u64 } else { 0u64 }
+        let output: Vec<T> = []
+        for i in s.at..(s.at + size) { output.push(s.values[i].clone()) }
+        s.at += size
+        s.group += 1
+        let result: Option<Vec<T>> = .Some(move output)
+        Option.take(mut result)
+    }
+}
+
+pub struct ScanBack<F, S, T> { priv folder: F, priv initial: Option<S>, priv marker: Option<T> = .None }
+impl<T, S: std.Clone + std.Storable, F: BackFolder<T, S>> Transform<Vec<T>, Vec<S>> for ScanBack<F, S, T> {
+    fn apply(mut s: Self, move values: Vec<T>) -> Vec<S> {
+        let .Some(state) = Option.take(mut s.initial) else { assert false; return [] }
+        let output: Vec<S> = [state.clone()]
+        let i = values.len()
+        while i > 0 {
+            i -= 1
+            state = BackFolder.step(mut s.folder, values[i], state)
+            output.push(state.clone())
+        }
+        output.reverse()
+        output
+    }
+}
+pub fn scan_back<T, S: std.Clone + std.Storable, I: std.Iter<T>, F: BackFolder<T, S>>(move source: I, move initial: S, move folder: F) -> Buffered<I, ScanBack<F, S, T>, T, S> {
+    buffered(move source, ScanBack { folder: move folder, initial: .Some(move initial) })
+}
+
+pub struct Permute<F, T> { priv destination: F, priv marker: Option<T> = .None }
+impl<T: std.Clone, F: Transform<u64, u64>> Transform<Vec<T>, Vec<T>> for Permute<F, T> {
+    fn apply(mut s: Self, move values: Vec<T>) -> Vec<T> {
+        let out = values.clone()
+        let seen: Set<u64> = Set.new()
+        for i in 0..values.len() {
+            let at = Transform.apply(mut s.destination, i)
+            assert at < values.len() && seen.insert(at)
+            out[at] = values[i].clone()
+        }
+        out
+    }
+}
+/// Invalid destination permutations trap on the first pull, rather than producing holes.
+pub fn permute<T: std.Clone, I: std.Iter<T>, F: Transform<u64, u64>>(move source: I, move destination: F) -> Buffered<I, Permute<F, T>, T, T> {
+    buffered(move source, Permute { destination: move destination })
+}
+
+pub struct Transpose<I, T> { priv source: I, priv rows: Vec<Vec<T>> = [], priv column: u64 = 0, priv width: u64 = 0, priv ready: bool = false }
+pub fn transpose<T, I: std.Iter<Vec<T>>>(move source: I) -> Transpose<I, T> { Transpose { source: move source } }
+impl<T: std.Clone + std.Storable, I: std.Iter<Vec<T>>> std.Iter<Vec<T>> for Transpose<I, T> {
+    fn next(mut s: Self) -> Option<Vec<T>> {
+        if !s.ready {
+            s.rows = drain(mut s.source)
+            for row in s.rows { s.width = std.num.max(s.width, row.len()) }
+            s.ready = true
+        }
+        if s.column == s.width { return .None }
+        let output: Vec<T> = []
+        for i in 0..s.rows.len() { if s.column < s.rows[i].len() { output.push(s.rows[i][s.column].clone()) } }
+        s.column += 1
+        let result: Option<Vec<T>> = .Some(move output)
+        Option.take(mut result)
+    }
+}
+
+/// Iterator rows become iterator columns. Input rows buffer once, one owned column is prepared per pull.
+pub struct TransposeIter<I, J, T> { priv source: I, priv rows: Vec<Vec<T>> = [], priv column: u64 = 0, priv width: u64 = 0, priv ready: bool = false, priv marker: Option<J> = .None }
+pub fn transpose_iter<T, J: std.Iter<T>, I: std.Iter<J>>(move source: I) -> TransposeIter<I, J, T> { TransposeIter { source: move source } }
+impl<T: std.Clone + std.Storable, J: std.Iter<T>, I: std.Iter<J>> std.Iter<Values<T>> for TransposeIter<I, J, T> {
+    fn next(mut s: Self) -> Option<Values<T>> {
+        if !s.ready {
+            loop {
+                match std.Iter.next(mut s.source) {
+                    .None => break,
+                    .Some(row) => { let values = drain(mut row); s.width = std.num.max(s.width, values.len()); s.rows.push(move values) },
+                }
+            }
+            s.ready = true
+        }
+        if s.column == s.width { return .None }
+        let output: Vec<T> = []
+        for i in 0..s.rows.len() { if s.column < s.rows[i].len() { output.push(s.rows[i][s.column].clone()) } }
+        s.column += 1
+        let result: Option<Values<T>> = .Some(into_iter(move output))
+        Option.take(mut result)
+    }
+}
+
+pub struct AllPairs<I, J, T, U> { priv left: I, priv right: J, priv right_values: Vec<U> = [], priv current: Option<T> = .None, priv at: u64 = 0, priv ready: bool = false, priv done: bool = false }
+pub fn all_pairs<T, U, I: std.Iter<T>, J: std.Iter<U>>(move left: I, move right: J) -> AllPairs<I, J, T, U> {
+    AllPairs { left: move left, right: move right }
+}
+impl<T: std.Clone + std.Storable, U: std.Clone + std.Storable, I: std.Iter<T>, J: std.Iter<U>> std.Iter<(T, U)> for AllPairs<I, J, T, U> {
+    fn next(mut s: Self) -> Option<(T, U)> {
+        if s.done { return .None }
+        if !s.ready { s.right_values = drain(mut s.right); s.ready = true }
+        if s.right_values.is_empty() { s.done = true; return .None }
+        if s.current.is_none() {
+            s.current = std.Iter.next(mut s.left)
+            s.at = 0
+        }
+        match s.current {
+            .None => { s.done = true; .None },
+            .Some(left) => {
+                let result: Option<(T, U)> = .Some((left.clone(), s.right_values[s.at].clone()))
+                s.at += 1
+                if s.at == s.right_values.len() { s.current = .None }
+                Option.take(mut result)
+            },
+        }
+    }
+}
+
+pub struct MapCursor<K, V> { priv map: Option<Map<K, V>>, priv active: Values<(K, V)> }
+/// Consumes the map. Entry conversion is deferred until the first pull.
+pub fn of_map<K, V>(move map: Map<K, V>) -> MapCursor<K, V> { MapCursor { map: .Some(move map), active: into_iter(Vec.new<(K, V)>()) } }
+impl<K: std.Storable, V: std.Storable> std.Iter<(K, V)> for MapCursor<K, V> {
+    fn next(mut s: Self) -> Option<(K, V)> {
+        if Option.take(mut s.map) is .Some(map) {
+            // shortcut: entries buffer on first pull, replace when generic keys_view clones can escape as owned keys.
+            s.active = into_iter(Map.into_entries(move map))
+        }
+        std.Iter.next(mut s.active)
+    }
+}

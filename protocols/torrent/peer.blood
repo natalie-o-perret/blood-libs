@@ -1,0 +1,110 @@
+namespace torrent.peer
+
+pub const PEER_TIMEOUT_NS: u64 = 30000000000
+
+pub struct Connection {
+    priv fd: std.os.Fd,
+    priv poll: std.sys.Poller,
+    priv events: Vec<std.sys.PollEvent>,
+}
+
+pub fn deadline(timeout_ns: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    now + std.num.min(timeout_ns, 18446744073709551615u64 - now)
+}
+
+pub fn check_deadline(until: u64) needs { std.sys.Clock } fails { torrent.Error } {
+    if std.tasks.scope_cancelled() { fail torrent.Error.Cancelled }
+    if std.sys.Clock.now() >= until { fail torrent.Error.TimedOut }
+}
+
+priv fn wait(mut c: Connection, writable: bool, until: u64) needs { std.sys.Poll, std.sys.Clock } fails { torrent.Error, std.sys.IoError } {
+    std.sys.Poll.modify_fd(mut c.poll, c.fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(if writable { .Writable } else { .Readable }))?
+    loop {
+        check_deadline(until)?
+        let now = std.sys.Clock.now()
+        if now >= until { fail torrent.Error.TimedOut }
+        let remaining = until - now
+        if std.sys.Poll.wait(mut c.poll, mut c.events, .Some(std.num.min(remaining, 100000000)))? > 0 { return }
+    }
+}
+
+/// Takes ownership of a TCP socket. Closing the connection closes its poller and socket.
+pub fn Connection.from_fd(move fd: std.os.Fd) -> Connection needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    let poll = std.sys.Poll.open()?
+    errdefer close_poll(mut poll)
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    Connection { fd: move fd, poll: move poll, events: [] }
+}
+
+priv fn close_poll(mut poll: std.sys.Poller) needs { std.sys.Poll } { std.sys.Poll.close(mut poll) ?? () }
+
+pub fn Connection.close(move c: Connection) needs { std.sys.Net, std.sys.Poll } {
+    let Connection { fd, poll, .. } = move c
+    close_poll(mut poll)
+    std.sys.Net.close_quiet(move fd)
+}
+
+pub fn dial(address: std.sys.SocketAddr, info_hash: [u8; 20], peer_id: [u8; 20], until: u64) -> Connection
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { torrent.Error, std.sys.IoError } {
+    check_deadline(until)?
+    let start = std.sys.Net.connect_start(address)?
+    let (fd, pending) = match move start {
+        .Connected(fd) => (move fd, false),
+        .InProgress(fd) => (move fd, true),
+    }
+    let conn = Connection.from_fd(move fd)?
+    errdefer Connection.close(move conn)
+    if pending { wait(mut conn, true, until)?; std.sys.Net.connect_finish(conn.fd)? }
+    conn.send_bytes(torrent.wire.handshake(info_hash, peer_id), until)?
+    let response = conn.read_exact(68, until)?
+    let _remote_id = torrent.wire.read_handshake(response, info_hash)?
+    move conn
+}
+
+pub fn Connection.send_bytes(mut c: Connection, data: [u8], until: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { torrent.Error, std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(data)
+    let at = 0u64
+    while at < out.len() {
+        check_deadline(until)?
+        let count = try { std.sys.Net.send_from(c.fd, out, at)? } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => { wait(mut c, true, until)?; continue },
+            _ => ?,
+        }
+        if count == 0 { fail torrent.Error.Incomplete }
+        if count > out.len() - at { fail torrent.Error.Invalid { field: "send count" } }
+        at = at + count
+    }
+}
+
+pub fn Connection.read_exact(mut c: Connection, length: u64, until: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { torrent.Error, std.sys.IoError } {
+    if length > torrent.wire.MAX_MESSAGE_SIZE + 4 { fail torrent.Error.TooLarge }
+    let bytes = std.bytes.Bytes.new()
+    while bytes.len() < length {
+        check_deadline(until)?
+        let result = try std.sys.Net.recv_upto(c.fd, mut bytes, length - bytes.len())
+        match result {
+            .Ok(0) => fail torrent.Error.Incomplete,
+            .Ok(_) => {},
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => wait(mut c, false, until)?,
+            .Err(e) => fail e,
+        }
+    }
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+pub fn Connection.send(mut c: Connection, message: torrent.wire.Message, until: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { torrent.Error, std.sys.IoError } {
+    c.send_bytes(torrent.wire.encode(message)?, until)?
+}
+
+pub fn Connection.read(mut c: Connection, until: u64) -> torrent.wire.Message needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { torrent.Error, std.sys.IoError } {
+    let bytes = c.read_exact(4, until)?
+    let length = std.bytes.load_u32_be(bytes, 0).to_u64()
+    if length > torrent.wire.MAX_MESSAGE_SIZE { fail torrent.Error.TooLarge }
+    let payload = c.read_exact(length, until)?
+    for byte in payload { bytes.push(byte) }
+    torrent.wire.decode(bytes)?.message
+}

@@ -1,0 +1,11 @@
+Package {
+    name: "torrent.cli"
+    entry: "torrent.cli.main"
+    version: "0.1.0"
+    caps: [.Net, .Clock, .Random, .Fs, .Env, .Stdio, .Process, .Scheduler]
+    deps: [
+        Dep { name: "torrent", source: .Path { path: ".." }, caps: [.Net, .Clock, .Random, .Fs, .Env, .Stdio, .Process, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    ffi: Ffi { symbols: ["renameat2", "renamex_np"] }
+}

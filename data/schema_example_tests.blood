@@ -1,0 +1,101 @@
+namespace data.schema_example
+
+priv fn example(text: str) -> str fails { std.json.Bad, Error, data.core.EncodingError } {
+    let schema = std.json.decode<std.json.Value>(text)?
+    data.core.encode(request(schema, schema)?)?
+}
+
+test "Roc request examples, candidate order and scalar coercion" {
+    let cases = [
+        (r#"{"type":"string"}"#, "\"string\""),
+        (r#"{"type":"integer","example":"7"}"#, "7"),
+        (r#"{"type":"number","examples":["1.5"]}"#, "1.5"),
+        (r#"{"type":"boolean","default":"false"}"#, "false"),
+        (r#"{"type":"integer","example":"bad","default":3}"#, "3"),
+        (r#"{"type":"string","example":"first","default":"second"}"#, "\"first\""),
+        (r#"{"type":"string","const":"yes","enum":["no"]}"#, "\"yes\""),
+        (r#"{"type":"string","enum":["new","done"]}"#, "\"new\""),
+        (r#"{"type":"object","const":[1],"properties":{"id":{"type":"integer"}}}"#, r#"{"id":1}"#),
+        (r#"{"type":"array","items":{"type":"integer"},"example":["1","2"]}"#, "[1,2]"),
+        (r#"{"type":"array","items":{"type":"boolean"}}"#, "[true]"),
+        (r#"{"type":"object","additionalProperties":{"type":"boolean"},"example":{"flag":"true"}}"#, r#"{"flag":true}"#),
+        (r#"{"type":["null","string"],"format":"email"}"#, "\"user@example.com\""),
+        (r#"{"type":"null","example":null}"#, "null"),
+        (r#"{"type":"array"}"#, "[null]"),
+        (r#"{"type":"object","additionalProperties":true}"#, r#"{"<any>":null}"#),
+        (r#"{"type":"object","additionalProperties":{"type":"integer"}}"#, r#"{"<any>":1}"#),
+        ("true", "\"string\""),
+    ]
+    for pair in cases { assert example(pair.0)? == pair.1 }
+}
+
+test "Roc request examples omit read-only fields and redact nested secrets" {
+    let cases = [
+        (r#"{"type":"object","properties":{"id":{"type":"integer","readOnly":true},"apiToken":{"default":"private"},"password":{"type":"string"}}}"#, r#"{"apiToken":"<redacted>","password":"<redacted>"}"#),
+        (r#"{"type":"object","example":{"value":2,"nested":{"secret":"private"}}}"#, r#"{"nested":{"secret":"<redacted>"},"value":2}"#),
+        (r#"{"type":"string","format":"password","example":"private"}"#, "\"<redacted>\""),
+        (r#"{"type":"object","example":{"id":2,"name":"ok"},"properties":{"id":{"readOnly":true}}}"#, r#"{"name":"ok"}"#),
+        (r#"{"type":"object","example":{"nested":[{"API_KEY":"hidden","ok":1}]}}"#, r#"{"nested":[{"API_KEY":"<redacted>","ok":1}]}"#),
+    ]
+    for pair in cases { assert example(pair.0)? == pair.1 }
+}
+
+test "Roc local schema references resolve against root and siblings override" {
+    assert example(r##"{"$defs":{"Id":{"type":"integer"}},"type":"object","properties":{"id":{"$ref":"#/$defs/Id"}}}"##)? == r#"{"id":1}"#
+    assert example(r##"{"$defs":{"Id":{"type":"integer","default":1}},"$ref":"#/$defs/Id","default":2}"##)? == "2"
+    assert example(r##"{"$defs":{"a/b~c":{"type":"boolean"}},"$ref":"#/$defs/a~1b~0c"}"##)? == "true"
+    for pair in [
+        (r##"{"$ref":"#/missing"}"##, Error.MissingReference),
+        (r##"{"$ref":"#"}"##, Error.TooDeep),
+        (r#"{"$ref":"https://example.com/schema"}"#, Error.UnsupportedSchema),
+        (r#"{"oneOf":[{"type":"string"}]}"#, Error.UnsupportedSchema),
+        (r##"{"properties":{"self":{"$ref":"#"}}}"##, Error.TooDeep),
+        ("false", Error.InvalidSchema), ("[]", Error.InvalidSchema),
+        (r#"{"$ref":3}"#, Error.InvalidSchema),
+        (r#"{"type":"object","properties":[]}"#, Error.InvalidSchema),
+        (r#"{"type":"object","additionalProperties":3}"#, Error.InvalidSchema),
+        (r#"{"type":"unknown"}"#, Error.UnsupportedSchema),
+    ] {
+        let schema = std.json.decode<std.json.Value>(pair.0)?
+        assert (try request(schema, schema)) == Result.Err(pair.1)
+    }
+}
+
+test "schema string formats match the source placeholders" {
+    for pair in [
+        ("date", "2020-05-14"), ("time", "23:44:51-07:00"), ("date-time", "2020-05-14T23:44:51-07:00"),
+        ("email", "user@example.com"), ("idn-email", "user@example.com"), ("hostname", "example.com"), ("idn-hostname", "example.com"),
+        ("ipv4", "192.0.2.1"), ("ipv6", "2001:db8::1"), ("uuid", "3e4666bf-d5e5-4aa7-b8ce-cefe41c7568a"),
+        ("uri", "https://example.com/"), ("iri", "https://example.com/"), ("uri-reference", "/example"), ("iri-reference", "/example"),
+    ] {
+        let schema = data.core.object([("format", std.json.Value.Str { value: pair.0.clone() })])?
+        assert request(schema, schema)? == std.json.Value.Str { value: pair.1.clone() }
+    }
+}
+
+test "schema integers are exact, normalised and bounded by signed 64 bits" {
+    for pair in [("2.00e1", "20"), ("9007199254740993", "9007199254740993"), ("9223372036854775807", "9223372036854775807"), ("-9223372036854775808", "-9223372036854775808"), ("100e-2", "1"), ("-0.00e+2", "0"), ("1.00000000000000000000", "1"), ("0e9223372036854775808", "0"), ("-0e-99999999999999999999999999999999999", "0")] {
+        assert std.json.encode(integer(pair.0)?) == pair.1
+    }
+    for token in ["1.5", "1.00000000000000000001", "9223372036854775808", "-9223372036854775809", "1e400", "1e-400", "1e-9223372036854775808", "NaN", " 1"] {
+        assert (try integer(token)).is_err()
+    }
+    assert example(r#"{"type":"number","example":"1.00e400"}"#)? == "1.00e400"
+    for text in ["true", "TRUE", "True", "t", "T", "1"] { assert scalar("boolean", std.json.Value.Str { value: text.clone() })? == std.json.Value.Bool { value: true } }
+    for text in ["false", "FALSE", "False", "f", "F", "0"] { assert scalar("boolean", std.json.Value.Str { value: text.clone() })? == std.json.Value.Bool { value: false } }
+}
+
+test "schema depth and node limits allow the boundary and reject overflow" {
+    let schema = data.core.object([])?
+    for depth in 0..31 { schema = data.core.object([("type", std.json.Value.Str { value: "array" }), ("items", schema)])? }
+    assert (try request(schema, schema)).is_ok()
+    schema = data.core.object([("type", std.json.Value.Str { value: "array" }), ("items", schema)])?
+    assert (try request(schema, schema)) == Result.Err(Error.TooDeep)
+    let properties: Vec<(str, std.json.Value)> = []
+    for index in 0..4095 { properties.push(("$index", data.core.object([])?)) }
+    let boundary = data.core.object([("properties", data.core.object(properties)?)])?
+    assert (try request(boundary, boundary)).is_ok()
+    properties.push(("overflow", data.core.object([])?))
+    let overflow = data.core.object([("properties", data.core.object(properties)?)])?
+    assert (try request(overflow, overflow)) == Result.Err(Error.TooLarge)
+}

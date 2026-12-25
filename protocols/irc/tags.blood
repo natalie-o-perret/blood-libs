@@ -1,0 +1,53 @@
+namespace irc.tags
+
+pub fn escape(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(text) {
+        match b {
+            59 => out.push_str("\\:"), 32 => out.push_str("\\s"),
+            92 => out.push_str("\\\\"), 13 => out.push_str("\\r"),
+            10 => out.push_str("\\n"), _ => out.push_byte(b),
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn unescape(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 92 {
+            i = i + 1
+            if i == text.len() { break }
+            out.push_byte(match text.byte(i) { 58 => 59, 115 => 32, 114 => 13, 110 => 10, _ => text.byte(i) })
+        } else { out.push_byte(b) }
+        i = i + 1
+    }
+    out.to_str() ?? ""
+}
+
+pub fn parse(text: str) -> Map<str, str> from {} {
+    let out = Map.new<str, str>()
+    for part in text.split(";") {
+        if !part.is_empty() {
+            let eq = part.find("=") ?? part.len()
+            out.insert(part[0..eq].clone(), if eq < part.len() { unescape(part[eq + 1..part.len()]) } else { "" })
+        }
+    }
+    out
+}
+
+/// Stable within each tag class. Server tags always precede client-only tags.
+pub fn format(tags: Map<str, str>) -> str {
+    let parts: Vec<str> = []
+    for client in [false, true] {
+        for key in tags.keys_view() {
+            if key.starts_with("+") == client {
+                let value = tags.get(key) ?? ""
+                parts.push(if value.is_empty() { key.clone() } else { "${key}=${escape(value)}" })
+            }
+        }
+    }
+    std.text.join(parts, ";")
+}

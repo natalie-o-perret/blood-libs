@@ -1,0 +1,94 @@
+namespace ftp.server
+
+@derive(Copy, Eq, Show)
+pub struct Report { completed: u64, failed: u64 }
+
+/// A fixed number of session workers bounds accepted connections, tasks and buffers.
+pub fn serve(move listener: std.os.Fd, move config: Config, stop: std.tasks.CancelToken, max_connections: u64 = 32, max_sessions: u64 = 0) -> Report
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.os.Libc, ftp.fs.Backend, Auth, std.tasks.Tasks } fails { ftp.Error } {
+    let listening = std.sync.Shared.new_mutex(move listener)
+    let configuration = std.sync.Shared.new_mutex(move config)
+    serve_shared(move listening, move configuration, stop, max_connections, max_sessions)?
+}
+
+/// Shared-handle entry point for hosts that run the supervisor on another task.
+pub fn serve_shared(move listening: std.sync.Shared<std.sync.Mutex<std.os.Fd>>, move configuration: std.sync.Shared<std.sync.Mutex<Config>>, stop: std.tasks.CancelToken, max_connections: u64 = 32, max_sessions: u64 = 0) -> Report
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.os.Libc, ftp.fs.Backend, Auth, std.tasks.Tasks } fails { ftp.Error } {
+    defer release_listener(move listening)
+    defer release_config(move configuration)
+    if max_connections == 0 || max_connections > 256 { fail .Limit }
+    let completed = std.sync.Atomic.new(0u64)
+    let failed = std.sync.Atomic.new(0u64)
+    let next = std.sync.Atomic.new(0u64)
+    let width = if max_sessions == 0 { max_connections } else { std.num.min(max_connections, max_sessions) }
+    let running = std.sync.Atomic.new(width)
+    let tls_state = configuration.share()
+    provide { SharedTls(move tls_state) } { scope(max_concurrency = 257) {
+        let boundary = std.tasks.scope_token()
+        let finished = std.sync.Atomic.new(false)
+        let watcher = fork {
+            while !finished.load(.Acquire) && !std.tasks.scope_cancelled() {
+                if stop.wait_timeout(100000000) { boundary.cancel(); break }
+            }
+        }
+        let jobs: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for i in 0..width {
+            let job = fork { worker(listening, configuration, stop, max_sessions, next, completed, failed, running) }
+            jobs.push_linear(move job)
+        }
+        if max_sessions == 0 {
+            while running.load(.Acquire) > 0 && !stop.wait_timeout(100000000) {}
+            std.Vec.drain_with(move jobs) { move job => std.tasks.Task.cancel(move job) }
+        } else {
+            std.Vec.drain_with(move jobs) { move job => std.tasks.Task.join_ok(move job) }
+        }
+        finished.store(true, .Release)
+        std.tasks.Task.join_ok(move watcher)
+    } }
+    Report { completed: completed.load(.Acquire), failed: failed.load(.Acquire) }
+}
+
+priv fn worker(listener: std.sync.Shared<std.sync.Mutex<std.os.Fd>>, configuration: std.sync.Shared<std.sync.Mutex<Config>>, stop: std.tasks.CancelToken, max_sessions: u64,
+    next: std.sync.Atomic<u64>, completed: std.sync.Atomic<u64>, failed: std.sync.Atomic<u64>, running: std.sync.Atomic<u64>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.os.Libc, ftp.fs.Backend, Auth, Tls, std.tasks.Tasks } {
+    let config = configuration.with_mutex { mut cfg => settings(cfg) }
+    defer config.close()
+    defer worker_finished(running)
+    loop {
+        if stop.is_cancelled() || std.tasks.scope_cancelled() { return }
+        if max_sessions != 0 && next.fetch_add(1, .AcqRel) >= max_sessions { return }
+        let accepted: Option<std.os.Fd> = try { listener.with_mutex { mut fd => next_connection(fd, stop)? } } catch { std.sys.IoError { .. } => {
+            if !stop.is_cancelled() && !std.tasks.scope_cancelled() { let _old = failed.fetch_add(1, .AcqRel) }
+            return
+        } }
+        let .Some(fd) = move accepted else { return }
+        let ok = try { serve_connection(move fd, config)?; true } catch {
+            ftp.Error.Incomplete | ftp.Error.Malformed | ftp.Error.TooLarge | ftp.Error.InvalidCommand | ftp.Error.WrongCode { .. } | ftp.Error.Closed | ftp.Error.Limit | ftp.Error.State => false,
+            std.sys.IoError { .. } | std.os.Errno { .. } => false,
+            tls.Error.Protocol { .. } | tls.Error.Alert { .. } | tls.Error.Cert { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => false,
+        }
+        if !ok && (stop.is_cancelled() || std.tasks.scope_cancelled()) { return }
+        if ok { let _old = completed.fetch_add(1, .AcqRel) }
+        else { let _old = failed.fetch_add(1, .AcqRel) }
+    }
+}
+
+priv fn worker_finished(running: std.sync.Atomic<u64>) { let _old = running.fetch_sub(1, .AcqRel) }
+
+pub fn release_listener(move listener: std.sync.Shared<std.sync.Mutex<std.os.Fd>>) needs { std.sys.Net } {
+    std.sync.Shared.release_with(move listener) { move lock => std.sys.Net.close_quiet(move std.sync.Mutex.into_inner(move lock)) }
+}
+
+priv fn next_connection(listener: std.os.Fd, stop: std.tasks.CancelToken) -> Option<std.os.Fd>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    loop {
+        if stop.is_cancelled() || std.tasks.scope_cancelled() { return .None }
+        let ready = try { ftp.io.wait(listener.borrow(), false, std.sys.Clock.now() + 100000000)?; true }
+            catch { std.sys.IoError { kind: .TimedOut, .. } => false, _ => ? }
+        if ready {
+            let accepted: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(listener)?) }
+                catch { std.sys.IoError { kind: .WouldBlock, .. } => .None, _ => ? }
+            match move accepted { .Some(fd) => return .Some(move fd), .None => () }
+        }
+    }
+}
